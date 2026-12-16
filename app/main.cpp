@@ -1,8 +1,16 @@
 // Runner Qt client prototype: left nodes+chats, center terminal,
 // right session info. Rust core speaks the companion protocol;
 // this UI only exchanges JSON with it.
+#include <QAction>
 #include <QApplication>
+#include <QCloseEvent>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFontComboBox>
+#include <QFormLayout>
+#include <QSettings>
+#include <QSpinBox>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -22,6 +30,42 @@
 
 #include "runner_qt_core.h"
 #include "terminal.h"
+
+// Light theme after upstream Runner Light (theme.rs RUNNER_LIGHT):
+// bg #f2f3f5, panel #f8f8fa, sidebar #e2e4e9, line #d9dbe1,
+// fg #1c1d22, fg2 #5f616b, accent #00a66a. Square corners throughout.
+static const char *kLightStyle = R"(
+QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
+QToolBar { background: #f8f8fa; border: none; border-bottom: 1px solid #d9dbe1;
+           spacing: 2px; padding: 4px 6px; }
+QToolBar QToolButton { background: transparent; border: 1px solid transparent;
+                       border-radius: 0; padding: 4px 10px; color: #1c1d22; }
+QToolBar QToolButton:hover { background: #ecedf1; }
+QToolBar QToolButton:checked { background: #ffffff; border-color: #c6c9d1; }
+QStatusBar { background: #f8f8fa; border-top: 1px solid #d9dbe1; color: #5f616b; }
+QTreeWidget { background: #e2e4e9; border: none; outline: none;
+              selection-background-color: #d6d9e0; selection-color: #1c1d22; }
+QTreeWidget::item { padding: 3px 4px; border: none; }
+QTreeWidget::item:hover { background: #eceef2; }
+QTreeWidget::item:selected { background: #d6d9e0; color: #1c1d22; }
+QTreeWidget::branch { background: #e2e4e9; }
+QSplitter::handle { background: #d9dbe1; }
+QSplitter::handle:horizontal { width: 1px; }
+QPushButton { background: #ffffff; border: 1px solid #c6c9d1; border-radius: 0;
+              padding: 5px 14px; color: #1c1d22; }
+QPushButton:hover { background: #ecedf1; }
+QPushButton:pressed { background: #d6d9e0; }
+QMenu { background: #f8f8fa; border: 1px solid #cdd0d7; color: #1c1d22; }
+QMenu::item { padding: 5px 24px 5px 12px; }
+QMenu::item:selected { background: #d6d9e0; }
+QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
+              border-radius: 0; padding: 3px 6px; color: #1c1d22; }
+QDialog, QMessageBox { background: #f8f8fa; }
+QLabel { background: transparent; }
+QScrollBar:vertical { background: #e2e4e9; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #c6c9d1; border-radius: 0; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+)";
 
 static void sendCommand(const QJsonObject &cmd) {
     QByteArray json = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
@@ -47,6 +91,8 @@ public:
     MainWindow() {
         setWindowTitle("Runner (Qt)");
         auto *splitter = new QSplitter(Qt::Horizontal, this);
+        splitter_ = splitter;
+        splitter->setHandleWidth(1);
 
         tree_ = new QTreeWidget(splitter);
         tree_->setHeaderHidden(true);
@@ -71,6 +117,7 @@ public:
         });
 
         auto *right = new QWidget(splitter);
+        rightPanel_ = right;
         auto *rightLayout = new QVBoxLayout(right);
         infoLabel_ = new QLabel("未选择会话", right);
         infoLabel_->setWordWrap(true);
@@ -92,6 +139,7 @@ public:
         splitter->setSizes({300, 780, 260});
         setCentralWidget(splitter);
         resize(1340, 840);
+        restoreLayout();
 
         auto *toolbar = addToolBar("main");
         toolbar->setMovable(false);
@@ -105,6 +153,28 @@ public:
         connect(enroll, &QAction::triggered, this, [] {
             sendCommand({{"cmd", "enroll"}});
         });
+        toolbar->addSeparator();
+        toggleLeft_ = toolbar->addAction("左栏");
+        toggleLeft_->setCheckable(true);
+        toggleLeft_->setChecked(tree_->isVisible());
+        toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
+        connect(toggleLeft_, &QAction::toggled, this, [this](bool on) {
+            setPanelVisible(tree_, on);
+        });
+        toggleRight_ = toolbar->addAction("右栏");
+        toggleRight_->setCheckable(true);
+        toggleRight_->setChecked(rightPanel_->isVisible());
+        toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
+        connect(toggleRight_, &QAction::toggled, this, [this](bool on) {
+            setPanelVisible(rightPanel_, on);
+        });
+        auto *settings = toolbar->addAction("设置");
+        settings->setShortcut(QKeySequence("Ctrl+,"));
+        connect(settings, &QAction::triggered, this, [this] { openSettings(); });
+        // Shortcuts must work while the terminal has focus.
+        addAction(toggleLeft_);
+        addAction(toggleRight_);
+        addAction(settings);
 
         statusBar()->showMessage(QString("core %1").arg(rq_core_version()));
 
@@ -115,6 +185,8 @@ public:
         });
         flash->start(600);
     }
+
+    void applyTerminalFont(const QFont &font) { terminal_->setTerminalFont(font); }
 
     void onEvent(const QJsonObject &ev) {
         QString type = ev["event"].toString();
@@ -190,8 +262,13 @@ public:
     }
 
 private:
+    QSplitter *splitter_;
+    QWidget *rightPanel_;
     QTreeWidget *tree_;
     TerminalWidget *terminal_;
+    QAction *toggleLeft_ = nullptr;
+    QAction *toggleRight_ = nullptr;
+    QList<int> lastSizes_;
     QLabel *infoLabel_;
     QPushButton *resumeButton_;
     QJsonArray hosts_;
@@ -202,6 +279,89 @@ private:
     QString currentHost_, currentSession_, pendingPinHost_;
     QString pendingOpenHost_, pendingOpenSession_;
     bool flashOn_ = true;
+
+
+    void setPanelVisible(QWidget *panel, bool visible) {
+        if (panel->isVisible() == visible) return;
+        if (!visible) lastSizes_ = splitter_->sizes();
+        panel->setVisible(visible);
+        if (visible && lastSizes_.size() == 3) {
+            // Restore remembered widths; center absorbs the delta.
+            QList<int> sizes = lastSizes_;
+            int total = splitter_->width();
+            int side = (tree_->isVisible() ? sizes[0] : 0) +
+                       (rightPanel_->isVisible() ? sizes[2] : 0);
+            sizes[1] = qMax(200, total - side);
+            if (!tree_->isVisible()) sizes[0] = 0;
+            if (!rightPanel_->isVisible()) sizes[2] = 0;
+            splitter_->setSizes(sizes);
+        }
+        saveLayout();
+    }
+
+    void restoreLayout() {
+        QSettings settings;
+        QByteArray geometry = settings.value("window/geometry").toByteArray();
+        if (!geometry.isEmpty()) restoreGeometry(geometry);
+        QByteArray state = settings.value("window/splitter").toByteArray();
+        if (!state.isEmpty()) splitter_->restoreState(state);
+        lastSizes_ = splitter_->sizes();
+        tree_->setVisible(settings.value("window/leftVisible", true).toBool());
+        rightPanel_->setVisible(settings.value("window/rightVisible", true).toBool());
+    }
+
+    void saveLayout() {
+        QSettings settings;
+        settings.setValue("window/geometry", saveGeometry());
+        settings.setValue("window/splitter", splitter_->saveState());
+        settings.setValue("window/leftVisible", tree_->isVisible());
+        settings.setValue("window/rightVisible", rightPanel_->isVisible());
+    }
+
+    void closeEvent(QCloseEvent *event) override {
+        saveLayout();
+        QMainWindow::closeEvent(event);
+    }
+
+    void applyFonts(const QFont &uiFont, const QFont &termFont) {
+        QApplication::setFont(uiFont);
+        terminal_->setTerminalFont(termFont);
+    }
+
+    void openSettings() {
+        QSettings settings;
+        QDialog dialog(this);
+        dialog.setWindowTitle("设置");
+        auto *form = new QFormLayout(&dialog);
+        auto *uiFamily = new QFontComboBox(&dialog);
+        uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
+        auto *uiSize = new QSpinBox(&dialog);
+        uiSize->setRange(8, 24);
+        uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
+        auto *termFamily = new QFontComboBox(&dialog);
+        termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
+        termFamily->setCurrentFont(QFont(settings.value("font/termFamily", terminal_->terminalFont().family()).toString()));
+        auto *termSize = new QSpinBox(&dialog);
+        termSize->setRange(8, 28);
+        termSize->setValue(settings.value("font/termSize", terminal_->terminalFont().pointSize()).toInt());
+        form->addRow("界面字体", uiFamily);
+        form->addRow("界面字号", uiSize);
+        form->addRow("终端字体", termFamily);
+        form->addRow("终端字号", termSize);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        QFont uiFont(uiFamily->currentFont().family(), uiSize->value());
+        QFont termFont(termFamily->currentFont().family(), termSize->value());
+        settings.setValue("font/uiFamily", uiFont.family());
+        settings.setValue("font/uiSize", uiFont.pointSize());
+        settings.setValue("font/termFamily", termFont.family());
+        settings.setValue("font/termSize", termFont.pointSize());
+        applyFonts(uiFont, termFont);
+        terminal_->setFocus();
+    }
 
     void onNodes(const QJsonObject &ev) {
         hosts_ = ev["hosts"].toArray();
@@ -468,7 +628,15 @@ int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
+    app.setStyleSheet(kLightStyle);
+    QSettings settings;
+    QFont uiFont(settings.value("font/uiFamily", "Segoe UI").toString(),
+                 settings.value("font/uiSize", 10).toInt());
+    app.setFont(uiFont);
     MainWindow window;
+    QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
+                   settings.value("font/termSize", 11).toInt());
+    window.applyTerminalFont(termFont);
     window.show();
     rq_init(eventCallback, &window);
     return app.exec();

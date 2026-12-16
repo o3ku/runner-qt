@@ -1,11 +1,16 @@
 #include "terminal.h"
 #include <QFontMetrics>
+#include <QGuiApplication>
+#include <QInputMethod>
 #include <QKeyEvent>
 #include <QPainter>
 #include <QWheelEvent>
 
-static const QColor kBg(0x1e, 0x1e, 0x1e);
-static const QColor kFg(0xd4, 0xd4, 0xd4);
+// Light terminal palette: upstream Runner Light pairs with the
+// Rosé Pine Dawn terminal palette (runner-terminal palette.rs).
+static const QColor kBg(0xf5, 0xf1, 0xeb);
+static const QColor kFg(0x57, 0x52, 0x79);
+static const QColor kCursor(0x57, 0x52, 0x79);
 
 TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
@@ -137,9 +142,10 @@ void TerminalWidget::putChar(const QString &ch) {
 
 QColor TerminalWidget::color256(int n) const {
     static const QColor base[16] = {
-        {0,0,0},{205,49,49},{13,188,121},{229,229,16},{36,114,200},{188,63,188},
-        {17,168,205},{229,229,229},{102,102,102},{241,76,76},{35,209,139},
-        {245,245,67},{59,142,234},{214,112,214},{41,184,219},{255,255,255}};
+        {0xf2,0xe9,0xe1},{0xb4,0x63,0x7a},{0x28,0x69,0x83},{0xea,0x9d,0x34},
+        {0x56,0x94,0x9f},{0x90,0x7a,0xa9},{0xd7,0x82,0x7e},{0x57,0x52,0x79},
+        {0x98,0x93,0xa5},{0xb4,0x63,0x7a},{0x28,0x69,0x83},{0xea,0x9d,0x34},
+        {0x56,0x94,0x9f},{0x90,0x7a,0xa9},{0xd7,0x82,0x7e},{0x57,0x52,0x79}};
     if (n < 16) return base[n];
     if (n >= 232) { int v = 8 + (n - 232) * 10; return QColor(v, v, v); }
     n -= 16;
@@ -351,6 +357,8 @@ void TerminalWidget::feed(const QByteArray &data) {
         }
     }
     update();
+    if (hasFocus())
+        QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
 }
 
 void TerminalWidget::paintEvent(QPaintEvent *) {
@@ -382,12 +390,23 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     }
     if (cursorVisible_ && scrollOffset_ == 0 && hasFocus()) {
         QRect rect(cx_ * cellW_, cy_ * cellH_, cellW_, cellH_);
-        painter.fillRect(rect, QColor(0xd4, 0xd4, 0xd4));
+        painter.fillRect(rect, kCursor);
         if (cy_ < screen_.size() && cx_ < screen_[cy_].size()) {
             painter.setPen(kBg);
             painter.setFont(font_);
             painter.drawText(rect.x(), rect.y() + baseline, screen_[cy_][cx_].text);
         }
+    }
+    if (!preedit_.isEmpty() && scrollOffset_ == 0) {
+        int w = 0;
+        for (const QChar &ch : preedit_) w += charWidth(QString(ch));
+        QRect rect(cx_ * cellW_, cy_ * cellH_, qMax(cellW_, w * cellW_), cellH_);
+        painter.fillRect(rect, QColor(0xdf, 0xda, 0xd9)); // selection
+        painter.setPen(kFg);
+        QFont underline = font_;
+        underline.setUnderline(true);
+        painter.setFont(underline);
+        painter.drawText(rect.x(), rect.y() + baseline, preedit_);
     }
 }
 
@@ -402,11 +421,57 @@ void TerminalWidget::mousePressEvent(QMouseEvent *) { setFocus(); }
 bool TerminalWidget::event(QEvent *e) {
     if (e->type() == QEvent::InputMethod) {
         auto *ime = static_cast<QInputMethodEvent *>(e);
-        if (!ime->commitString().isEmpty())
+        preedit_ = ime->preeditString();
+        if (!ime->commitString().isEmpty()) {
+            preedit_.clear();
             emit inputBytes(ime->commitString().toUtf8());
+        }
+        update();
         return true;
     }
     return QWidget::event(e);
+}
+
+// The IME candidate window anchors to ImCursorRectangle; without
+// this Qt reports the widget origin and candidates land top-left.
+QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
+    switch (query) {
+    case Qt::ImEnabled:
+        return true;
+    case Qt::ImCursorRectangle:
+        return QRect(cx_ * cellW_, cy_ * cellH_, cellW_, cellH_);
+    case Qt::ImFont:
+        return font_;
+    case Qt::ImCursorPosition:
+        return 0;
+    case Qt::ImSurroundingText:
+        return QString();
+    case Qt::ImCurrentSelection:
+        return QString();
+    default:
+        return QWidget::inputMethodQuery(query);
+    }
+}
+
+void TerminalWidget::focusInEvent(QFocusEvent *event) {
+    QWidget::focusInEvent(event);
+    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    update();
+}
+
+void TerminalWidget::setTerminalFont(const QFont &font) {
+    font_ = font;
+    font_.setStyleHint(QFont::Monospace);
+    font_.setFixedPitch(true);
+    updateCellSize();
+    int cols = qMax(20, width() / cellW_);
+    int rows = qMax(8, height() / cellH_);
+    if (cols != cols_ || rows != rows_) {
+        setGridSize(cols, rows);
+        emit gridSizeChanged(cols_, rows_);
+    }
+    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    update();
 }
 
 void TerminalWidget::keyPressEvent(QKeyEvent *event) {

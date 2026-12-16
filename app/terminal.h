@@ -1,6 +1,7 @@
 #pragma once
 #include <QColor>
 #include <QString>
+#include <QFont>
 #include <QVector>
 #include <QWidget>
 
@@ -17,6 +18,8 @@ public:
     int cols() const { return cols_; }
     int rows() const { return rows_; }
     void setPrecedingChar(const QString &ch) { preceding_ = ch; }
+    void setTerminalFont(const QFont &font);
+    QFont terminalFont() const { return font_; }
     QString precedingChar() const { return preceding_; }
 signals:
     void inputBytes(const QByteArray &data);
@@ -28,11 +31,13 @@ protected:
     void wheelEvent(QWheelEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     bool event(QEvent *) override;
+    QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
+    void focusInEvent(QFocusEvent *) override;
 private:
     struct Cell {
         QString text = " ";
-        QColor fg = QColor(0xd4, 0xd4, 0xd4);
-        QColor bg = QColor(0x1e, 0x1e, 0x1e);
+        QColor fg = QColor(0x57, 0x52, 0x79);
+        QColor bg = QColor(0xf5, 0xf1, 0xeb);
         bool bold = false;
         bool wide = false;
         bool spacer = false;
@@ -49,6 +54,7 @@ private:
     bool cursorVisible_ = true;
     int scrollOffset_ = 0; // lines scrolled back
     QString preceding_;
+    QString preedit_;
     QByteArray pendingUtf8_;
     // parser state
     enum class Parse { Ground, Esc, Csi, Osc, Charset } parse_ = Parse::Ground;

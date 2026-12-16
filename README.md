@@ -67,3 +67,10 @@ cmake --build build
 Qt comes from the prebuilt static bundle
 [o3ku/qt-static](https://github.com/o3ku/qt-static) in CI.
 CI artifact: `runner-qt-windows.zip` (single static exe).
+
+## UI
+
+Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
+the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
+settings (UI font and terminal font, persisted). Panel visibility,
+splitter widths and window geometry persist across restarts.
