@@ -17,7 +17,7 @@ if(NOT RQ_CORE_LIB)
     endif()
 endif()
 
-add_executable(runner-qt app/main.cpp)
+add_executable(runner-qt app/main.cpp app/terminal.cpp)
 target_include_directories(runner-qt PRIVATE include)
 target_link_libraries(runner-qt PRIVATE Qt6::Widgets "${RQ_CORE_LIB}")
 if(WIN32)
