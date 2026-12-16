@@ -46,6 +46,10 @@ private:
     int cols_ = 80, rows_ = 24;
     QVector<Line> screen_, altScreen_, scrollback_;
     bool altActive_ = false;
+    bool mouseReporting_ = false; // DECSET 1000/1002/1003
+    bool mouseSgr_ = false;       // DECSET 1006
+    bool appCursorKeys_ = false;  // DECSET 1 (DECCKM)
+    int wheelAccum_ = 0;          // sub-notch wheel delta carry
     int cx_ = 0, cy_ = 0, savedX_ = 0, savedY_ = 0;
     int scrollTop_ = 0, scrollBottom_ = 23;
     Cell pen_;

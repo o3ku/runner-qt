@@ -20,7 +20,9 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QButtonGroup>
 #include <QPushButton>
+#include <QSet>
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
@@ -104,10 +106,11 @@ QLabel { background: transparent; }
              text-align: left; padding: 5px 14px; color: #1c1d22; }
 #popupItem:hover { background: #eef0f3; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
-#settingsNav { background: #e2e4e9; border: none; outline: none; }
-#settingsNav::item { padding: 7px 12px; border: none; }
-#settingsNav::item:hover { background: #eceef2; }
-#settingsNav::item:selected { background: #d6d9e0; color: #1c1d22; }
+#settingsNav { background: #e2e4e9; }
+#settingsNavButton { background: transparent; border: none; border-radius: 0;
+                     text-align: left; padding: 0 12px; color: #1c1d22; }
+#settingsNavButton:hover { background: #eceef2; }
+#settingsNavButton:checked { background: #d6d9e0; }
 QTableWidget { background: #ffffff; border: 1px solid #d9dbe1; gridline-color: #e6e8ee; }
 QHeaderView::section { background: #f8f8fa; border: none; border-bottom: 1px solid #d9dbe1;
                        padding: 4px 8px; color: #5f616b; }
@@ -511,6 +514,7 @@ private:
     QString selfId_, accountUser_;
     QMap<QString, QString> hostStates_, hostMessages_, hostNames_;
     QMap<QString, bool> hostOnline_;
+    QSet<QString> pairedIds_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
     QString currentHost_, currentSession_, pendingPinHost_;
     QString pendingOpenHost_, pendingOpenSession_;
@@ -867,14 +871,31 @@ private:
         auto *layout = new QHBoxLayout(body);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
-        auto *nav = new QListWidget(body);
+        auto *nav = new QWidget(body);
         nav->setObjectName("settingsNav");
         nav->setFixedWidth(170);
-        nav->addItems({"外观", "终端", "Agents", "终端类型", "账户", "关于"});
+        auto *navLayout = new QVBoxLayout(nav);
+        navLayout->setContentsMargins(0, 8, 0, 8);
+        navLayout->setSpacing(0);
         auto *pages = new QStackedWidget(body);
+        auto *navGroup = new QButtonGroup(nav);
+        navGroup->setExclusive(true);
+        const QStringList categories = {"外观", "终端", "Agents",
+                                        "终端类型", "账户", "关于"};
+        for (int i = 0; i < categories.size(); ++i) {
+            auto *btn = new QPushButton(categories[i], nav);
+            btn->setObjectName("settingsNavButton");
+            btn->setCheckable(true);
+            btn->setFixedHeight(34);
+            btn->setFocusPolicy(Qt::NoFocus);
+            navGroup->addButton(btn, i);
+            navLayout->addWidget(btn);
+        }
+        navLayout->addStretch(1);
         layout->addWidget(nav);
         layout->addWidget(pages, 1);
-        connect(nav, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+        connect(navGroup, &QButtonGroup::idClicked,
+                pages, &QStackedWidget::setCurrentIndex);
 
         QSettings settings;
         // 外观
@@ -1006,7 +1027,8 @@ private:
         aboutLayout->addStretch();
         pages->addWidget(about);
 
-        nav->setCurrentRow(0);
+        navGroup->button(0)->setChecked(true);
+        pages->setCurrentIndex(0);
         auto *outer = new QVBoxLayout;
         outer->setContentsMargins(0, 0, 0, 0);
         outer->addWidget(body, 1);
@@ -1055,6 +1077,8 @@ private:
         hosts_ = ev["hosts"].toArray();
         selfId_ = ev["selfId"].toString();
         QJsonArray paired = ev["paired"].toArray();
+        pairedIds_.clear();
+        for (const auto &v : paired) pairedIds_.insert(v.toString());
         for (const auto &value : hosts_) {
             QJsonObject host = value.toObject();
             QString id = host["id"].toString();
@@ -1130,7 +1154,8 @@ private:
     }
 
     // ---- left sidebar ----
-    // Nodes: local, online, offline (stable). Sessions flat under
+    // Nodes: local, online+paired, online unpaired, offline
+    // (stable). Sessions flat under
     // node, agents then terminals, two-line rows, status icon color.
     void rebuildTree() {
         tree_->clear();
@@ -1140,7 +1165,8 @@ private:
         for (const auto &v : hosts_) ordered.append(v.toObject());
         auto rank = [this](const QJsonObject &h) {
             if (h["self"].toBool() || h["id"].toString() == selfId_) return 0;
-            return h["online"].toBool() ? 1 : 2;
+            if (!h["online"].toBool()) return 3;
+            return pairedIds_.contains(h["id"].toString()) ? 1 : 2;
         };
         std::stable_sort(ordered.begin(), ordered.end(),
                          [&](const QJsonObject &a, const QJsonObject &b) {

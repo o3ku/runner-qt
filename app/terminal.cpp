@@ -45,6 +45,8 @@ void TerminalWidget::resetTerminal() {
     pen_ = Cell();
     inverse_ = false;
     altActive_ = false;
+    mouseReporting_ = mouseSgr_ = appCursorKeys_ = false;
+    wheelAccum_ = 0;
     altScreen_.clear();
     scrollback_.clear();
     screen_.clear();
@@ -201,6 +203,9 @@ void TerminalWidget::handleCsi(char finalByte) {
                     ensureScreen();
                 }
             } else if (v == 25) cursorVisible_ = set;
+            else if (v == 1) appCursorKeys_ = set;
+            else if (v == 1000 || v == 1002 || v == 1003) mouseReporting_ = set;
+            else if (v == 1006) mouseSgr_ = set;
         }
         return;
     }
@@ -411,9 +416,54 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 }
 
 void TerminalWidget::wheelEvent(QWheelEvent *event) {
-    int lines = event->angleDelta().y() / 40;
-    scrollOffset_ = qBound(0, scrollOffset_ + lines, int(scrollback_.size()));
-    update();
+    // One notch (120) = 3 lines; carry sub-notch deltas (trackpads).
+    int delta = event->angleDelta().y();
+    if (delta == 0) delta = event->pixelDelta().y() * 2;
+    if (delta == 0) { event->ignore(); return; }
+    wheelAccum_ += delta;
+    int lines = wheelAccum_ / 40;
+    if (lines == 0) { event->accept(); return; }
+    wheelAccum_ -= lines * 40;
+    lines = qBound(-30, lines, 30);
+    bool up = lines > 0;
+    int count = qAbs(lines);
+    bool shift = event->modifiers() & Qt::ShiftModifier;
+    if (!shift && mouseReporting_) {
+        // Agent TUIs (pi/Codex/Claude) enable mouse reporting and
+        // scroll themselves: forward SGR wheel (64=up, 65=down)
+        // at the pointer cell; X10 encoding if SGR not enabled.
+        int col = qBound(1, int(event->position().x()) / cellW_ + 1, cols_);
+        int row = qBound(1, int(event->position().y()) / cellH_ + 1, rows_);
+        QByteArray out;
+        for (int i = 0; i < count; ++i) {
+            if (mouseSgr_) {
+                out += QStringLiteral("\x1b[<%1;%2;%3M")
+                           .arg(up ? 64 : 65).arg(col).arg(row).toLatin1();
+            } else {
+                out += "\x1b[M";
+                out += char((up ? 64 : 65) + 32);
+                out += char(qMin(col, 223) + 32);
+                out += char(qMin(row, 223) + 32);
+            }
+        }
+        scrollOffset_ = 0;
+        emit inputBytes(out);
+    } else if (!shift && altActive_) {
+        // Alt-screen without mouse mode: arrow keys, like the
+        // iOS client (DECCKM-aware).
+        QByteArray key = appCursorKeys_ ? (up ? "\x1bOA" : "\x1bOB")
+                                        : (up ? "\x1b[A" : "\x1b[B");
+        QByteArray out;
+        for (int i = 0; i < count; ++i) out += key;
+        scrollOffset_ = 0;
+        emit inputBytes(out);
+    } else {
+        // Normal screen (or Shift override): local scrollback.
+        scrollOffset_ = qBound(0, scrollOffset_ + lines,
+                               int(scrollback_.size()));
+        update();
+    }
+    event->accept();
 }
 
 void TerminalWidget::mousePressEvent(QMouseEvent *) { setFocus(); }
