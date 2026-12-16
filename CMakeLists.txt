@@ -21,7 +21,7 @@ add_executable(runner-qt app/main.cpp app/terminal.cpp)
 target_include_directories(runner-qt PRIVATE include)
 target_link_libraries(runner-qt PRIVATE Qt6::Widgets "${RQ_CORE_LIB}")
 if(WIN32)
-    target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll)
+    target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll dwmapi)
     set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 

@@ -23,10 +23,18 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTimer>
-#include <QToolBar>
+#include <QAbstractButton>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QMouseEvent>
+#include <QToolButton>
+#include <QWindow>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <dwmapi.h>
+#endif
 
 #include "runner_qt_core.h"
 #include "panel_layout.h"
@@ -37,13 +45,20 @@
 // fg #1c1d22, fg2 #5f616b, accent #00a66a. Square corners throughout.
 static const char *kLightStyle = R"(
 QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
-QToolBar { background: #f8f8fa; border: none; border-bottom: 1px solid #d9dbe1;
-           spacing: 2px; padding: 4px 6px; }
-QToolBar QToolButton { background: transparent; border: 1px solid transparent;
-                       border-radius: 0; padding: 4px 10px; color: #1c1d22; }
-QToolBar QToolButton:hover { background: #ecedf1; }
-QToolBar QToolButton:checked { background: #ffffff; border-color: #c6c9d1; }
+#titleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
+#titleBar QLabel { color: #5f616b; font-weight: 600; }
+#titleBar QToolButton { background: transparent; border: none; border-radius: 0;
+                        padding: 4px 10px; color: #1c1d22; }
+#titleBar QToolButton:hover { background: #ecedf1; }
+#titleBar QToolButton:checked { background: #e2e4e9; color: #1c1d22; }
+#captionButton { background: transparent; border: none; border-radius: 0;
+                 color: #5f616b; padding: 0; }
+#captionButton:hover { background: #ecedf1; color: #1c1d22; }
+#closeButton { background: transparent; border: none; border-radius: 0;
+               color: #5f616b; padding: 0; }
+#closeButton:hover { background: #e53935; color: #ffffff; }
 QStatusBar { background: #f8f8fa; border-top: 1px solid #d9dbe1; color: #5f616b; }
+QStatusBar::item { border: none; }
 QTreeWidget { background: #e2e4e9; border: none; outline: none;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; }
 QTreeWidget::item { padding: 3px 4px; border: none; }
@@ -63,7 +78,10 @@ QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
               border-radius: 0; padding: 3px 6px; color: #1c1d22; }
 QDialog, QMessageBox { background: #f8f8fa; }
 QLabel { background: transparent; }
-QScrollBar:vertical { background: #e2e4e9; width: 10px; margin: 0; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 0; }
+QScrollBar::handle:horizontal { background: #c6c9d1; border-radius: 0; min-width: 24px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QScrollBar::handle:vertical { background: #c6c9d1; border-radius: 0; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 )";
@@ -91,6 +109,15 @@ class MainWindow : public QMainWindow {
 public:
     MainWindow() {
         setWindowTitle("Runner (Qt)");
+        // Frameless, minimal chrome (style reference: WinShun /
+        // snow-shot — flat custom titlebar, no native frame).
+        // Drag/snap/resize go through the OS via
+        // QWindow::startSystemMove/startSystemResize, so Aero
+        // snap and edge resize keep working; DWM shadow is
+        // re-enabled in showEvent on Windows.
+        setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
+        setMouseTracking(true);
+        qApp->installEventFilter(this);
         auto *splitter = new QSplitter(Qt::Horizontal, this);
         splitter_ = splitter;
         splitter->setHandleWidth(1);
@@ -152,45 +179,10 @@ public:
         splitter->setStretchFactor(1, 1);
         splitter->setStretchFactor(2, 0);
         splitter->setSizes({300, 780, 260});
-        setCentralWidget(splitter);
         resize(1340, 840);
         restoreLayout();
 
-        auto *toolbar = addToolBar("main");
-        toolbar->setMovable(false);
-        auto *newChat = toolbar->addAction("新建 Chat");
-        connect(newChat, &QAction::triggered, this, [this] { createChat(QString()); });
-        auto *refresh = toolbar->addAction("刷新节点");
-        connect(refresh, &QAction::triggered, this, [] {
-            sendCommand({{"cmd", "refreshNodes"}});
-        });
-        auto *enroll = toolbar->addAction("注册本机");
-        connect(enroll, &QAction::triggered, this, [] {
-            sendCommand({{"cmd", "enroll"}});
-        });
-        toolbar->addSeparator();
-        toggleLeft_ = toolbar->addAction("左栏");
-        toggleLeft_->setCheckable(true);
-        toggleLeft_->setChecked(!tree_->isHidden());
-        toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
-        connect(toggleLeft_, &QAction::toggled, this, [this](bool on) {
-            setPanelVisible(tree_, on);
-        });
-        toggleRight_ = toolbar->addAction("右栏");
-        toggleRight_->setCheckable(true);
-        toggleRight_->setChecked(!rightPanel_->isHidden());
-        toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
-        connect(toggleRight_, &QAction::toggled, this, [this](bool on) {
-            setPanelVisible(rightPanel_, on);
-        });
-        auto *settings = toolbar->addAction("设置");
-        settings->setShortcut(QKeySequence("Ctrl+,"));
-        connect(settings, &QAction::triggered, this, [this] { openSettings(); });
-        // Shortcuts must work while the terminal has focus.
-        addAction(toggleLeft_);
-        addAction(toggleRight_);
-        addAction(settings);
-
+        buildTitleBar(splitter);
         statusBar()->showMessage(QString("core %1").arg(rq_core_version()));
 
         auto *flash = new QTimer(this);
@@ -209,7 +201,7 @@ public:
         if (type == "enrollment") {
             QString state = ev["state"].toString();
             if (state == "none") {
-                statusBar()->showMessage("尚未注册：点工具栏「注册本机」");
+                statusBar()->showMessage("尚未注册：点标题栏「注册本机」");
             } else if (state == "waiting") {
                 QString url = ev["url"].toString();
                 auto answer = QMessageBox::question(this, "注册本机",
@@ -281,6 +273,8 @@ private:
     QWidget *rightPanel_;
     QTreeWidget *tree_;
     TerminalWidget *terminal_;
+    QWidget *titleBar_ = nullptr;
+    QPushButton *maxButton_ = nullptr;
     QAction *toggleLeft_ = nullptr;
     QAction *toggleRight_ = nullptr;
     int leftWidth_ = panel_layout::kDefaultLeftWidth;
@@ -296,6 +290,168 @@ private:
     QString pendingOpenHost_, pendingOpenSession_;
     bool flashOn_ = true;
 
+
+
+    void buildTitleBar(QSplitter *splitter) {
+        auto *central = new QWidget(this);
+        auto *layout = new QVBoxLayout(central);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+
+        auto *bar = new QWidget(central);
+        bar->setObjectName("titleBar");
+        bar->setFixedHeight(38);
+        titleBar_ = bar;
+        auto *row = new QHBoxLayout(bar);
+        row->setContentsMargins(12, 0, 0, 0);
+        row->setSpacing(2);
+        auto *title = new QLabel("Runner", bar);
+        row->addWidget(title);
+        row->addSpacing(10);
+
+        auto addBtn = [this, bar, row](const QString &text) {
+            auto *action = new QAction(text, this);
+            auto *btn = new QToolButton(bar);
+            btn->setDefaultAction(action);
+            btn->setFocusPolicy(Qt::NoFocus);
+            row->addWidget(btn);
+            return action;
+        };
+        connect(addBtn("新建 Chat"), &QAction::triggered, this,
+                [this] { createChat(QString()); });
+        connect(addBtn("刷新节点"), &QAction::triggered, this,
+                [] { sendCommand({{"cmd", "refreshNodes"}}); });
+        connect(addBtn("注册本机"), &QAction::triggered, this,
+                [] { sendCommand({{"cmd", "enroll"}}); });
+        toggleLeft_ = addBtn("左栏");
+        toggleLeft_->setCheckable(true);
+        toggleLeft_->setChecked(!tree_->isHidden());
+        toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
+        connect(toggleLeft_, &QAction::toggled, this,
+                [this](bool on) { setPanelVisible(tree_, on); });
+        toggleRight_ = addBtn("右栏");
+        toggleRight_->setCheckable(true);
+        toggleRight_->setChecked(!rightPanel_->isHidden());
+        toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
+        connect(toggleRight_, &QAction::toggled, this,
+                [this](bool on) { setPanelVisible(rightPanel_, on); });
+        auto *settings = addBtn("设置");
+        settings->setShortcut(QKeySequence("Ctrl+,"));
+        connect(settings, &QAction::triggered, this, [this] { openSettings(); });
+        // Shortcuts must work while the terminal has focus.
+        addAction(toggleLeft_);
+        addAction(toggleRight_);
+        addAction(settings);
+
+        row->addStretch();
+        auto caption = [bar, row](const QString &glyph, const char *name) {
+            auto *btn = new QPushButton(glyph, bar);
+            btn->setObjectName(name);
+            btn->setFixedSize(46, 38);
+            btn->setFocusPolicy(Qt::NoFocus);
+            row->addWidget(btn);
+            return btn;
+        };
+        connect(caption("—", "captionButton"), &QPushButton::clicked, this,
+                [this] { showMinimized(); });
+        maxButton_ = caption("▢", "captionButton");
+        connect(maxButton_, &QPushButton::clicked, this, [this] { toggleMaximized(); });
+        connect(caption("✕", "closeButton"), &QPushButton::clicked, this,
+                [this] { close(); });
+
+        layout->addWidget(bar);
+        layout->addWidget(splitter, 1);
+        setCentralWidget(central);
+    }
+
+    void toggleMaximized() {
+        if (isMaximized()) showNormal(); else showMaximized();
+    }
+
+    void showEvent(QShowEvent *event) override {
+        QMainWindow::showEvent(event);
+#ifdef Q_OS_WIN
+        // Restore the DWM drop shadow lost with the native frame.
+        MARGINS margins = {0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(
+            reinterpret_cast<HWND>(winId()), &margins);
+#endif
+        updateMaxButton();
+    }
+
+    void changeEvent(QEvent *event) override {
+        QMainWindow::changeEvent(event);
+        if (event->type() == QEvent::WindowStateChange) updateMaxButton();
+    }
+
+    void updateMaxButton() {
+        if (maxButton_) maxButton_->setText(isMaximized() ? "❐" : "▢");
+    }
+
+    // Resize zones on the frameless edges (disabled maximized).
+    Qt::Edges resizeEdges(const QPoint &pos) const {
+        if (isMaximized()) return {};
+        const int m = 6;
+        Qt::Edges edges;
+        if (pos.x() < m) edges |= Qt::LeftEdge;
+        if (pos.x() > width() - m) edges |= Qt::RightEdge;
+        if (pos.y() < m) edges |= Qt::TopEdge;
+        if (pos.y() > height() - m) edges |= Qt::BottomEdge;
+        return edges;
+    }
+
+    // Child widgets cover the whole window, so frameless drag /
+    // resize is handled in an app-wide filter: presses on the
+    // titlebar's empty area move the window, presses within 6px
+    // of an edge resize it. Buttons keep their own clicks.
+    bool eventFilter(QObject *obj, QEvent *event) override {
+        auto type = event->type();
+        if (type != QEvent::MouseButtonPress
+            && type != QEvent::MouseButtonDblClick
+            && type != QEvent::MouseMove)
+            return QMainWindow::eventFilter(obj, event);
+        auto *widget = qobject_cast<QWidget *>(obj);
+        if (!widget || widget->window() != this)
+            return QMainWindow::eventFilter(obj, event);
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        QPoint pos = mapFromGlobal(mouse->globalPosition().toPoint());
+        bool onButton = qobject_cast<QAbstractButton *>(widget) != nullptr;
+        if (type == QEvent::MouseMove) {
+            if (!mouse->buttons()) updateResizeCursor(pos);
+            return QMainWindow::eventFilter(obj, event);
+        }
+        if (mouse->button() != Qt::LeftButton || onButton)
+            return QMainWindow::eventFilter(obj, event);
+        Qt::Edges edges = resizeEdges(pos);
+        bool onTitleBar = titleBar_ && pos.y() < titleBar_->height();
+        if (type == QEvent::MouseButtonDblClick) {
+            if (onTitleBar && !edges) { toggleMaximized(); return true; }
+            return QMainWindow::eventFilter(obj, event);
+        }
+        if (edges && windowHandle()) {
+            windowHandle()->startSystemResize(edges);
+            return true;
+        }
+        if (onTitleBar && windowHandle()) {
+            windowHandle()->startSystemMove();
+            return true;
+        }
+        return QMainWindow::eventFilter(obj, event);
+    }
+
+    void updateResizeCursor(const QPoint &pos) {
+        Qt::Edges edges = resizeEdges(pos);
+        if (edges == (Qt::LeftEdge | Qt::TopEdge) || edges == (Qt::RightEdge | Qt::BottomEdge))
+            setCursor(Qt::SizeFDiagCursor);
+        else if (edges == (Qt::RightEdge | Qt::TopEdge) || edges == (Qt::LeftEdge | Qt::BottomEdge))
+            setCursor(Qt::SizeBDiagCursor);
+        else if (edges & (Qt::LeftEdge | Qt::RightEdge))
+            setCursor(Qt::SizeHorCursor);
+        else if (edges & (Qt::TopEdge | Qt::BottomEdge))
+            setCursor(Qt::SizeVerCursor);
+        else
+            unsetCursor();
+    }
 
     void applyPanelSizes() {
         panel_layout::Sizes sizes = panel_layout::compute(
