@@ -223,8 +223,10 @@ static void saveCustomAgents(const QVector<CustomAgent> &list) {
         arr.append(QJsonObject{{"name", a.name}, {"runtime", a.runtime},
             {"command", a.command}, {"args", a.args},
             {"workingDir", a.workingDir}, {"model", a.model}});
-    QSettings().setValue("custom/agents",
+    QSettings settings;
+    settings.setValue("custom/agents",
         QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+    settings.sync();
 }
 static QVector<CustomTerminal> loadCustomTerminals() {
     QVector<CustomTerminal> out;
@@ -240,8 +242,10 @@ static void saveCustomTerminals(const QVector<CustomTerminal> &list) {
     QJsonArray arr;
     for (const auto &t : list)
         arr.append(QJsonObject{{"name", t.name}, {"command", t.command}, {"args", t.args}});
-    QSettings().setValue("custom/terminals",
+    QSettings settings;
+    settings.setValue("custom/terminals",
         QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+    settings.sync();
 }
 static QString slugify(const QString &name) {
     QString out;
@@ -938,6 +942,7 @@ private:
             table->setHorizontalHeaderLabels(headers);
             table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
             table->verticalHeader()->hide();
+            table->verticalHeader()->setDefaultSectionSize(28);
             table->setSelectionBehavior(QAbstractItemView::SelectRows);
             v->addWidget(table, 1);
             auto *noteLabel = new QLabel(note, page);
@@ -951,8 +956,12 @@ private:
             });
             connect(del, &QPushButton::clicked, table, [table] {
                 QList<int> rows;
-                for (auto *item : table->selectedItems())
+                for (auto *item : table->selectedItems()) {
+                    auto *first = table->item(item->row(), 0);
+                    if (first && first->data(Qt::UserRole).toString() == "builtin")
+                        continue; // built-ins are not deletable
                     if (!rows.contains(item->row())) rows.append(item->row());
+                }
                 std::sort(rows.begin(), rows.end(), std::greater<int>());
                 for (int r : rows) table->removeRow(r);
             });
@@ -966,9 +975,25 @@ private:
         };
         QTableWidget *agentTable = nullptr, *termTable = nullptr;
         makeCrudPage({"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
-            "自定义 Agent 出现在节点 + 选择器中。Runtime 为 pi / codex / claude-code；"
+            "内置项只读；自定义 Agent 修改即时保存并出现在节点 + 选择器中。Runtime 为 pi / codex / claude-code；"
             "命令/参数通过在主机上创建同名 role 生效（StartChat 本身不能传命令）。",
             &agentTable);
+        auto addBuiltinRow = [](QTableWidget *table, const QStringList &cells) {
+            int r = table->rowCount();
+            table->insertRow(r);
+            for (int c = 0; c < cells.size(); ++c) {
+                auto *item = new QTableWidgetItem(cells[c]);
+                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+                item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                if (c == 0) item->setData(Qt::UserRole, "builtin");
+                table->setItem(r, c, item);
+            }
+        };
+        // Built-ins are hard-coded in the + popup; list them here
+        // read-only so both places show the same set.
+        addBuiltinRow(agentTable, {"pi（内置）", "pi", "", "", "", ""});
+        addBuiltinRow(agentTable, {"Codex（内置）", "codex", "", "", "", ""});
+        addBuiltinRow(agentTable, {"Claude Code（内置）", "claude-code", "", "", "", ""});
         for (const auto &a : loadCustomAgents()) {
             int r = agentTable->rowCount();
             agentTable->insertRow(r);
@@ -977,15 +1002,63 @@ private:
                 agentTable->setItem(r, c, new QTableWidgetItem(cells[c]));
         }
         makeCrudPage({"名称", "路径/脚本/命令", "参数"},
-            "自定义终端出现在节点 + 选择器中。companion 协议的 StartShell 不能指定 shell，"
+            "内置项只读；自定义终端修改即时保存并出现在节点 + 选择器中。companion 协议的 StartShell 不能指定 shell，"
             "实现方式：新建主机默认终端后自动执行该命令（如 cmd、Git Bash 路径、脚本）。",
             &termTable);
+        addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
+        addBuiltinRow(termTable, {"cmd（内置）", "cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
             int r = termTable->rowCount();
             termTable->insertRow(r);
             QStringList cells{t.name, t.command, t.args};
             for (int c = 0; c < cells.size(); ++c)
                 termTable->setItem(r, c, new QTableWidgetItem(cells[c]));
+        }
+        // Custom definitions save immediately on edit/add/delete
+        // (Runner-style), not only on OK — closing the dialog with
+        // X must not silently drop a definition the popup then
+        // cannot show. Built-in rows are skipped.
+        auto saveCustomTables = [agentTable, termTable] {
+            auto cell = [](QTableWidget *t, int r, int c) {
+                auto *item = t->item(r, c);
+                return item ? item->text().trimmed() : QString();
+            };
+            auto isBuiltin = [](QTableWidget *t, int r) {
+                auto *item = t->item(r, 0);
+                return item && item->data(Qt::UserRole).toString() == "builtin";
+            };
+            QVector<CustomAgent> agents;
+            for (int r = 0; r < agentTable->rowCount(); ++r) {
+                if (isBuiltin(agentTable, r) || cell(agentTable, r, 0).isEmpty())
+                    continue;
+                agents.append({cell(agentTable, r, 0),
+                               cell(agentTable, r, 1).isEmpty() ? "pi" : cell(agentTable, r, 1),
+                               cell(agentTable, r, 2), cell(agentTable, r, 3),
+                               cell(agentTable, r, 4), cell(agentTable, r, 5)});
+            }
+            saveCustomAgents(agents);
+            QVector<CustomTerminal> terminals;
+            for (int r = 0; r < termTable->rowCount(); ++r) {
+                if (isBuiltin(termTable, r) || cell(termTable, r, 0).isEmpty())
+                    continue;
+                terminals.append({cell(termTable, r, 0), cell(termTable, r, 1),
+                                  cell(termTable, r, 2)});
+            }
+            saveCustomTerminals(terminals);
+        };
+        connect(agentTable, &QTableWidget::itemChanged, &dialog,
+                [saveCustomTables](QTableWidgetItem *) { saveCustomTables(); });
+        connect(termTable, &QTableWidget::itemChanged, &dialog,
+                [saveCustomTables](QTableWidgetItem *) { saveCustomTables(); });
+        for (QTableWidget *table : {agentTable, termTable}) {
+            connect(table->model(), &QAbstractItemModel::rowsInserted, &dialog,
+                    [saveCustomTables](const QModelIndex &, int, int) {
+                        saveCustomTables();
+                    });
+            connect(table->model(), &QAbstractItemModel::rowsRemoved, &dialog,
+                    [saveCustomTables](const QModelIndex &, int, int) {
+                        saveCustomTables();
+                    });
         }
         // 账户
         auto *account = new QWidget(pages);
@@ -1056,6 +1129,8 @@ private:
         };
         QVector<CustomAgent> agents;
         for (int r = 0; r < agentTable->rowCount(); ++r) {
+            auto *first = agentTable->item(r, 0);
+            if (first && first->data(Qt::UserRole).toString() == "builtin") continue;
             if (cell(agentTable, r, 0).isEmpty()) continue;
             agents.append({cell(agentTable, r, 0),
                            cell(agentTable, r, 1).isEmpty() ? "pi" : cell(agentTable, r, 1),
@@ -1065,6 +1140,8 @@ private:
         saveCustomAgents(agents);
         QVector<CustomTerminal> terminals;
         for (int r = 0; r < termTable->rowCount(); ++r) {
+            auto *first = termTable->item(r, 0);
+            if (first && first->data(Qt::UserRole).toString() == "builtin") continue;
             if (cell(termTable, r, 0).isEmpty()) continue;
             terminals.append({cell(termTable, r, 0), cell(termTable, r, 1),
                               cell(termTable, r, 2)});
@@ -1313,7 +1390,8 @@ private:
         addItem("Claude Code", "bot.svg",
                 [this, host] { createAgent(host, "claude-code", {}); });
         for (const auto &a : loadCustomAgents())
-            addItem(a.name, "bot.svg", [this, host, a] { createCustomAgent(host, a); });
+            addItem(a.name + "（自定义）", "bot.svg",
+                    [this, host, a] { createCustomAgent(host, a); });
         auto *sep = new QFrame(popup);
         sep->setFrameShape(QFrame::HLine);
         sep->setStyleSheet("color:#e6e8ee;");
@@ -1325,7 +1403,7 @@ private:
                 [this, host] { createTerminal(host, "cmd"); });
         for (const auto &t : loadCustomTerminals()) {
             QString command = t.command + (t.args.isEmpty() ? "" : " " + t.args);
-            addItem(t.name, "terminal.svg",
+            addItem(t.name + "（自定义）", "terminal.svg",
                     [this, host, command] { createTerminal(host, command); });
         }
         popup->setFixedWidth(220);
