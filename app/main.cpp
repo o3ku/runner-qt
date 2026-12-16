@@ -32,6 +32,7 @@
 #include <QHeaderView>
 #include <QTimer>
 #include <QAbstractButton>
+#include <QTreeView>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -44,6 +45,7 @@
 #include "runner_qt_core.h"
 #include "panel_layout.h"
 #include "terminal.h"
+#include "sidebar.h"
 
 // RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa sidebar #e2e4e9 line
 // #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
@@ -70,12 +72,11 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
 #framelessMaxButton { background: transparent; border: none; border-radius: 0; }
 #framelessMaxButton:hover { background: #ecedf1; }
-QTreeWidget { background: #e2e4e9; border: none; outline: none;
+QTreeView#sidebar { background: #e2e4e9; border: none; outline: none;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; }
-QTreeWidget::item { padding: 0; border: none; }
-QTreeWidget::item:hover { background: #eceef2; }
-QTreeWidget::item:selected { background: #d6d9e0; color: #1c1d22; }
-QTreeWidget::branch { background: #e2e4e9; }
+QTreeView#sidebar::item { padding: 0; border: none; }
+QTreeView#sidebar::branch { background: #e2e4e9; }
+QTreeWidget { background: #e2e4e9; border: none; outline: none; }
 #filesTree { background: #f8f8fa; }
 #filesTree::branch { background: #f8f8fa; }
 #filesTree::item { padding: 3px 4px; }
@@ -95,6 +96,24 @@ QMenu::item { padding: 5px 24px 5px 12px; }
 QMenu::item:selected { background: #d6d9e0; }
 QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
               border-radius: 0; padding: 3px 6px; color: #1c1d22; }
+QSpinBox { padding-right: 22px; }
+QSpinBox::up-button, QSpinBox::down-button { subcontrol-origin: border;
+              subcontrol-position: right; width: 18px; border: none;
+              border-left: 1px solid #e6e8ee; background: #f8f8fa; }
+QSpinBox::up-button { subcontrol-position: top right; }
+QSpinBox::down-button { subcontrol-position: bottom right; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #ecedf1; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background: #d6d9e0; }
+QSpinBox::up-arrow { image: url(:/icons/chevron-up.svg); width: 12px; height: 12px; }
+QSpinBox::down-arrow { image: url(:/icons/chevron-down.svg); width: 12px; height: 12px; }
+QComboBox { padding-right: 26px; }
+QComboBox::drop-down { subcontrol-origin: border; subcontrol-position: top right;
+              width: 22px; border: none; border-left: 1px solid #e6e8ee;
+              background: #f8f8fa; }
+QComboBox::drop-down:hover { background: #ecedf1; }
+QComboBox::down-arrow { image: url(:/icons/chevron-down.svg); width: 14px; height: 14px; }
+QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
+              selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
 QDialog { background: #f8f8fa; }
 QLabel { background: transparent; }
 #plusButton { background: transparent; border: none; border-radius: 0;
@@ -126,31 +145,6 @@ static void sendCommand(const QJsonObject &cmd) {
     QByteArray json = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
     rq_command(json.constData());
 }
-static QIcon runnerIcon(const char *name) {
-    return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
-}
-// Tint an SVG icon to a status color (icons are stroke=currentColor
-// style paths; recolor by painting alpha mask).
-static QPixmap tintedPixmap(const char *name, const QColor &color, int size = 16) {
-    QPixmap src = runnerIcon(name).pixmap(size, size);
-    QPixmap out(src.size());
-    out.fill(Qt::transparent);
-    QPainter p(&out);
-    p.drawPixmap(0, 0, src);
-    p.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    p.fillRect(out.rect(), color);
-    return out;
-}
-// iOS status scheme.
-static QColor statusColor(const QString &status, bool unread, bool flashOn) {
-    if (status == "error") return QColor(0xd3, 0x2f, 0x2f);
-    if (status == "needsYou" || unread) return QColor(0xe0, 0x7b, 0x00);
-    if (status == "working") return QColor(0x00, 0xa6, 0x6a);
-    if (status == "starting") return flashOn ? QColor(0x00, 0xa6, 0x6a) : QColor(0xc3, 0xc6, 0xcf);
-    if (status == "stopped") return QColor(0xc3, 0xc6, 0xcf);
-    return QColor(0x8a, 0x8d, 0x99); // idle
-}
-
 static int framelessMessage(QWidget *parent, const QString &title,
                             const QString &text, const QStringList &buttons) {
     frameless::Dialog dialog(parent, title);
@@ -258,13 +252,6 @@ static QString slugify(const QString &name) {
     return out.left(32);
 }
 
-struct ChatInfo {
-    QString host, session, tab, title, status, kind, runtime, cwd, project;
-    QString branch, commit, checkoutTop;
-    bool unread = false;
-    bool isShell() const { return kind == "shell"; }
-};
-
 class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
@@ -278,15 +265,34 @@ public:
         splitter_ = new QSplitter(Qt::Horizontal, this);
         splitter_->setHandleWidth(1);
 
-        tree_ = new QTreeWidget(splitter_);
+        sidebarModel_ = new SidebarModel(this);
+        tree_ = new QTreeView(splitter_);
+        tree_->setObjectName("sidebar");
+        tree_->setModel(sidebarModel_);
+        auto *delegate = new SidebarDelegate(sidebarModel_, tree_);
+        delegate->plusClicked = [this](const QString &host,
+                                       const QPoint &globalTop) {
+            showNewPopup(host, globalTop);
+        };
+        tree_->setItemDelegate(delegate);
         tree_->setHeaderHidden(true);
         tree_->setIndentation(0);
         tree_->setRootIsDecorated(false);
+        tree_->setUniformRowHeights(false);
+        tree_->setMouseTracking(true);
         tree_->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(tree_, &QTreeWidget::itemClicked, this,
-                [this](QTreeWidgetItem *item) { onItemClicked(item); });
-        connect(tree_, &QTreeWidget::customContextMenuRequested, this,
+        connect(tree_, &QTreeView::clicked, this,
+                [this](const QModelIndex &idx) { onItemClicked(idx); });
+        connect(tree_, &QTreeView::customContextMenuRequested, this,
                 [this](const QPoint &pos) { onContextMenu(pos); });
+        // Expand nodes as they first appear; user collapse is
+        // preserved because refreshes no longer rebuild the tree.
+        connect(sidebarModel_, &QAbstractItemModel::rowsInserted, this,
+                [this](const QModelIndex &parent, int first, int last) {
+                    if (parent.isValid()) return;
+                    for (int r = first; r <= last; ++r)
+                        tree_->expand(sidebarModel_->index(r, 0));
+                });
 
         terminal_ = new TerminalWidget(splitter_);
         connect(terminal_, &TerminalWidget::inputBytes, this, [this](const QByteArray &data) {
@@ -333,7 +339,7 @@ public:
         auto *flash = new QTimer(this);
         connect(flash, &QTimer::timeout, this, [this] {
             flashOn_ = !flashOn_;
-            refreshTreeColors();
+            sidebarModel_->setFlash(flashOn_);
         });
         flash->start(600);
     }
@@ -383,7 +389,7 @@ public:
         } else if (type == "hostState") {
             hostStates_[host] = ev["state"].toString();
             hostMessages_[host] = ev["message"].toString();
-            rebuildTree();
+            syncSidebar();
             updateTitleContext();
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
                 pendingPinHost_.clear();
@@ -398,7 +404,7 @@ public:
                     chat.unread = ev["unread"].toBool();
                 }
             }
-            rebuildTree();
+            syncSidebar();
             if (host == currentHost_ && ev["session"].toString() == currentSession_) {
                 updateRightPanel();
                 updateTitleContext();
@@ -492,7 +498,8 @@ protected:
 private:
     QSplitter *splitter_;
     QWidget *rightPanel_;
-    QTreeWidget *tree_;
+    QTreeView *tree_;
+    SidebarModel *sidebarModel_;
     TerminalWidget *terminal_;
     QWidget *titleBar_ = nullptr;
     QLabel *nodeContext_ = nullptr;
@@ -526,9 +533,6 @@ private:
     QString pendingShellCommand_, pendingShellSession_;
     QString filesHost_, filesPathValue_, filesParent_;
     bool flashOn_ = true;
-    // session key host/session -> icon label (flash recolor)
-    QMap<QString, QLabel *> sessionIcons_;
-    QMap<QString, ChatInfo> sessionIconChats_;
 
     // ---- enrollment gate (before main window) ----
     void showEnrollmentDialog() {
@@ -1166,7 +1170,7 @@ private:
                 sendCommand({{"cmd", "connect"}, {"host", id},
                              {"name", host["name"].toString()}});
         }
-        rebuildTree();
+        syncSidebar();
     }
 
     static QStringList paneSessions(const QJsonObject &pane) {
@@ -1216,7 +1220,7 @@ private:
             }
         }
         chatsByHost_[host] = chats;
-        rebuildTree();
+        syncSidebar();
         if (host == currentHost_) { updateRightPanel(); updateTitleContext(); }
         if (host == pendingOpenHost_) {
             for (const auto &chat : chats) {
@@ -1230,14 +1234,11 @@ private:
         }
     }
 
-    // ---- left sidebar ----
+    // ---- left sidebar (model/view, incremental sync) ----
     // Nodes: local, online+paired, online unpaired, offline
-    // (stable). Sessions flat under
-    // node, agents then terminals, two-line rows, status icon color.
-    void rebuildTree() {
-        tree_->clear();
-        sessionIcons_.clear();
-        sessionIconChats_.clear();
+    // (stable). Sessions flat under node, agents then terminals.
+    // The model diffs; no full rebuild on refresh/status ticks.
+    void syncSidebar() {
         QVector<QJsonObject> ordered;
         for (const auto &v : hosts_) ordered.append(v.toObject());
         auto rank = [this](const QJsonObject &h) {
@@ -1249,122 +1250,33 @@ private:
                          [&](const QJsonObject &a, const QJsonObject &b) {
                              return rank(a) < rank(b);
                          });
+        QVector<SidebarNode> nodes;
         for (const auto &host : ordered) {
-            QString id = host["id"].toString();
-            bool online = host["online"].toBool();
-            bool isSelf = host["self"].toBool() || id == selfId_;
-            auto *nodeItem = new QTreeWidgetItem(tree_);
-            nodeItem->setData(0, Qt::UserRole, id);
-            nodeItem->setData(0, Qt::UserRole + 1, "node");
-            nodeItem->setSizeHint(0, QSize(0, 30));
-            tree_->setItemWidget(nodeItem, 0,
-                                 makeNodeRow(id, host["name"].toString(), isSelf, online));
-            nodeItem->setExpanded(true);
-
-            QVector<ChatInfo> chats = chatsByHost_.value(id);
-            std::stable_partition(chats.begin(), chats.end(),
+            SidebarNode node;
+            node.id = host["id"].toString();
+            node.name = host["name"].toString();
+            node.online = host["online"].toBool();
+            node.isSelf = host["self"].toBool() || node.id == selfId_;
+            node.paired = pairedIds_.contains(node.id);
+            node.sessions = chatsByHost_.value(node.id);
+            std::stable_partition(node.sessions.begin(), node.sessions.end(),
                                   [](const ChatInfo &c) { return !c.isShell(); });
-            for (const auto &chat : chats) {
-                auto *item = new QTreeWidgetItem(nodeItem);
-                item->setData(0, Qt::UserRole, id);
-                item->setData(0, Qt::UserRole + 1, "chat");
-                item->setData(0, Qt::UserRole + 2, chat.session);
-                item->setSizeHint(0, QSize(0, 40));
-                tree_->setItemWidget(item, 0, makeSessionRow(chat));
-                if (id == currentHost_ && chat.session == currentSession_)
-                    tree_->setCurrentItem(item);
-            }
+            nodes.append(node);
         }
-    }
-
-    QWidget *makeNodeRow(const QString &id, const QString &name,
-                         bool isSelf, bool online) {
-        auto *row = new QWidget(tree_);
-        row->setAttribute(Qt::WA_TransparentForMouseEvents, false);
-        auto *layout = new QHBoxLayout(row);
-        layout->setContentsMargins(10, 2, 4, 2);
-        layout->setSpacing(6);
-        auto *icon = new QLabel(row);
-        QColor color = isSelf ? QColor(0x00, 0xa6, 0x6a)
-                       : online ? QColor(0x1c, 0x1d, 0x22)
-                                : QColor(0xc3, 0xc6, 0xcf);
-        icon->setPixmap(tintedPixmap(isSelf ? "laptop.svg" : "server.svg", color));
-        layout->addWidget(icon);
-        auto *label = new QLabel(name, row);
-        QFont f = label->font(); f.setBold(true); label->setFont(f);
-        if (!online && !isSelf)
-            label->setStyleSheet("color:#9a9daa;");
-        layout->addWidget(label);
-        if (isSelf) {
-            auto *tag = new QLabel("本机", row);
-            tag->setStyleSheet("color:#8a8d99; font-size:11px;");
-            layout->addWidget(tag);
-        }
-        layout->addStretch();
-        if (online || isSelf) {
-            auto *plus = new QPushButton("+", row);
-            plus->setObjectName("plusButton");
-            plus->setFixedSize(24, 24);
-            plus->setFocusPolicy(Qt::NoFocus);
-            plus->setToolTip("在此节点新建会话");
-            connect(plus, &QPushButton::clicked, this, [this, id, plus] {
-                showNewPopup(id, plus);
-            });
-            layout->addWidget(plus);
-        }
-        return row;
-    }
-
-    QWidget *makeSessionRow(const ChatInfo &chat) {
-        auto *row = new QWidget(tree_);
-        auto *layout = new QHBoxLayout(row);
-        layout->setContentsMargins(28, 3, 8, 3);
-        layout->setSpacing(7);
-        auto *icon = new QLabel(row);
-        icon->setPixmap(tintedPixmap(chat.isShell() ? "terminal.svg" : "bot.svg",
-                                     statusColor(chat.status, chat.unread, flashOn_)));
-        icon->setAlignment(Qt::AlignTop);
-        layout->addWidget(icon);
-        QString key = chat.host + "/" + chat.session;
-        sessionIcons_[key] = icon;
-        sessionIconChats_[key] = chat;
-        auto *texts = new QVBoxLayout;
-        texts->setSpacing(0);
-        texts->setContentsMargins(0, 0, 0, 0);
-        auto *title = new QLabel(chat.title, row);
-        if (chat.unread || chat.status == "needsYou") {
-            QFont f = title->font(); f.setBold(true); title->setFont(f);
-        }
-        if (chat.status == "stopped")
-            title->setStyleSheet("color:#8a8d99;");
-        title->setTextFormat(Qt::PlainText);
-        texts->addWidget(title);
-        QString sub = chat.project;
-        if (!chat.cwd.isEmpty())
-            sub = sub.isEmpty() ? chat.cwd : sub + " · " + chat.cwd;
-        if (!sub.isEmpty()) {
-            auto *subLabel = new QLabel(sub, row);
-            subLabel->setStyleSheet("color:#8a8d99; font-size:11px;");
-            subLabel->setTextFormat(Qt::PlainText);
-            texts->addWidget(subLabel);
-        }
-        layout->addLayout(texts, 1);
-        return row;
-    }
-
-    void refreshTreeColors() {
-        for (auto it = sessionIcons_.begin(); it != sessionIcons_.end(); ++it) {
-            const ChatInfo &chat = sessionIconChats_[it.key()];
-            if (chat.status == "starting")
-                it.value()->setPixmap(tintedPixmap(
-                    chat.isShell() ? "terminal.svg" : "bot.svg",
-                    statusColor(chat.status, chat.unread, flashOn_)));
+        sidebarModel_->sync(nodes);
+        // Keep the open session selected without disturbing an
+        // existing selection/scroll position.
+        if (!currentHost_.isEmpty() && !currentSession_.isEmpty()) {
+            QModelIndex idx = sidebarModel_->indexForSession(
+                currentHost_, currentSession_);
+            if (idx.isValid() && tree_->currentIndex() != idx)
+                tree_->setCurrentIndex(idx);
         }
     }
 
     // + popup: left edge aligned with sidebar right border, top at
     // clicked node row, floating over center; + stays visible.
-    void showNewPopup(const QString &host, QPushButton *plus) {
+    void showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
         auto *popup = new QFrame(this, Qt::Popup);
         popup->setObjectName("newPopup");
         popup->setAttribute(Qt::WA_DeleteOnClose);
@@ -1411,8 +1323,7 @@ private:
         // Align left edge to sidebar right border (global), top to
         // the clicked node row.
         QPoint sidebarRight = tree_->mapToGlobal(QPoint(tree_->width(), 0));
-        QPoint plusTop = plus->mapToGlobal(QPoint(0, 0));
-        popup->move(sidebarRight.x(), plusTop.y() - 4);
+        popup->move(sidebarRight.x(), rowGlobalTop.y() - 4);
         popup->show();
     }
 
@@ -1498,9 +1409,9 @@ private:
         return nullptr;
     }
 
-    void onItemClicked(QTreeWidgetItem *item) {
-        QString host = item->data(0, Qt::UserRole).toString();
-        QString kind = item->data(0, Qt::UserRole + 1).toString();
+    void onItemClicked(const QModelIndex &idx) {
+        QString host = idx.data(SidebarModel::NodeIdRole).toString();
+        QString kind = idx.data(SidebarModel::KindRole).toString();
         if (kind == "node") {
             if (host != selfId_ && hostOnline_.value(host) &&
                 hostStates_.value(host) != "connected")
@@ -1508,7 +1419,7 @@ private:
             return;
         }
         if (kind != "chat") return;
-        const ChatInfo *chat = findChat(host, item->data(0, Qt::UserRole + 2).toString());
+        const ChatInfo *chat = findChat(host, idx.data(SidebarModel::SessionRole).toString());
         if (chat) openChat(*chat);
     }
 
@@ -1544,27 +1455,21 @@ private:
     }
 
     void onContextMenu(const QPoint &pos) {
-        QTreeWidgetItem *item = tree_->itemAt(pos);
-        if (!item) return;
-        QString host = item->data(0, Qt::UserRole).toString();
-        QString kind = item->data(0, Qt::UserRole + 1).toString();
+        QModelIndex idx = tree_->indexAt(pos);
+        if (!idx.isValid()) return;
+        QString host = idx.data(SidebarModel::NodeIdRole).toString();
+        QString kind = idx.data(SidebarModel::KindRole).toString();
         QMenu menu(this);
         if (kind == "node") {
             menu.addAction("新建会话…", this, [this, host, pos] {
-                // Anchor like + popup at sidebar right border.
-                auto *anchor = new QPushButton(this);
-                anchor->setGeometry(tree_->width() - 28,
-                                    tree_->viewport()->mapTo(this, pos).y(), 24, 24);
-                anchor->hide();
-                showNewPopup(host, anchor);
-                anchor->deleteLater();
+                showNewPopup(host, tree_->viewport()->mapToGlobal(pos));
             });
             if (host != selfId_)
                 menu.addAction("连接/配对", this, [this, host] {
                     ensureConnected(host);
                 });
         } else if (kind == "chat") {
-            const ChatInfo *found = findChat(host, item->data(0, Qt::UserRole + 2).toString());
+            const ChatInfo *found = findChat(host, idx.data(SidebarModel::SessionRole).toString());
             if (!found) return;
             ChatInfo chat = *found;
             menu.addAction("打开", this, [this, chat] { openChat(chat); });
