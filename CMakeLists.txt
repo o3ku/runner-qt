@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.21)
+project(runner-qt CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+
+# Rust protocol core, built by cargo before cmake (see CI / README).
+# Override with -DRQ_CORE_LIB=/path/to/librunner_qt_core.a if needed.
+if(NOT RQ_CORE_LIB)
+    if(WIN32)
+        set(RQ_CORE_LIB "${CMAKE_SOURCE_DIR}/target/release/runner_qt_core.lib")
+    else()
+        set(RQ_CORE_LIB "${CMAKE_SOURCE_DIR}/target/release/librunner_qt_core.a")
+    endif()
+endif()
+
+add_executable(runner-qt app/main.cpp)
+target_include_directories(runner-qt PRIVATE include)
+target_link_libraries(runner-qt PRIVATE Qt6::Widgets "${RQ_CORE_LIB}")
+if(WIN32)
+    target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll)
+    set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
+endif()

@@ -1,0 +1,5 @@
+/target
+/build
+/dist
+/vcpkg_installed
+*.zip

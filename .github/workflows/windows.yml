@@ -1,0 +1,57 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
+  VCPKG_INSTALLED_DIR: ${{ github.workspace }}\vcpkg_installed
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Qt static bundle
+        uses: o3ku/qt-static@v1
+        with:
+          tag: qt6-win2022-20261024-0201
+          dest: ${{ github.workspace }}/vcpkg_installed
+
+      - name: Build Rust core
+        shell: pwsh
+        run: |
+          cargo test --release
+          cargo build --release
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Qt app
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:VCPKG_INSTALLED_DIR\x64-windows-static-md" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+          cmake --build build
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build\runner-qt.exe dist\
+          Compress-Archive dist\* runner-qt-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-qt-windows
+          path: runner-qt-windows.zip

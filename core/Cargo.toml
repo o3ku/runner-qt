@@ -1,0 +1,8 @@
+[package]
+name = "runner-qt-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "runner_qt_core"
+crate-type = ["staticlib", "rlib"]
