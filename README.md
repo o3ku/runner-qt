@@ -3,8 +3,9 @@
 A Qt desktop client for Runner, with a UI owned by its user instead of
 the upstream GPUI app. Rust protocol core + Qt Widgets UI.
 
-Layout mirrors the original: left nodes+chats, center terminal,
-right session info. No crew/mission UI.
+Layout mirrors the original: left nodes with Agents/Terminals
+sections, center terminal, right Files/Changes tabs. No
+crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
 ## Status (prototype 0.2.0)
 
@@ -14,10 +15,17 @@ Working (pending device verification on Windows):
 - Per-node companion channel: CPace PIN pairing, Noise IK reconnect,
   records framing/credit, 15s ping with half-open detection,
   reconnect backoff (cap 60s), paused-host handling
-- Left tree: all nodes and their chats with iOS status colors
-  (error red, needsYou/unread orange, working green, starting
-  flashing green, idle grey, stopped light grey); create / delete
-  (archive) / rename chat via toolbar and context menu
+- Left tree: all nodes, sessions grouped under Agents / Terminals
+  (shell kind) with iOS status colors (error red, needsYou/unread
+  orange, working green, starting flashing green, idle grey,
+  stopped light grey); create chat (StartChat) / terminal
+  (StartShell) / delete (archive) / rename via titlebar and
+  context menu
+- Right sidebar Files/Changes tabs. Protocol limits: companion has
+  no file-listing or changes/diff request. Files is a folder
+  browser over the Folders action (subfolder names only, rooted at
+  the session cwd); Changes shows checkout branch/commit from
+  overview plus an honest empty state
 - Center terminal: **minimal built-in VT renderer** (not
   libghostty-vt yet) — cell grid, SGR 16/256/truecolor, alt screen,
   scroll region, scrollback (wheel), REP expansion, IME commit,
@@ -26,7 +34,7 @@ Working (pending device verification on Windows):
 
 Stubbed / missing:
 - libghostty-vt rendering (planned replacement for the VT renderer)
-- Right panel is session info only (no files/markdown preview)
+- Files tab lists folders only and Changes has no diff (protocol limits above); no markdown preview
 - No text selection/copy in terminal, no mouse reporting
 - Mission/crew sessions are not listed (tabs only)
 - This machine itself （本机） shows no chats: the client never
@@ -77,9 +85,10 @@ splitter widths and window geometry persist across restarts.
 
 ## Attribution
 
-The frameless window frame (`app/window_frame.{h,cpp}`) is adapted
-from [LingCore/WinShun](https://github.com/LingCore/WinShun)
-`src/app/WindowFrame` (Copyright (c) 2026 LingCore, MIT; notice in
-the file). Visual style also references
-[mg-chao/snow-shot](https://github.com/mg-chao/snow-shot); no code
-was taken from it (its main app is GPL-3.0-or-later).
+Frameless chrome uses `app/FramelessWin.h` (supplied by the project
+owner; Win7-11 snap/shadow, frameless dialogs). It reads glyph
+colors from `app/Theme.h`.
+
+Icons in `app/icons/` (app icon + Lucide-style SVGs) are taken from
+upstream [yicheng47/runner](https://github.com/yicheng47/runner)
+assets (MIT, Copyright (c) 2026 Yicheng Wang; see NOTICE).

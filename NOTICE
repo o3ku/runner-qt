@@ -1,0 +1,5 @@
+runner-qt icon resources (app/icons/: app-icon.png/.ico and the
+Lucide-style SVG icons) are taken from yicheng47/runner
+(https://github.com/yicheng47/runner), MIT License,
+Copyright (c) 2026 Yicheng Wang (Jason Wang). The full MIT text
+applies to those assets; see the upstream LICENSE file.

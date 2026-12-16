@@ -236,7 +236,8 @@ pub extern "C" fn rq_init(
 /// enroll | refreshNodes | connect{host,name} | pair{host,name,pin} |
 /// openSession{host,session,cols,rows} | input{host,session,data(base64)} |
 /// resize{host,session,cols,rows} | takeControl{...} | closeSession{host,session} |
-/// createChat{host,project?,cols,rows} | deleteChat{host,tab} |
+/// createChat{host,project?,cols,rows} | createShell{host,project?,cwd?,cols,rows} |
+/// folders{host,path?} | deleteChat{host,tab} |
 /// renameChat{host,tab,name} | resumeSession{host,session,cols,rows} |
 /// markViewed{host,session}
 #[no_mangle]
@@ -273,6 +274,19 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
             if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
             send_to_host(host, msg, "startChat");
+        }
+        "createShell" => {
+            let mut msg = json!({"type":"startShell","cols":cols,"rows":rows});
+            if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
+            if let Some(c) = cmd["cwd"].as_str() { msg["cwd"] = json!(c); }
+            send_to_host(host, msg, "startShell");
+        }
+        "folders" => {
+            // Companion Folders action: subfolder names of a path
+            // (directory picker primitive; no file listing exists).
+            let mut msg = json!({"type":"folders"});
+            if let Some(path) = cmd["path"].as_str() { msg["path"] = json!(path); }
+            send_to_host(host, msg, "folders");
         }
         "deleteChat" => send_to_host(host, json!({"type":"archive",
             "target":{"kind":"tab","id":cmd["tab"]}}), "archive"),

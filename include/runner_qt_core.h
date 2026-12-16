@@ -21,6 +21,7 @@ void rq_init(rq_event_callback callback, void *ctx);
  * openSession{host,session,cols,rows}, input{host,session,data},
  * resize/takeControl{host,session,cols,rows},
  * closeSession{host,session}, createChat{host,project?,cols,rows},
+ * createShell{host,project?,cwd?,cols,rows}, folders{host,path?},
  * deleteChat{host,tab}, renameChat{host,tab,name},
  * resumeSession{host,session,cols,rows}, markViewed{host,session}.
  * input data is base64. */
