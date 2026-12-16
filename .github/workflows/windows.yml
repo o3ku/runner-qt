@@ -47,6 +47,8 @@ jobs:
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
             -DVCPKG_MANIFEST_MODE=OFF
           cmake --build build
+          .\build\panel-layout-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
 
       - name: Package
         shell: pwsh

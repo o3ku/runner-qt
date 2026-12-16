@@ -24,3 +24,9 @@ if(WIN32)
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll)
     set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
 endif()
+
+# Pure-logic test for panel width math (no Qt widgets needed).
+enable_testing()
+add_executable(panel-layout-test tests/panel_layout_test.cpp)
+target_include_directories(panel-layout-test PRIVATE app)
+add_test(NAME panel-layout COMMAND panel-layout-test)

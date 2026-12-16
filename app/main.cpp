@@ -29,6 +29,7 @@
 #include <QVBoxLayout>
 
 #include "runner_qt_core.h"
+#include "panel_layout.h"
 #include "terminal.h"
 
 // Light theme after upstream Runner Light (theme.rs RUNNER_LIGHT):
@@ -133,6 +134,20 @@ public:
         rightLayout->addWidget(resumeButton_);
         rightLayout->addStretch();
 
+        splitter->setCollapsible(0, false);
+        splitter->setCollapsible(1, false);
+        splitter->setCollapsible(2, false);
+        tree_->setMinimumWidth(160);
+        terminal_->setMinimumWidth(200);
+        right->setMinimumWidth(160);
+        connect(splitter, &QSplitter::splitterMoved, this, [this](int, int) {
+            // Remember widths the user drags to (visible panels only).
+            QList<int> sizes = splitter_->sizes();
+            if (sizes.size() == 3) {
+                if (!tree_->isHidden() && sizes[0] > 0) leftWidth_ = sizes[0];
+                if (!rightPanel_->isHidden() && sizes[2] > 0) rightWidth_ = sizes[2];
+            }
+        });
         splitter->setStretchFactor(0, 0);
         splitter->setStretchFactor(1, 1);
         splitter->setStretchFactor(2, 0);
@@ -156,14 +171,14 @@ public:
         toolbar->addSeparator();
         toggleLeft_ = toolbar->addAction("左栏");
         toggleLeft_->setCheckable(true);
-        toggleLeft_->setChecked(tree_->isVisible());
+        toggleLeft_->setChecked(!tree_->isHidden());
         toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
         connect(toggleLeft_, &QAction::toggled, this, [this](bool on) {
             setPanelVisible(tree_, on);
         });
         toggleRight_ = toolbar->addAction("右栏");
         toggleRight_->setCheckable(true);
-        toggleRight_->setChecked(rightPanel_->isVisible());
+        toggleRight_->setChecked(!rightPanel_->isHidden());
         toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
         connect(toggleRight_, &QAction::toggled, this, [this](bool on) {
             setPanelVisible(rightPanel_, on);
@@ -268,7 +283,8 @@ private:
     TerminalWidget *terminal_;
     QAction *toggleLeft_ = nullptr;
     QAction *toggleRight_ = nullptr;
-    QList<int> lastSizes_;
+    int leftWidth_ = panel_layout::kDefaultLeftWidth;
+    int rightWidth_ = panel_layout::kDefaultRightWidth;
     QLabel *infoLabel_;
     QPushButton *resumeButton_;
     QJsonArray hosts_;
@@ -281,21 +297,35 @@ private:
     bool flashOn_ = true;
 
 
+    void applyPanelSizes() {
+        panel_layout::Sizes sizes = panel_layout::compute(
+            splitter_->width(), !tree_->isHidden(), leftWidth_,
+            !rightPanel_->isHidden(), rightWidth_);
+        splitter_->setSizes({sizes.left, sizes.center, sizes.right});
+    }
+
     void setPanelVisible(QWidget *panel, bool visible) {
-        if (panel->isVisible() == visible) return;
-        if (!visible) lastSizes_ = splitter_->sizes();
-        panel->setVisible(visible);
-        if (visible && lastSizes_.size() == 3) {
-            // Restore remembered widths; center absorbs the delta.
-            QList<int> sizes = lastSizes_;
-            int total = splitter_->width();
-            int side = (tree_->isVisible() ? sizes[0] : 0) +
-                       (rightPanel_->isVisible() ? sizes[2] : 0);
-            sizes[1] = qMax(200, total - side);
-            if (!tree_->isVisible()) sizes[0] = 0;
-            if (!rightPanel_->isVisible()) sizes[2] = 0;
-            splitter_->setSizes(sizes);
+        // isHidden(), not isVisible(): the latter is also false while
+        // an ancestor is unshown, which desynced the toggle actions.
+        if (panel->isHidden() == !visible) {
+            // Already in the requested state; still re-apply sizes so
+            // a visible panel stuck at width 0 (persisted by the old
+            // version) recovers instead of staying unreachable.
+            if (visible) applyPanelSizes();
+            return;
         }
+        if (!visible) {
+            // Remember this panel's own width only. The old code
+            // saved all three sizes, so hiding the second panel
+            // overwrote the first panel's width with 0.
+            QList<int> sizes = splitter_->sizes();
+            if (sizes.size() == 3) {
+                if (panel == tree_ && sizes[0] > 0) leftWidth_ = sizes[0];
+                if (panel == rightPanel_ && sizes[2] > 0) rightWidth_ = sizes[2];
+            }
+        }
+        panel->setVisible(visible);
+        applyPanelSizes();
         saveLayout();
     }
 
@@ -303,19 +333,44 @@ private:
         QSettings settings;
         QByteArray geometry = settings.value("window/geometry").toByteArray();
         if (!geometry.isEmpty()) restoreGeometry(geometry);
+        // Remembered widths, sanitized: the buggy version persisted
+        // splitter state with 0 width for hidden panels, and
+        // restoring that made them impossible to reopen. Prefer the
+        // explicit width keys; fall back to splitter state sizes,
+        // always through saneWidth().
+        leftWidth_ = panel_layout::saneWidth(
+            settings.value("window/leftWidth", 0).toInt(),
+            panel_layout::kDefaultLeftWidth);
+        rightWidth_ = panel_layout::saneWidth(
+            settings.value("window/rightWidth", 0).toInt(),
+            panel_layout::kDefaultRightWidth);
         QByteArray state = settings.value("window/splitter").toByteArray();
-        if (!state.isEmpty()) splitter_->restoreState(state);
-        lastSizes_ = splitter_->sizes();
+        if (!state.isEmpty() && splitter_->restoreState(state)) {
+            QList<int> sizes = splitter_->sizes();
+            if (sizes.size() == 3) {
+                if (!settings.contains("window/leftWidth"))
+                    leftWidth_ = panel_layout::saneWidth(
+                        sizes[0], panel_layout::kDefaultLeftWidth);
+                if (!settings.contains("window/rightWidth"))
+                    rightWidth_ = panel_layout::saneWidth(
+                        sizes[2], panel_layout::kDefaultRightWidth);
+            }
+        }
         tree_->setVisible(settings.value("window/leftVisible", true).toBool());
         rightPanel_->setVisible(settings.value("window/rightVisible", true).toBool());
+        applyPanelSizes();
     }
 
     void saveLayout() {
         QSettings settings;
         settings.setValue("window/geometry", saveGeometry());
         settings.setValue("window/splitter", splitter_->saveState());
-        settings.setValue("window/leftVisible", tree_->isVisible());
-        settings.setValue("window/rightVisible", rightPanel_->isVisible());
+        settings.setValue("window/leftVisible", !tree_->isHidden());
+        settings.setValue("window/rightVisible", !rightPanel_->isHidden());
+        settings.setValue("window/leftWidth",
+                          panel_layout::saneWidth(leftWidth_, panel_layout::kDefaultLeftWidth));
+        settings.setValue("window/rightWidth",
+                          panel_layout::saneWidth(rightWidth_, panel_layout::kDefaultRightWidth));
     }
 
     void closeEvent(QCloseEvent *event) override {
