@@ -54,5 +54,7 @@ signals:
 
 private:
     struct Impl;
+    friend struct Impl;
     Impl *impl_;
+    Impl *impl() const { return impl_; }
 };

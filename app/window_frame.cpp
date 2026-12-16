@@ -34,7 +34,7 @@ bool covers(QWidget *widget, QPoint windowPos) {
 LRESULT CALLBACK frameProc(HWND hwnd, UINT message, WPARAM wParam,
                            LPARAM lParam, UINT_PTR, DWORD_PTR data) {
     auto *frame = reinterpret_cast<WindowFrame *>(data);
-    auto *impl = frame->impl_;
+    auto *impl = frame->impl();
     switch (message) {
     case WM_NCCALCSIZE:
         // Whole frame is client area; maximised, clamp to the work
