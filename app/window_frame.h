@@ -49,12 +49,12 @@ public:
                 QWidget *maximizeButton, QObject *parent = nullptr);
     ~WindowFrame() override;
 
+    struct Impl;
+    Impl *impl() const { return impl_; }
+
 signals:
     void maximizeStateChanged(bool hovered, bool pressed);
 
 private:
-    struct Impl;
-    friend struct Impl;
     Impl *impl_;
-    Impl *impl() const { return impl_; }
 };
