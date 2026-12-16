@@ -238,6 +238,9 @@ class SidebarDelegate : public QStyledItemDelegate {
 public:
     std::function<void(const QString &host, const QPoint &globalTop)>
         plusClicked;
+signals:
+    void hoverChanged(const QModelIndex &idx);
+public:
     explicit SidebarDelegate(SidebarModel *model, QObject *parent = nullptr)
         : QStyledItemDelegate(parent), model_(model) {}
 
@@ -348,7 +351,10 @@ public:
             }
         }
         if (event->type() == QEvent::MouseMove) {
+            bool was = plusRect(option.rect).contains(hoverPos_);
             hoverPos_ = static_cast<QMouseEvent *>(event)->pos();
+            if (was != plusRect(option.rect).contains(hoverPos_))
+                emit hoverChanged(idx);
         }
         return false;
     }

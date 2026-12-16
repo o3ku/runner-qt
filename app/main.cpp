@@ -15,7 +15,9 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
+#include <QListView>
+#include <QStandardItemModel>
+#include <QStringListModel>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMouseEvent>
@@ -33,7 +35,6 @@
 #include <QTimer>
 #include <QAbstractButton>
 #include <QTreeView>
-#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -76,10 +77,10 @@ QTreeView#sidebar { background: #e2e4e9; border: none; outline: none;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; }
 QTreeView#sidebar::item { padding: 0; border: none; }
 QTreeView#sidebar::branch { background: #e2e4e9; }
-QTreeWidget { background: #e2e4e9; border: none; outline: none; }
 #filesTree { background: #f8f8fa; }
-#filesTree::branch { background: #f8f8fa; }
+#filesTree { border: none; outline: none; }
 #filesTree::item { padding: 3px 4px; }
+#filesTree::item:selected { background: #d6d9e0; color: #1c1d22; }
 QSplitter::handle { background: #d9dbe1; }
 QSplitter::handle:horizontal { width: 1px; }
 QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
@@ -270,6 +271,8 @@ public:
         tree_->setObjectName("sidebar");
         tree_->setModel(sidebarModel_);
         auto *delegate = new SidebarDelegate(sidebarModel_, tree_);
+        connect(delegate, &SidebarDelegate::hoverChanged, tree_,
+                [this](const QModelIndex &idx) { tree_->update(idx); });
         delegate->plusClicked = [this](const QString &host,
                                        const QPoint &globalTop) {
             showNewPopup(host, globalTop);
@@ -282,6 +285,8 @@ public:
         tree_->setMouseTracking(true);
         tree_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(tree_, &QTreeView::clicked, this,
+                [this](const QModelIndex &idx) { onItemClicked(idx); });
+        connect(tree_, &QTreeView::activated, this,
                 [this](const QModelIndex &idx) { onItemClicked(idx); });
         connect(tree_, &QTreeView::customContextMenuRequested, this,
                 [this](const QPoint &pos) { onContextMenu(pos); });
@@ -509,7 +514,9 @@ private:
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
     QTabWidget *rightTabs_ = nullptr;
-    QTreeWidget *filesTree_ = nullptr;
+    QListView *filesTree_ = nullptr;
+    QStandardItemModel *filesModel_ = nullptr;
+    QPushButton *filesUpButton_ = nullptr;
     QLabel *filesPath_ = nullptr;
     QLabel *changesLabel_ = nullptr;
     QLabel *infoLabel_ = nullptr;
@@ -581,6 +588,9 @@ private:
         row->addWidget(quit);
         layout->addLayout(row);
         enrollDialog_->contentLayout()->addWidget(body);
+        connect(enrollDialog_, &QDialog::finished, this, [this](int) {
+            if (!enrolled_ && !isVisible()) QApplication::quit();
+        });
         enrollDialog_->show();
     }
     void updateEnrollmentDialog(const QJsonObject &ev) {
@@ -619,9 +629,10 @@ private:
         title->setObjectName("appTitle");
         row->addWidget(title);
         nodeContext_ = new QLabel("", bar);
-        row->addWidget(nodeContext_);
-        row->addStretch();
-
+        nodeContext_->setSizePolicy(QSizePolicy::Ignored,
+                                    QSizePolicy::Preferred);
+        nodeContext_->setMinimumWidth(0);
+        row->addWidget(nodeContext_, 1);
         auto addBtn = [this, bar, row](const char *icon, const QString &tip) {
             auto *action = new QAction(runnerIcon(icon), "", this);
             action->setToolTip(tip);
@@ -706,6 +717,8 @@ private:
         filesLayout->setContentsMargins(8, 8, 8, 8);
         auto *pathRow = new QHBoxLayout;
         auto *upButton = new QPushButton("↑ 上级", filesPage);
+        filesUpButton_ = upButton;
+        upButton->setEnabled(false);
         connect(upButton, &QPushButton::clicked, this, [this] {
             if (!filesParent_.isEmpty() && !filesHost_.isEmpty())
                 requestFolders(filesHost_, filesParent_);
@@ -715,13 +728,15 @@ private:
         filesPath_->setWordWrap(true);
         pathRow->addWidget(filesPath_, 1);
         filesLayout->addLayout(pathRow);
-        filesTree_ = new QTreeWidget(filesPage);
+        filesModel_ = new QStandardItemModel(filesPage);
+        filesTree_ = new QListView(filesPage);
         filesTree_->setObjectName("filesTree");
-        filesTree_->setHeaderHidden(true);
+        filesTree_->setModel(filesModel_);
         filesTree_->setIconSize(QSize(16, 16));
-        connect(filesTree_, &QTreeWidget::itemDoubleClicked, this,
-                [this](QTreeWidgetItem *item) {
-                    QString path = item->data(0, Qt::UserRole).toString();
+        filesTree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        connect(filesTree_, &QListView::doubleClicked, this,
+                [this](const QModelIndex &idx) {
+                    QString path = idx.data(Qt::UserRole).toString();
                     if (!path.isEmpty() && !filesHost_.isEmpty())
                         requestFolders(filesHost_, path);
                 });
@@ -772,23 +787,28 @@ private:
         filesPathValue_ = result["path"].toString();
         filesParent_ = result["parent"].toString();
         filesPath_->setText(filesPathValue_);
-        filesTree_->clear();
+        filesUpButton_->setEnabled(!filesParent_.isEmpty());
+        filesModel_->clear();
         QString sep = filesPathValue_.contains('\\') ? "\\" : "/";
         QString base = filesPathValue_;
         if (!base.endsWith(sep)) base += sep;
         for (const auto &value : result["drives"].toArray()) {
-            auto *item = new QTreeWidgetItem(filesTree_, {value.toString()});
-            item->setIcon(0, runnerIcon("monitor.svg"));
-            item->setData(0, Qt::UserRole, value.toString());
+            auto *item = new QStandardItem(runnerIcon("monitor.svg"),
+                                           value.toString());
+            item->setData(value.toString(), Qt::UserRole);
+            filesModel_->appendRow(item);
         }
         for (const auto &value : result["folders"].toArray()) {
             QString name = value.toString();
-            auto *item = new QTreeWidgetItem(filesTree_, {name});
-            item->setIcon(0, runnerIcon("folder.svg"));
-            item->setData(0, Qt::UserRole, base + name);
+            auto *item = new QStandardItem(runnerIcon("folder.svg"), name);
+            item->setData(base + name, Qt::UserRole);
+            filesModel_->appendRow(item);
         }
-        if (filesTree_->topLevelItemCount() == 0)
-            new QTreeWidgetItem(filesTree_, {"（无子目录）"});
+        if (filesModel_->rowCount() == 0) {
+            auto *item = new QStandardItem("（无子目录）");
+            item->setEnabled(false);
+            filesModel_->appendRow(item);
+        }
     }
 
     void updateRightPanel() {
@@ -815,7 +835,8 @@ private:
         resumeButton_->setVisible(chat->status == "stopped");
         // Root Files at the session cwd (only when it changes).
         if (filesHost_ != chat->host || filesPathValue_ != chat->cwd) {
-            filesTree_->clear();
+            filesModel_->clear();
+            filesUpButton_->setEnabled(false);
             requestFolders(chat->host, chat->cwd);
         }
     }
@@ -918,6 +939,9 @@ private:
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
         aForm->addRow("主题", new QLabel("浅色（Runner Light）", appearance));
+        auto *fontNote = new QLabel("字体修改点「确定」后生效；自定义 Agent/终端修改即时保存。", appearance);
+        fontNote->setWordWrap(true);
+        aForm->addRow(fontNote);
         pages->addWidget(appearance);
         // 终端
         auto *termPage = new QWidget(pages);
@@ -955,6 +979,11 @@ private:
             auto *row = new QHBoxLayout;
             auto *add = new QPushButton("添加", page);
             auto *del = new QPushButton("删除选中", page);
+            del->setEnabled(false);
+            connect(table, &QTableWidget::itemSelectionChanged, del,
+                    [table, del] {
+                        del->setEnabled(!table->selectedItems().isEmpty());
+                    });
             connect(add, &QPushButton::clicked, table, [table] {
                 table->insertRow(table->rowCount());
             });
@@ -1072,24 +1101,36 @@ private:
             enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                       : "未注册", account));
         accLayout->addWidget(new QLabel("已配对节点（解除配对后需重新输入 PIN）：", account));
-        auto *pairedList = new QListWidget(account);
+        auto *pairedModel = new QStringListModel(account);
+        auto *pairedList = new QListView(account);
+        pairedList->setModel(pairedModel);
+        pairedList->setEditTriggers(QAbstractItemView::NoEditTriggers);
         QMap<QString, QString> pairedIds;
+        QStringList pairedNames;
         for (const auto &v : hosts_) {
             QJsonObject h = v.toObject();
             QString id = h["id"].toString();
             if (id != selfId_ && hostStates_.contains(id)) {
-                pairedList->addItem(h["name"].toString());
+                pairedNames.append(h["name"].toString());
                 pairedIds[h["name"].toString()] = id;
             }
         }
+        pairedModel->setStringList(pairedNames);
         accLayout->addWidget(pairedList, 1);
         auto *unpair = new QPushButton("解除选中节点配对", account);
-        connect(unpair, &QPushButton::clicked, this, [this, pairedList, pairedIds] {
-            auto *item = pairedList->currentItem();
-            if (!item) return;
-            QString name = item->text();
+        unpair->setEnabled(false);
+        connect(pairedList->selectionModel(),
+                &QItemSelectionModel::selectionChanged, unpair,
+                [pairedList, unpair] {
+                    unpair->setEnabled(pairedList->currentIndex().isValid());
+                });
+        connect(unpair, &QPushButton::clicked, this,
+                [this, pairedList, pairedModel, pairedIds] {
+            QModelIndex idx = pairedList->currentIndex();
+            if (!idx.isValid()) return;
+            QString name = idx.data().toString();
             sendCommand({{"cmd", "unpair"}, {"host", pairedIds.value(name)}});
-            delete item;
+            pairedModel->removeRow(idx.row());
             showToast("已解除配对：" + name);
         });
         accLayout->addWidget(unpair);
@@ -1461,6 +1502,7 @@ private:
         QString kind = idx.data(SidebarModel::KindRole).toString();
         QMenu menu(this);
         if (kind == "node") {
+            if (host == selfId_ || hostOnline_.value(host))
             menu.addAction("新建会话…", this, [this, host, pos] {
                 showNewPopup(host, tree_->viewport()->mapToGlobal(pos));
             });
