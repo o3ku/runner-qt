@@ -1,27 +1,286 @@
 //! Protocol core for the Qt Runner client.
 //!
-//! Owns the companion-protocol stack (hub relay, CPace pairing,
-//! Noise channel, overview/attach/input) and exposes a small C ABI
-//! to the Qt UI. The UI never speaks the wire protocol directly.
+//! Owns hub enrollment, presence, per-host companion channels
+//! (CPace pairing + Noise + records) and exposes a small C ABI:
+//! JSON events out via callback, JSON/plain commands in.
+mod api;
+mod channel;
+mod conn;
+mod cpace;
+mod records;
+mod state;
 
-use std::ffi::c_char;
+pub use state::Pairing;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// ABI version of the core<->UI interface.
-#[no_mangle]
-pub extern "C" fn rq_abi_version() -> u32 {
-    1
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    use rand::RngCore;
+    let mut buf = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf
 }
 
-/// Core version string (static, NUL-terminated).
+pub fn x25519_public(private: &[u8]) -> Vec<u8> {
+    // Via snow's keypair generation from a fixed private key is not
+    // exposed; derive with curve25519-dalek Montgomery form.
+    use curve25519_dalek::montgomery::MontgomeryPoint;
+    if private.len() != 32 { return vec![0u8; 32]; }
+    let mut clamped = [0u8; 32];
+    clamped.copy_from_slice(private);
+    MontgomeryPoint::mul_base_clamped(clamped).to_bytes().to_vec()
+}
+
+pub fn device_name() -> String {
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "RunnerQt".into());
+    name.chars().take(21).collect()
+}
+
+struct Core {
+    state: state::State,
+    callback: Option<(usize, usize)>, // fn ptr, ctx as usize (Send)
+    hosts: HashMap<String, std::sync::mpsc::Sender<conn::HostCmd>>,
+    presence_started: bool,
+}
+
+static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
+
+fn core() -> &'static Mutex<Core> {
+    CORE.get_or_init(|| Mutex::new(Core {
+        state: state::State::load(),
+        callback: None,
+        hosts: HashMap::new(),
+        presence_started: false,
+    }))
+}
+
+pub fn with_state<R>(f: impl FnOnce(&mut state::State) -> R) -> R {
+    let mut guard = core().lock().unwrap();
+    f(&mut guard.state)
+}
+
+pub fn emit(event: Value) {
+    let cb = { core().lock().unwrap().callback };
+    if let Some((func, ctx)) = cb {
+        let text = std::ffi::CString::new(event.to_string()).unwrap();
+        let f: extern "C" fn(*const c_char, *mut c_void) =
+            unsafe { std::mem::transmute(func) };
+        f(text.as_ptr(), ctx as *mut c_void);
+    }
+}
+
+fn ensure_presence() {
+    let (credential, start) = {
+        let mut guard = core().lock().unwrap();
+        let start = !guard.presence_started && guard.state.credential.is_some();
+        if start { guard.presence_started = true; }
+        (guard.state.credential.clone(), start)
+    };
+    if start {
+        if let Some(credential) = credential {
+            let welcomed = Arc::new(AtomicBool::new(false));
+            std::thread::spawn(move || conn::presence_thread(credential, welcomed));
+        }
+    }
+}
+
+fn refresh_nodes() {
+    let credential = with_state(|s| s.credential.clone());
+    let Some(credential) = credential else {
+        emit(json!({"event":"enrollment","state":"none"}));
+        return;
+    };
+    std::thread::spawn(move || match api::list_hosts(&credential) {
+        Ok(v) => {
+            let hosts = v["hosts"].clone();
+            let (self_id, paired) = with_state(|s| (
+                s.host_id.clone(),
+                s.pairings.keys().cloned().collect::<Vec<_>>(),
+            ));
+            emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired}));
+        }
+        Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
+    });
+}
+
+fn enroll() {
+    let identity_public = with_state(|s| s.identity_public());
+    std::thread::spawn(move || {
+        let start = match api::start_enrollment(&identity_public) {
+            Ok(v) => v,
+            Err(e) => {
+                emit(json!({"event":"enrollment","state":"failed","message":e}));
+                return;
+            }
+        };
+        let device_code = start["deviceCode"].as_str().unwrap_or("").to_string();
+        let interval = start["interval"].as_u64().unwrap_or(5).max(1);
+        let expires = start["expiresIn"].as_u64().unwrap_or(600);
+        emit(json!({"event":"enrollment","state":"waiting",
+                    "userCode":start["userCode"],
+                    "url":start["verificationUriComplete"],
+                    "expiresIn":expires}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_secs(interval));
+            let poll = match api::poll_enrollment(&device_code) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match poll["state"].as_str().unwrap_or("") {
+                "ENROLLMENT_STATE_PENDING" => continue,
+                "ENROLLMENT_STATE_DENIED" => {
+                    emit(json!({"event":"enrollment","state":"failed","message":"注册被拒绝"}));
+                    return;
+                }
+                "ENROLLMENT_STATE_EXPIRED" => {
+                    emit(json!({"event":"enrollment","state":"failed","message":"验证码已过期，请重试"}));
+                    return;
+                }
+                "ENROLLMENT_STATE_APPROVED" => {
+                    let (Some(host_id), Some(credential)) =
+                        (poll["hostId"].as_str(), poll["credential"].as_str()) else {
+                        emit(json!({"event":"enrollment","state":"failed","message":"批准响应不完整"}));
+                        return;
+                    };
+                    // Activate: first /relay/host welcome before claim deadline.
+                    let welcomed = Arc::new(AtomicBool::new(false));
+                    {
+                        let cred = credential.to_string();
+                        let w = welcomed.clone();
+                        std::thread::spawn(move || conn::presence_thread(cred, w));
+                        core().lock().unwrap().presence_started = true;
+                    }
+                    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !welcomed.load(Ordering::SeqCst) && std::time::Instant::now() < wait_deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if !welcomed.load(Ordering::SeqCst) {
+                        emit(json!({"event":"enrollment","state":"failed","message":"激活超时，请重试"}));
+                        return;
+                    }
+                    with_state(|s| {
+                        s.host_id = Some(host_id.to_string());
+                        s.credential = Some(credential.to_string());
+                        s.account_username = poll["account"]["username"].as_str().map(String::from);
+                        s.account_display_name = poll["account"]["displayName"].as_str().map(String::from);
+                        s.save();
+                    });
+                    emit(json!({"event":"enrollment","state":"done",
+                                "username":poll["account"]["username"]}));
+                    refresh_nodes();
+                    return;
+                }
+                _ => continue,
+            }
+        }
+        emit(json!({"event":"enrollment","state":"failed","message":"验证码已过期，请重试"}));
+    });
+}
+
+fn ensure_host(host_id: &str, host_name: &str) -> Option<std::sync::mpsc::Sender<conn::HostCmd>> {
+    let mut guard = core().lock().unwrap();
+    if let Some(tx) = guard.hosts.get(host_id) { return Some(tx.clone()); }
+    let credential = guard.state.credential.clone()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    guard.hosts.insert(host_id.to_string(), tx.clone());
+    let (id, name) = (host_id.to_string(), host_name.to_string());
+    std::thread::spawn(move || conn::host_thread(id, name, credential, rx));
+    Some(tx)
+}
+
+fn send_to_host(host_id: &str, msg: Value, tag: &str) {
+    let tx = { core().lock().unwrap().hosts.get(host_id).cloned() };
+    if let Some(tx) = tx {
+        let _ = tx.send(conn::HostCmd::Send(msg, tag.to_string()));
+    }
+}
+
+// ---- C ABI ----
+
+#[no_mangle]
+pub extern "C" fn rq_abi_version() -> u32 { 2 }
+
 #[no_mangle]
 pub extern "C" fn rq_core_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn abi_version_is_one() {
-        assert_eq!(super::rq_abi_version(), 1);
+/// Register the JSON event callback and start presence if enrolled.
+/// Events: enrollment, nodes, hostState, welcome, overview, status,
+/// snapshot, output, resized, closed, closing, result, error, presence.
+#[no_mangle]
+pub extern "C" fn rq_init(
+    callback: extern "C" fn(*const c_char, *mut c_void),
+    ctx: *mut c_void,
+) {
+    {
+        let mut guard = core().lock().unwrap();
+        guard.callback = Some((callback as usize, ctx as usize));
+    }
+    let enrolled = with_state(|s| s.credential.is_some());
+    if enrolled {
+        ensure_presence();
+        refresh_nodes();
+    } else {
+        emit(json!({"event":"enrollment","state":"none"}));
+    }
+}
+
+/// Command entry point. `json` is {"cmd": "...", ...}:
+/// enroll | refreshNodes | connect{host,name} | pair{host,name,pin} |
+/// openSession{host,session,cols,rows} | input{host,session,data(base64)} |
+/// resize{host,session,cols,rows} | takeControl{...} | closeSession{host,session} |
+/// createChat{host,project?,cols,rows} | deleteChat{host,tab} |
+/// renameChat{host,tab,name} | resumeSession{host,session,cols,rows} |
+/// markViewed{host,session}
+#[no_mangle]
+pub extern "C" fn rq_command(json_ptr: *const c_char) {
+    if json_ptr.is_null() { return; }
+    let text = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
+    let Ok(cmd) = serde_json::from_str::<Value>(&text) else { return };
+    let host = cmd["host"].as_str().unwrap_or("");
+    let session = cmd["session"].as_str().unwrap_or("");
+    let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
+    let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
+    match cmd["cmd"].as_str().unwrap_or("") {
+        "enroll" => enroll(),
+        "refreshNodes" => refresh_nodes(),
+        "connect" => { ensure_host(host, cmd["name"].as_str().unwrap_or(host)); }
+        "pair" => {
+            if let Some(tx) = ensure_host(host, cmd["name"].as_str().unwrap_or(host)) {
+                let _ = tx.send(conn::HostCmd::Pair(cmd["pin"].as_str().unwrap_or("").into()));
+            }
+        }
+        "openSession" => {
+            send_to_host(host, json!({"type":"attach","session":session,
+                "cols":cols,"rows":rows,"control":"take","history":1000}), "attach");
+            send_to_host(host, json!({"type":"markViewed","session":session}), "");
+        }
+        "input" => send_to_host(host, json!({"type":"input","session":session,
+            "data":cmd["data"]}), ""),
+        "resize" => send_to_host(host, json!({"type":"viewport","session":session,
+            "cols":cols,"rows":rows}), ""),
+        "takeControl" => send_to_host(host, json!({"type":"takeControl","session":session,
+            "cols":cols,"rows":rows}), ""),
+        "closeSession" => send_to_host(host, json!({"type":"detach","session":session}), ""),
+        "createChat" => {
+            let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
+            if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
+            send_to_host(host, msg, "startChat");
+        }
+        "deleteChat" => send_to_host(host, json!({"type":"archive",
+            "target":{"kind":"tab","id":cmd["tab"]}}), "archive"),
+        "renameChat" => send_to_host(host, json!({"type":"rename",
+            "target":{"kind":"tab","id":cmd["tab"]},"name":cmd["name"]}), "rename"),
+        "resumeSession" => send_to_host(host, json!({"type":"resume","session":session,
+            "cols":cols,"rows":rows}), "resume"),
+        "markViewed" => send_to_host(host, json!({"type":"markViewed","session":session}), ""),
+        _ => {}
     }
 }
