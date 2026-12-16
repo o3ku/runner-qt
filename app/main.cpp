@@ -39,6 +39,7 @@
 #include "runner_qt_core.h"
 #include "panel_layout.h"
 #include "terminal.h"
+#include "window_frame.h"
 
 // Light theme after upstream Runner Light (theme.rs RUNNER_LIGHT):
 // bg #f2f3f5, panel #f8f8fa, sidebar #e2e4e9, line #d9dbe1,
@@ -53,7 +54,8 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #titleBar QToolButton:checked { background: #e2e4e9; color: #1c1d22; }
 #captionButton { background: transparent; border: none; border-radius: 0;
                  color: #5f616b; padding: 0; }
-#captionButton:hover { background: #ecedf1; color: #1c1d22; }
+#captionButton:hover, #captionButton[hovered="true"] { background: #ecedf1; color: #1c1d22; }
+#captionButton[pressed="true"] { background: #d6d9e0; }
 #closeButton { background: transparent; border: none; border-radius: 0;
                color: #5f616b; padding: 0; }
 #closeButton:hover { background: #e53935; color: #ffffff; }
@@ -111,13 +113,14 @@ public:
         setWindowTitle("Runner (Qt)");
         // Frameless, minimal chrome (style reference: WinShun /
         // snow-shot — flat custom titlebar, no native frame).
-        // Drag/snap/resize go through the OS via
-        // QWindow::startSystemMove/startSystemResize, so Aero
-        // snap and edge resize keep working; DWM shadow is
-        // re-enabled in showEvent on Windows.
+        // On Windows, drag/snap/resize/shadow come from the
+        // native frame subclass in window_frame.cpp (adapted
+        // from WinShun, MIT); elsewhere Qt system move/resize.
         setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
         setMouseTracking(true);
-        qApp->installEventFilter(this);
+#ifndef Q_OS_WIN
+        qApp->installEventFilter(this); // Qt drag/resize fallback
+#endif
         auto *splitter = new QSplitter(Qt::Horizontal, this);
         splitter_ = splitter;
         splitter->setHandleWidth(1);
@@ -274,6 +277,7 @@ private:
     QTreeWidget *tree_;
     TerminalWidget *terminal_;
     QWidget *titleBar_ = nullptr;
+    WindowFrame *frame_ = nullptr;
     QPushButton *maxButton_ = nullptr;
     QAction *toggleLeft_ = nullptr;
     QAction *toggleRight_ = nullptr;
@@ -371,10 +375,19 @@ private:
     void showEvent(QShowEvent *event) override {
         QMainWindow::showEvent(event);
 #ifdef Q_OS_WIN
-        // Restore the DWM drop shadow lost with the native frame.
-        MARGINS margins = {0, 0, 1, 0};
-        DwmExtendFrameIntoClientArea(
-            reinterpret_cast<HWND>(winId()), &margins);
+        // Native frame handling adapted from WinShun (MIT):
+        // WM_NCCALCSIZE/WM_NCHITTEST subclass for shadow, snap,
+        // resize edges and Snap Layouts on the maximise button.
+        if (!frame_) {
+            frame_ = new WindowFrame(this, titleBar_, maxButton_, this);
+            connect(frame_, &WindowFrame::maximizeStateChanged, this,
+                    [this](bool hovered, bool pressed) {
+                        maxButton_->setProperty("hovered", hovered);
+                        maxButton_->setProperty("pressed", pressed);
+                        maxButton_->style()->unpolish(maxButton_);
+                        maxButton_->style()->polish(maxButton_);
+                    });
+        }
 #endif
         updateMaxButton();
     }

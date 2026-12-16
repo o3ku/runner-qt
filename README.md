@@ -74,3 +74,12 @@ Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
 the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
 settings (UI font and terminal font, persisted). Panel visibility,
 splitter widths and window geometry persist across restarts.
+
+## Attribution
+
+The frameless window frame (`app/window_frame.{h,cpp}`) is adapted
+from [LingCore/WinShun](https://github.com/LingCore/WinShun)
+`src/app/WindowFrame` (Copyright (c) 2026 LingCore, MIT; notice in
+the file). Visual style also references
+[mg-chao/snow-shot](https://github.com/mg-chao/snow-shot); no code
+was taken from it (its main app is GPL-3.0-or-later).
