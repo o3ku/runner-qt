@@ -1,7 +1,6 @@
-// Runner Qt client: left nodes (Agents/Terminals), center terminal,
-// right Files/Changes. Rust core speaks the companion protocol; this
-// UI only exchanges JSON with it. Frameless chrome via FramelessWin.h
-// (boss-supplied single header; dialogs included).
+// Runner Qt client: left nodes+sessions, center terminal, right
+// Files/Changes. Rust core speaks the companion protocol; UI only
+// exchanges JSON with it. Frameless chrome via FramelessWin.h.
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
@@ -9,21 +8,26 @@
 #include <QDialogButtonBox>
 #include <QFontComboBox>
 #include <QFormLayout>
+#include <QFrame>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <functional>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
-#include <QStatusBar>
+#include <QStackedWidget>
 #include <QTabWidget>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <QTimer>
 #include <QAbstractButton>
 #include <QTreeWidget>
@@ -31,15 +35,16 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QToolButton>
+#include <algorithm>
+#include <functional>
 
 #include "FramelessWin.h"
 #include "runner_qt_core.h"
 #include "panel_layout.h"
 #include "terminal.h"
 
-// Light theme after upstream Runner Light (theme.rs RUNNER_LIGHT):
-// bg #f2f3f5, panel #f8f8fa, sidebar #e2e4e9, line #d9dbe1,
-// fg #1c1d22, fg2 #5f616b, accent #00a66a. Square corners throughout.
+// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa sidebar #e2e4e9 line
+// #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
 static const char *kLightStyle = R"(
 QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #titleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
@@ -50,26 +55,28 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #titleBar QToolButton:hover { background: #ecedf1; }
 #titleBar QToolButton:checked { background: #e2e4e9; }
 #captionButton { background: transparent; border: none; border-radius: 0;
-                 color: #5f616b; padding: 0; }
-#captionButton:hover { background: #ecedf1; color: #1c1d22; }
+                 color: #1c1d22; padding: 0; font-family: "Segoe MDL2 Assets";
+                 font-size: 10px; }
+#captionButton:hover { background: #e5e5e5; }
+#captionButton:pressed { background: #cccccc; }
 #closeButton, #framelessCloseButton { background: transparent; border: none;
-                 border-radius: 0; color: #5f616b; padding: 0; }
-#closeButton:hover, #framelessCloseButton:hover { background: #e53935; color: #ffffff; }
+                 border-radius: 0; color: #1c1d22; padding: 0;
+                 font-family: "Segoe MDL2 Assets"; font-size: 10px; }
+#closeButton:hover, #framelessCloseButton:hover { background: #e81123; color: #ffffff; }
+#closeButton:pressed { background: #f1707a; color: #ffffff; }
 #framelessTitleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
 #framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
 #framelessMaxButton { background: transparent; border: none; border-radius: 0; }
 #framelessMaxButton:hover { background: #ecedf1; }
-QStatusBar { background: #f8f8fa; border-top: 1px solid #d9dbe1; color: #5f616b; }
-QStatusBar::item { border: none; }
-QStatusBar QLabel { color: #5f616b; padding: 0 8px; }
 QTreeWidget { background: #e2e4e9; border: none; outline: none;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; }
-QTreeWidget::item { padding: 3px 4px; border: none; }
+QTreeWidget::item { padding: 0; border: none; }
 QTreeWidget::item:hover { background: #eceef2; }
 QTreeWidget::item:selected { background: #d6d9e0; color: #1c1d22; }
 QTreeWidget::branch { background: #e2e4e9; }
 #filesTree { background: #f8f8fa; }
 #filesTree::branch { background: #f8f8fa; }
+#filesTree::item { padding: 3px 4px; }
 QSplitter::handle { background: #d9dbe1; }
 QSplitter::handle:horizontal { width: 1px; }
 QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
@@ -88,6 +95,22 @@ QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
               border-radius: 0; padding: 3px 6px; color: #1c1d22; }
 QDialog { background: #f8f8fa; }
 QLabel { background: transparent; }
+#plusButton { background: transparent; border: none; border-radius: 0;
+              color: #5f616b; font-size: 15px; padding: 0; }
+#plusButton:hover { background: #00a66a; color: #ffffff; }
+#newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
+#newPopup QLabel { color: #8a8d99; font-size: 11px; padding: 4px 14px 2px 14px; }
+#popupItem { background: transparent; border: none; border-radius: 0;
+             text-align: left; padding: 5px 14px; color: #1c1d22; }
+#popupItem:hover { background: #eef0f3; }
+#toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
+#settingsNav { background: #e2e4e9; border: none; outline: none; }
+#settingsNav::item { padding: 7px 12px; border: none; }
+#settingsNav::item:hover { background: #eceef2; }
+#settingsNav::item:selected { background: #d6d9e0; color: #1c1d22; }
+QTableWidget { background: #ffffff; border: 1px solid #d9dbe1; gridline-color: #e6e8ee; }
+QHeaderView::section { background: #f8f8fa; border: none; border-bottom: 1px solid #d9dbe1;
+                       padding: 4px 8px; color: #5f616b; }
 QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
 QScrollBar:horizontal { background: transparent; height: 8px; margin: 0; }
 QScrollBar::handle:horizontal { background: #c6c9d1; border-radius: 0; min-width: 24px; }
@@ -100,25 +123,33 @@ static void sendCommand(const QJsonObject &cmd) {
     QByteArray json = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
     rq_command(json.constData());
 }
-
-// Runner icon resources (upstream MIT; see README/NOTICE).
 static QIcon runnerIcon(const char *name) {
     return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
 }
-
+// Tint an SVG icon to a status color (icons are stroke=currentColor
+// style paths; recolor by painting alpha mask).
+static QPixmap tintedPixmap(const char *name, const QColor &color, int size = 16) {
+    QPixmap src = runnerIcon(name).pixmap(size, size);
+    QPixmap out(src.size());
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.drawPixmap(0, 0, src);
+    p.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    p.fillRect(out.rect(), color);
+    return out;
+}
+// iOS status scheme.
 static QColor statusColor(const QString &status, bool unread, bool flashOn) {
-    if (status == "error") return QColor(0xe5, 0x39, 0x35);
-    if (status == "needsYou" || unread) return QColor(0xfb, 0x8c, 0x00);
-    if (status == "working") return QColor(0x43, 0xa0, 0x47);
-    if (status == "starting") return flashOn ? QColor(0x43, 0xa0, 0x47) : QColor(0x9e, 0x9e, 0x9e);
-    if (status == "stopped") return QColor(0xbd, 0xbd, 0xbd);
-    return QColor(0x75, 0x75, 0x75); // idle
+    if (status == "error") return QColor(0xd3, 0x2f, 0x2f);
+    if (status == "needsYou" || unread) return QColor(0xe0, 0x7b, 0x00);
+    if (status == "working") return QColor(0x00, 0xa6, 0x6a);
+    if (status == "starting") return flashOn ? QColor(0x00, 0xa6, 0x6a) : QColor(0xc3, 0xc6, 0xcf);
+    if (status == "stopped") return QColor(0xc3, 0xc6, 0xcf);
+    return QColor(0x8a, 0x8d, 0x99); // idle
 }
 
-// Frameless message / input dialogs (frameless::Dialog based).
 static int framelessMessage(QWidget *parent, const QString &title,
-                            const QString &text,
-                            const QStringList &buttons) {
+                            const QString &text, const QStringList &buttons) {
     frameless::Dialog dialog(parent, title);
     dialog.setMinimumWidth(360);
     auto *body = new QWidget(&dialog);
@@ -168,6 +199,58 @@ static QString framelessInput(QWidget *parent, const QString &title,
     return edit->text();
 }
 
+// Custom agent/terminal definitions (Settings, persisted QSettings).
+struct CustomAgent { QString name, runtime, command, args, workingDir, model; };
+struct CustomTerminal { QString name, command, args; };
+static QVector<CustomAgent> loadCustomAgents() {
+    QVector<CustomAgent> out;
+    QJsonArray arr = QJsonDocument::fromJson(
+        QSettings().value("custom/agents").toString().toUtf8()).array();
+    for (const auto &v : arr) {
+        QJsonObject o = v.toObject();
+        out.append({o["name"].toString(), o["runtime"].toString("pi"),
+                    o["command"].toString(), o["args"].toString(),
+                    o["workingDir"].toString(), o["model"].toString()});
+    }
+    return out;
+}
+static void saveCustomAgents(const QVector<CustomAgent> &list) {
+    QJsonArray arr;
+    for (const auto &a : list)
+        arr.append(QJsonObject{{"name", a.name}, {"runtime", a.runtime},
+            {"command", a.command}, {"args", a.args},
+            {"workingDir", a.workingDir}, {"model", a.model}});
+    QSettings().setValue("custom/agents",
+        QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+}
+static QVector<CustomTerminal> loadCustomTerminals() {
+    QVector<CustomTerminal> out;
+    QJsonArray arr = QJsonDocument::fromJson(
+        QSettings().value("custom/terminals").toString().toUtf8()).array();
+    for (const auto &v : arr) {
+        QJsonObject o = v.toObject();
+        out.append({o["name"].toString(), o["command"].toString(), o["args"].toString()});
+    }
+    return out;
+}
+static void saveCustomTerminals(const QVector<CustomTerminal> &list) {
+    QJsonArray arr;
+    for (const auto &t : list)
+        arr.append(QJsonObject{{"name", t.name}, {"command", t.command}, {"args", t.args}});
+    QSettings().setValue("custom/terminals",
+        QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+}
+static QString slugify(const QString &name) {
+    QString out;
+    for (QChar c : name.toLower())
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+            out += c;
+        else if (!out.isEmpty() && !out.endsWith('-')) out += '-';
+    while (out.endsWith('-')) out.chop(1);
+    if (out.isEmpty() || out[0].isDigit()) out = "qt-" + out;
+    return out.left(32);
+}
+
 struct ChatInfo {
     QString host, session, tab, title, status, kind, runtime, cwd, project;
     QString branch, commit, checkoutTop;
@@ -177,25 +260,28 @@ struct ChatInfo {
 
 class MainWindow : public QMainWindow {
 public:
+    bool enrolledKnown_ = false;
+    bool enrolled_ = false;
+
     MainWindow() {
         setWindowTitle("Runner");
         setWindowIcon(runnerIcon("app-icon.png"));
-        frameless::apply(this); // native snap/shadow/resize on Windows
+        frameless::apply(this);
 
-        auto *splitter = new QSplitter(Qt::Horizontal, this);
-        splitter_ = splitter;
-        splitter->setHandleWidth(1);
+        splitter_ = new QSplitter(Qt::Horizontal, this);
+        splitter_->setHandleWidth(1);
 
-        tree_ = new QTreeWidget(splitter);
+        tree_ = new QTreeWidget(splitter_);
         tree_->setHeaderHidden(true);
-        tree_->setIconSize(QSize(16, 16));
+        tree_->setIndentation(0);
+        tree_->setRootIsDecorated(false);
         tree_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(tree_, &QTreeWidget::itemClicked, this,
                 [this](QTreeWidgetItem *item) { onItemClicked(item); });
         connect(tree_, &QTreeWidget::customContextMenuRequested, this,
                 [this](const QPoint &pos) { onContextMenu(pos); });
 
-        terminal_ = new TerminalWidget(splitter);
+        terminal_ = new TerminalWidget(splitter_);
         connect(terminal_, &TerminalWidget::inputBytes, this, [this](const QByteArray &data) {
             if (currentHost_.isEmpty() || currentSession_.isEmpty()) return;
             sendCommand({{"cmd", "input"}, {"host", currentHost_},
@@ -208,30 +294,34 @@ public:
                          {"session", currentSession_}, {"cols", cols}, {"rows", rows}});
         });
 
-        rightPanel_ = buildRightPanel(splitter);
-
-        splitter->setCollapsible(0, false);
-        splitter->setCollapsible(1, false);
-        splitter->setCollapsible(2, false);
+        rightPanel_ = buildRightPanel(splitter_);
+        splitter_->setCollapsible(0, false);
+        splitter_->setCollapsible(1, false);
+        splitter_->setCollapsible(2, false);
         tree_->setMinimumWidth(180);
         terminal_->setMinimumWidth(200);
         rightPanel_->setMinimumWidth(200);
-        connect(splitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        connect(splitter_, &QSplitter::splitterMoved, this, [this](int, int) {
             QList<int> sizes = splitter_->sizes();
             if (sizes.size() == 3) {
                 if (!tree_->isHidden() && sizes[0] > 0) leftWidth_ = sizes[0];
                 if (!rightPanel_->isHidden() && sizes[2] > 0) rightWidth_ = sizes[2];
             }
         });
-        splitter->setStretchFactor(0, 0);
-        splitter->setStretchFactor(1, 1);
-        splitter->setStretchFactor(2, 0);
-        splitter->setSizes({300, 740, 300});
+        splitter_->setStretchFactor(0, 0);
+        splitter_->setStretchFactor(1, 1);
+        splitter_->setStretchFactor(2, 0);
+        splitter_->setSizes({300, 740, 300});
         resize(1340, 840);
         restoreLayout();
+        buildTitleBar(splitter_);
 
-        buildTitleBar(splitter);
-        buildStatusBar();
+        toast_ = new QLabel(this);
+        toast_->setObjectName("toast");
+        toast_->hide();
+        toastTimer_ = new QTimer(this);
+        toastTimer_->setSingleShot(true);
+        connect(toastTimer_, &QTimer::timeout, toast_, &QLabel::hide);
 
         auto *flash = new QTimer(this);
         connect(flash, &QTimer::timeout, this, [this] {
@@ -243,35 +333,51 @@ public:
 
     void applyTerminalFont(const QFont &font) { terminal_->setTerminalFont(font); }
 
+    void showToast(const QString &text) {
+        toast_->setText(text);
+        toast_->adjustSize();
+        toast_->move((width() - toast_->width()) / 2, height() - toast_->height() - 16);
+        toast_->show();
+        toast_->raise();
+        toastTimer_->start(4000);
+    }
+
     void onEvent(const QJsonObject &ev) {
         QString type = ev["event"].toString();
         QString host = ev["host"].toString();
         if (type == "enrollment") {
             QString state = ev["state"].toString();
             if (state == "none") {
-                statusBar()->showMessage("尚未注册：点标题栏「注册本机」");
-                connLabel_->setText("未注册");
+                enrolledKnown_ = true; enrolled_ = false;
+                if (!isVisible()) showEnrollmentDialog();
             } else if (state == "waiting") {
-                QString url = ev["url"].toString();
-                int answer = framelessMessage(this, "注册本机",
-                    QString("在浏览器打开并批准注册：\n%1\n\n验证码：%2")
-                        .arg(url, ev["userCode"].toString()),
-                    {"打开浏览器", "稍后"});
-                if (answer == 0 && !url.isEmpty())
-                    QDesktopServices::openUrl(QUrl(url));
+                updateEnrollmentDialog(ev);
             } else if (state == "done") {
-                statusBar()->showMessage("注册完成：" + ev["username"].toString());
-                connLabel_->setText("已注册 " + ev["username"].toString());
+                enrolledKnown_ = true; enrolled_ = true;
+                accountUser_ = ev["username"].toString();
+                closeEnrollmentDialog();
+                if (!isVisible()) show();
+                showToast("注册完成：" + accountUser_);
             } else if (state == "failed") {
-                framelessMessage(this, "注册失败", ev["message"].toString(), {"确定"});
+                if (enrollDialog_) {
+                    enrollStatus_->setText("注册失败：" + ev["message"].toString() + "（可重试）");
+                    enrollStart_->setEnabled(true);
+                } else {
+                    framelessMessage(this, "注册失败", ev["message"].toString(), {"确定"});
+                }
             }
         } else if (type == "nodes") {
+            enrolledKnown_ = true; enrolled_ = true;
+            if (!isVisible() && !enrollDialog_) show();
             onNodes(ev);
+        } else if (type == "presence") {
+            if (ev["connected"].toBool())
+                sendCommand({{"cmd", "refreshNodes"}});
         } else if (type == "hostState") {
             hostStates_[host] = ev["state"].toString();
             hostMessages_[host] = ev["message"].toString();
             rebuildTree();
-            updateStatusBar();
+            updateTitleContext();
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
                 pendingPinHost_.clear();
                 promptPin(host, ev["message"].toString());
@@ -288,7 +394,7 @@ public:
             rebuildTree();
             if (host == currentHost_ && ev["session"].toString() == currentSession_) {
                 updateRightPanel();
-                updateStatusBar();
+                updateTitleContext();
             }
         } else if (type == "snapshot") {
             if (host == currentHost_ && ev["session"].toString() == currentSession_) {
@@ -299,13 +405,14 @@ public:
                 terminal_->setPrecedingChar(ev["precedingChar"].toString());
                 if (unfinished > 0) terminal_->feed(data.right(unfinished));
                 terminal_->setFocus();
+                maybeSendPendingShellCommand();
             }
         } else if (type == "output") {
             if (host == currentHost_ && ev["session"].toString() == currentSession_)
                 terminal_->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
         } else if (type == "closed") {
             if (host == currentHost_ && ev["session"].toString() == currentSession_)
-                statusBar()->showMessage("会话已停止（" + ev["reason"].toString() + "）");
+                showToast("会话已停止（" + ev["reason"].toString() + "）");
         } else if (type == "result") {
             QString tag = ev["tag"].toString();
             QJsonObject result = ev["result"].toObject();
@@ -315,11 +422,29 @@ public:
                     pendingOpenHost_ = host;
                     pendingOpenSession_ = session;
                 }
+            } else if (tag == "createRole") {
+                if (host == pendingRoleHost_ && !pendingRoleHandle_.isEmpty()) {
+                    sendCommand({{"cmd", "createChat"}, {"host", host},
+                                 {"role", pendingRoleHandle_},
+                                 {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                    pendingRoleHost_.clear(); pendingRoleHandle_.clear();
+                }
             } else if (tag == "folders") {
                 onFolders(host, result);
             }
         } else if (type == "error") {
-            statusBar()->showMessage("错误：" + ev["message"].toString());
+            QString tag = ev["tag"].toString();
+            // Role may already exist on host: fall back to starting it.
+            if (tag == "createRole" && host == pendingRoleHost_ &&
+                !pendingRoleHandle_.isEmpty()) {
+                sendCommand({{"cmd", "createChat"}, {"host", host},
+                             {"role", pendingRoleHandle_},
+                             {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                pendingRoleHost_.clear(); pendingRoleHandle_.clear();
+                return;
+            }
+            if (isVisible())
+                showToast("错误：" + ev["message"].toString());
         }
     }
 
@@ -332,7 +457,6 @@ protected:
     {
         return frameless::nativeEvent(this, eventType, message, result,
             [this](const QPoint &pos) {
-                // Caption = titlebar band except over interactive children.
                 if (!titleBar_ || !titleBar_->geometry().contains(pos))
                     return frameless::Zone::Client;
                 QWidget *child = childAt(pos);
@@ -341,16 +465,21 @@ protected:
                 return frameless::Zone::Caption;
             });
     }
-
     void changeEvent(QEvent *event) override {
         QMainWindow::changeEvent(event);
         if (event->type() == QEvent::WindowStateChange && maxButton_)
-            maxButton_->setText(isMaximized() ? "❐" : "▢");
+            maxButton_->setText(isMaximized() ? QStringLiteral("\uE923")
+                                              : QStringLiteral("\uE922"));
     }
-
     void closeEvent(QCloseEvent *event) override {
         saveLayout();
         QMainWindow::closeEvent(event);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QMainWindow::resizeEvent(event);
+        if (toast_ && toast_->isVisible())
+            toast_->move((width() - toast_->width()) / 2,
+                         height() - toast_->height() - 16);
     }
 
 private:
@@ -363,35 +492,107 @@ private:
     QPushButton *maxButton_ = nullptr;
     QAction *toggleLeft_ = nullptr;
     QAction *toggleRight_ = nullptr;
-    QLabel *connLabel_ = nullptr;
-    QLabel *sessionLabel_ = nullptr;
-    QLabel *branchLabel_ = nullptr;
+    QLabel *toast_ = nullptr;
+    QTimer *toastTimer_ = nullptr;
     QTabWidget *rightTabs_ = nullptr;
     QTreeWidget *filesTree_ = nullptr;
     QLabel *filesPath_ = nullptr;
-    QLabel *filesNote_ = nullptr;
     QLabel *changesLabel_ = nullptr;
     QLabel *infoLabel_ = nullptr;
     QPushButton *resumeButton_ = nullptr;
+    frameless::Dialog *enrollDialog_ = nullptr;
+    QLabel *enrollStatus_ = nullptr;
+    QPushButton *enrollStart_ = nullptr;
+    QPushButton *enrollBrowser_ = nullptr;
+    QString enrollUrl_;
     int leftWidth_ = panel_layout::kDefaultLeftWidth;
     int rightWidth_ = panel_layout::kDefaultRightWidth;
     QJsonArray hosts_;
-    QString selfId_;
+    QString selfId_, accountUser_;
     QMap<QString, QString> hostStates_, hostMessages_, hostNames_;
+    QMap<QString, bool> hostOnline_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
     QString currentHost_, currentSession_, pendingPinHost_;
     QString pendingOpenHost_, pendingOpenSession_;
+    QString pendingRoleHost_, pendingRoleHandle_;
+    QString pendingShellCommand_, pendingShellSession_;
     QString filesHost_, filesPathValue_, filesParent_;
     bool flashOn_ = true;
+    // session key host/session -> icon label (flash recolor)
+    QMap<QString, QLabel *> sessionIcons_;
+    QMap<QString, ChatInfo> sessionIconChats_;
 
-    // Titlebar after upstream Runner: brand mark + app name, node
-    // context, actions, panel toggles, caption buttons (46px cells).
+    // ---- enrollment gate (before main window) ----
+    void showEnrollmentDialog() {
+        if (enrollDialog_) return;
+        enrollDialog_ = new frameless::Dialog(nullptr, "注册 RunnerQt");
+        enrollDialog_->setMinimumWidth(420);
+        auto *body = new QWidget(enrollDialog_);
+        auto *layout = new QVBoxLayout(body);
+        layout->setContentsMargins(20, 18, 20, 18);
+        layout->setSpacing(12);
+        auto *brandRow = new QHBoxLayout;
+        auto *brand = new QLabel(body);
+        brand->setPixmap(runnerIcon("brand-mark.svg").pixmap(28, 28));
+        brandRow->addWidget(brand);
+        auto *heading = new QLabel("欢迎使用 RunnerQt", body);
+        QFont hf = heading->font(); hf.setPointSize(14); hf.setBold(true);
+        heading->setFont(hf);
+        brandRow->addWidget(heading);
+        brandRow->addStretch();
+        layout->addLayout(brandRow);
+        auto *intro = new QLabel(
+            "本机尚未注册到你的 Runner 账户。注册后即可看到所有节点，"
+            "并通过 PIN 配对连接它们。", body);
+        intro->setWordWrap(true);
+        layout->addWidget(intro);
+        enrollStatus_ = new QLabel("点击「开始注册」获取验证码。", body);
+        enrollStatus_->setWordWrap(true);
+        layout->addWidget(enrollStatus_);
+        auto *row = new QHBoxLayout;
+        enrollStart_ = new QPushButton("开始注册", body);
+        connect(enrollStart_, &QPushButton::clicked, this, [this] {
+            enrollStart_->setEnabled(false);
+            enrollStatus_->setText("正在获取验证码…");
+            sendCommand({{"cmd", "enroll"}});
+        });
+        enrollBrowser_ = new QPushButton("打开浏览器批准", body);
+        enrollBrowser_->setEnabled(false);
+        connect(enrollBrowser_, &QPushButton::clicked, this, [this] {
+            if (!enrollUrl_.isEmpty()) QDesktopServices::openUrl(QUrl(enrollUrl_));
+        });
+        auto *quit = new QPushButton("退出", body);
+        connect(quit, &QPushButton::clicked, this, [] { QApplication::quit(); });
+        row->addWidget(enrollStart_);
+        row->addWidget(enrollBrowser_);
+        row->addStretch();
+        row->addWidget(quit);
+        layout->addLayout(row);
+        enrollDialog_->contentLayout()->addWidget(body);
+        enrollDialog_->show();
+    }
+    void updateEnrollmentDialog(const QJsonObject &ev) {
+        if (!enrollDialog_) showEnrollmentDialog();
+        enrollUrl_ = ev["url"].toString();
+        enrollStatus_->setText(QString("验证码：%1\n在浏览器打开批准页确认后，本窗口会自动进入主界面。")
+                                   .arg(ev["userCode"].toString()));
+        enrollBrowser_->setEnabled(!enrollUrl_.isEmpty());
+    }
+    void closeEnrollmentDialog() {
+        if (enrollDialog_) {
+            enrollDialog_->close();
+            enrollDialog_->deleteLater();
+            enrollDialog_ = nullptr;
+        }
+    }
+
+    // ---- titlebar: green brand, context, panel toggles, settings,
+    // Windows-metric caption buttons. No create/refresh/register. ----
     void buildTitleBar(QSplitter *splitter) {
         auto *central = new QWidget(this);
         auto *layout = new QVBoxLayout(central);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
-
         auto *bar = new QWidget(central);
         bar->setObjectName("titleBar");
         bar->setFixedHeight(38);
@@ -407,30 +608,19 @@ private:
         row->addWidget(title);
         nodeContext_ = new QLabel("", bar);
         row->addWidget(nodeContext_);
-        row->addSpacing(12);
+        row->addStretch();
 
-        auto addBtn = [this, bar, row](const QString &text, const char *icon) {
-            auto *action = new QAction(runnerIcon(icon), text, this);
+        auto addBtn = [this, bar, row](const char *icon, const QString &tip) {
+            auto *action = new QAction(runnerIcon(icon), "", this);
+            action->setToolTip(tip);
             auto *btn = new QToolButton(bar);
             btn->setDefaultAction(action);
-            btn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
             btn->setIconSize(QSize(16, 16));
             btn->setFocusPolicy(Qt::NoFocus);
             row->addWidget(btn);
             return action;
         };
-        connect(addBtn("新建 Chat", "square-pen.svg"), &QAction::triggered, this,
-                [this] { createChat(QString(), false); });
-        connect(addBtn("新建终端", "terminal.svg"), &QAction::triggered, this,
-                [this] { createChat(QString(), true); });
-        connect(addBtn("刷新节点", "refresh-cw.svg"), &QAction::triggered, this,
-                [] { sendCommand({{"cmd", "refreshNodes"}}); });
-        connect(addBtn("注册本机", "monitor.svg"), &QAction::triggered, this,
-                [] { sendCommand({{"cmd", "enroll"}}); });
-
-        row->addStretch();
-        toggleLeft_ = addBtn("", "panel-left-open.svg");
-        toggleLeft_->setToolTip("左栏 (Ctrl+B)");
+        toggleLeft_ = addBtn("panel-left-open.svg", "左栏 (Ctrl+B)");
         toggleLeft_->setCheckable(true);
         toggleLeft_->setChecked(!tree_->isHidden());
         toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
@@ -439,8 +629,7 @@ private:
                                                : "panel-left-hidden.svg"));
             setPanelVisible(tree_, on);
         });
-        toggleRight_ = addBtn("", "panel-right-open.svg");
-        toggleRight_->setToolTip("右栏 (Ctrl+Shift+B)");
+        toggleRight_ = addBtn("panel-right-open.svg", "右栏 (Ctrl+Shift+B)");
         toggleRight_->setCheckable(true);
         toggleRight_->setChecked(!rightPanel_->isHidden());
         toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
@@ -449,8 +638,7 @@ private:
                                                 : "panel-right-hidden.svg"));
             setPanelVisible(rightPanel_, on);
         });
-        auto *settings = addBtn("", "settings.svg");
-        settings->setToolTip("设置 (Ctrl+,)");
+        auto *settings = addBtn("settings.svg", "设置 (Ctrl+,)");
         settings->setShortcut(QKeySequence("Ctrl+,"));
         connect(settings, &QAction::triggered, this, [this] { openSettings(); });
         addAction(toggleLeft_);
@@ -458,6 +646,7 @@ private:
         addAction(settings);
         row->addSpacing(6);
 
+        // Windows caption metrics: 46px cells, Segoe MDL2 glyphs.
         auto caption = [bar, row](const QString &glyph, const char *name) {
             auto *btn = new QPushButton(glyph, bar);
             btn->setObjectName(name);
@@ -466,55 +655,28 @@ private:
             row->addWidget(btn);
             return btn;
         };
-        connect(caption("—", "captionButton"), &QPushButton::clicked, this,
-                [this] { showMinimized(); });
-        maxButton_ = caption("▢", "captionButton");
+        connect(caption(QStringLiteral("\uE921"), "captionButton"),
+                &QPushButton::clicked, this, [this] { showMinimized(); });
+        maxButton_ = caption(QStringLiteral("\uE922"), "captionButton");
         connect(maxButton_, &QPushButton::clicked, this, [this] {
             if (isMaximized()) showNormal(); else showMaximized();
         });
-        connect(caption("✕", "closeButton"), &QPushButton::clicked, this,
-                [this] { close(); });
+        connect(caption(QStringLiteral("\uE8BB"), "closeButton"),
+                &QPushButton::clicked, this, [this] { close(); });
 
         layout->addWidget(bar);
         layout->addWidget(splitter, 1);
         setCentralWidget(central);
     }
 
-    // Statusbar after upstream: connection / session / branch items
-    // on the left, core version on the right; transient messages
-    // still go through showMessage().
-    void buildStatusBar() {
-        connLabel_ = new QLabel("未注册", this);
-        sessionLabel_ = new QLabel("", this);
-        branchLabel_ = new QLabel("", this);
-        statusBar()->addWidget(connLabel_);
-        statusBar()->addWidget(sessionLabel_);
-        statusBar()->addWidget(branchLabel_);
-        statusBar()->addPermanentWidget(
-            new QLabel(QString("core %1").arg(rq_core_version()), this));
-        statusBar()->setSizeGripEnabled(false);
-    }
-
-    void updateStatusBar() {
-        int connected = 0;
-        for (auto it = hostStates_.begin(); it != hostStates_.end(); ++it)
-            if (it.value() == "connected") ++connected;
-        if (connected > 0)
-            connLabel_->setText(QString("● %1 个节点已连接").arg(connected));
+    void updateTitleContext() {
         const ChatInfo *chat = findChat(currentHost_, currentSession_);
-        if (chat) {
-            sessionLabel_->setText(QString("%1 · %2 · %3")
-                .arg(hostNames_.value(chat->host), chat->title, chat->status));
-            branchLabel_->setText(chat->branch.isEmpty()
-                ? QString() : "⎇ " + chat->branch);
-            nodeContext_->setText("— " + hostNames_.value(chat->host));
-        } else {
-            sessionLabel_->clear();
-            branchLabel_->clear();
+        if (chat)
+            nodeContext_->setText(QString("  %1 · %2")
+                .arg(hostNames_.value(chat->host), chat->title));
+        else
             nodeContext_->clear();
-        }
     }
-
     // Right sidebar: Files / Changes tabs like upstream.
     QWidget *buildRightPanel(QSplitter *splitter) {
         auto *panel = new QWidget(splitter);
@@ -552,10 +714,10 @@ private:
                         requestFolders(filesHost_, path);
                 });
         filesLayout->addWidget(filesTree_, 1);
-        filesNote_ = new QLabel(
+        auto *filesNote = new QLabel(
             "协议仅提供目录名（Folders），无文件列表；双击进入子目录。", filesPage);
-        filesNote_->setWordWrap(true);
-        filesLayout->addWidget(filesNote_);
+        filesNote->setWordWrap(true);
+        filesLayout->addWidget(filesNote);
         rightTabs_->addTab(filesPage, runnerIcon("files.svg"), "Files");
 
         // Changes tab. No diff/changes request in companion protocol;
@@ -696,34 +858,167 @@ private:
                           panel_layout::saneWidth(rightWidth_, panel_layout::kDefaultRightWidth));
     }
 
+
+    // ---- settings: frameless, Runner-style nav + pages ----
     void openSettings() {
-        QSettings settings;
         frameless::Dialog dialog(this, "设置");
-        dialog.setMinimumWidth(380);
+        dialog.resize(760, 520);
         auto *body = new QWidget(&dialog);
-        auto *form = new QFormLayout(body);
-        form->setContentsMargins(16, 14, 16, 14);
-        auto *uiFamily = new QFontComboBox(body);
+        auto *layout = new QHBoxLayout(body);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        auto *nav = new QListWidget(body);
+        nav->setObjectName("settingsNav");
+        nav->setFixedWidth(170);
+        nav->addItems({"外观", "终端", "Agents", "终端类型", "账户", "关于"});
+        auto *pages = new QStackedWidget(body);
+        layout->addWidget(nav);
+        layout->addWidget(pages, 1);
+        connect(nav, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+
+        QSettings settings;
+        // 外观
+        auto *appearance = new QWidget(pages);
+        auto *aForm = new QFormLayout(appearance);
+        aForm->setContentsMargins(20, 16, 20, 16);
+        auto *uiFamily = new QFontComboBox(appearance);
         uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
-        auto *uiSize = new QSpinBox(body);
+        auto *uiSize = new QSpinBox(appearance);
         uiSize->setRange(8, 24);
         uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
-        auto *termFamily = new QFontComboBox(body);
+        aForm->addRow("界面字体", uiFamily);
+        aForm->addRow("界面字号", uiSize);
+        aForm->addRow("主题", new QLabel("浅色（Runner Light）", appearance));
+        pages->addWidget(appearance);
+        // 终端
+        auto *termPage = new QWidget(pages);
+        auto *tForm = new QFormLayout(termPage);
+        tForm->setContentsMargins(20, 16, 20, 16);
+        auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
         termFamily->setCurrentFont(QFont(settings.value("font/termFamily", terminal_->terminalFont().family()).toString()));
-        auto *termSize = new QSpinBox(body);
+        auto *termSize = new QSpinBox(termPage);
         termSize->setRange(8, 28);
         termSize->setValue(settings.value("font/termSize", terminal_->terminalFont().pointSize()).toInt());
-        form->addRow("界面字体", uiFamily);
-        form->addRow("界面字号", uiSize);
-        form->addRow("终端字体", termFamily);
-        form->addRow("终端字号", termSize);
-        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, body);
-        form->addRow(buttons);
+        tForm->addRow("终端字体", termFamily);
+        tForm->addRow("终端字号", termSize);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。", termPage);
+        termNote->setWordWrap(true);
+        tForm->addRow(termNote);
+        pages->addWidget(termPage);
+
+        // Agents / 终端类型 CRUD tables
+        auto makeCrudPage = [pages](const QStringList &headers, const QString &note,
+                                    QTableWidget **tableOut) {
+            auto *page = new QWidget(pages);
+            auto *v = new QVBoxLayout(page);
+            v->setContentsMargins(20, 16, 20, 16);
+            auto *table = new QTableWidget(0, headers.size(), page);
+            table->setHorizontalHeaderLabels(headers);
+            table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+            table->verticalHeader()->hide();
+            table->setSelectionBehavior(QAbstractItemView::SelectRows);
+            v->addWidget(table, 1);
+            auto *noteLabel = new QLabel(note, page);
+            noteLabel->setWordWrap(true);
+            v->addWidget(noteLabel);
+            auto *row = new QHBoxLayout;
+            auto *add = new QPushButton("添加", page);
+            auto *del = new QPushButton("删除选中", page);
+            connect(add, &QPushButton::clicked, table, [table] {
+                table->insertRow(table->rowCount());
+            });
+            connect(del, &QPushButton::clicked, table, [table] {
+                QList<int> rows;
+                for (auto *item : table->selectedItems())
+                    if (!rows.contains(item->row())) rows.append(item->row());
+                std::sort(rows.begin(), rows.end(), std::greater<int>());
+                for (int r : rows) table->removeRow(r);
+            });
+            row->addWidget(add);
+            row->addWidget(del);
+            row->addStretch();
+            v->addLayout(row);
+            pages->addWidget(page);
+            *tableOut = table;
+            return page;
+        };
+        QTableWidget *agentTable = nullptr, *termTable = nullptr;
+        makeCrudPage({"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
+            "自定义 Agent 出现在节点 + 选择器中。Runtime 为 pi / codex / claude-code；"
+            "命令/参数通过在主机上创建同名 role 生效（StartChat 本身不能传命令）。",
+            &agentTable);
+        for (const auto &a : loadCustomAgents()) {
+            int r = agentTable->rowCount();
+            agentTable->insertRow(r);
+            QStringList cells{a.name, a.runtime, a.command, a.args, a.workingDir, a.model};
+            for (int c = 0; c < cells.size(); ++c)
+                agentTable->setItem(r, c, new QTableWidgetItem(cells[c]));
+        }
+        makeCrudPage({"名称", "路径/脚本/命令", "参数"},
+            "自定义终端出现在节点 + 选择器中。companion 协议的 StartShell 不能指定 shell，"
+            "实现方式：新建主机默认终端后自动执行该命令（如 cmd、Git Bash 路径、脚本）。",
+            &termTable);
+        for (const auto &t : loadCustomTerminals()) {
+            int r = termTable->rowCount();
+            termTable->insertRow(r);
+            QStringList cells{t.name, t.command, t.args};
+            for (int c = 0; c < cells.size(); ++c)
+                termTable->setItem(r, c, new QTableWidgetItem(cells[c]));
+        }
+        // 账户
+        auto *account = new QWidget(pages);
+        auto *accLayout = new QVBoxLayout(account);
+        accLayout->setContentsMargins(20, 16, 20, 16);
+        accLayout->addWidget(new QLabel(
+            enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
+                      : "未注册", account));
+        accLayout->addWidget(new QLabel("已配对节点（解除配对后需重新输入 PIN）：", account));
+        auto *pairedList = new QListWidget(account);
+        QMap<QString, QString> pairedIds;
+        for (const auto &v : hosts_) {
+            QJsonObject h = v.toObject();
+            QString id = h["id"].toString();
+            if (id != selfId_ && hostStates_.contains(id)) {
+                pairedList->addItem(h["name"].toString());
+                pairedIds[h["name"].toString()] = id;
+            }
+        }
+        accLayout->addWidget(pairedList, 1);
+        auto *unpair = new QPushButton("解除选中节点配对", account);
+        connect(unpair, &QPushButton::clicked, this, [this, pairedList, pairedIds] {
+            auto *item = pairedList->currentItem();
+            if (!item) return;
+            QString name = item->text();
+            sendCommand({{"cmd", "unpair"}, {"host", pairedIds.value(name)}});
+            delete item;
+            showToast("已解除配对：" + name);
+        });
+        accLayout->addWidget(unpair);
+        pages->addWidget(account);
+        // 关于
+        auto *about = new QWidget(pages);
+        auto *aboutLayout = new QVBoxLayout(about);
+        aboutLayout->setContentsMargins(20, 16, 20, 16);
+        aboutLayout->addWidget(new QLabel(
+            QString("RunnerQt\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
+                .arg(rq_core_version()).arg(rq_abi_version()), about));
+        aboutLayout->addStretch();
+        pages->addWidget(about);
+
+        nav->setCurrentRow(0);
+        auto *outer = new QVBoxLayout;
+        outer->setContentsMargins(0, 0, 0, 0);
+        outer->addWidget(body, 1);
+        auto *buttons = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        buttons->setContentsMargins(12, 8, 12, 12);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        dialog.contentLayout()->addWidget(body);
+        outer->addWidget(buttons);
+        dialog.contentLayout()->addLayout(outer);
         if (dialog.exec() != QDialog::Accepted) return;
+
         QFont uiFont(uiFamily->currentFont().family(), uiSize->value());
         QFont termFont(termFamily->currentFont().family(), termSize->value());
         settings.setValue("font/uiFamily", uiFont.family());
@@ -732,6 +1027,27 @@ private:
         settings.setValue("font/termSize", termFont.pointSize());
         QApplication::setFont(uiFont);
         terminal_->setTerminalFont(termFont);
+
+        auto cell = [](QTableWidget *t, int r, int c) {
+            auto *item = t->item(r, c);
+            return item ? item->text().trimmed() : QString();
+        };
+        QVector<CustomAgent> agents;
+        for (int r = 0; r < agentTable->rowCount(); ++r) {
+            if (cell(agentTable, r, 0).isEmpty()) continue;
+            agents.append({cell(agentTable, r, 0),
+                           cell(agentTable, r, 1).isEmpty() ? "pi" : cell(agentTable, r, 1),
+                           cell(agentTable, r, 2), cell(agentTable, r, 3),
+                           cell(agentTable, r, 4), cell(agentTable, r, 5)});
+        }
+        saveCustomAgents(agents);
+        QVector<CustomTerminal> terminals;
+        for (int r = 0; r < termTable->rowCount(); ++r) {
+            if (cell(termTable, r, 0).isEmpty()) continue;
+            terminals.append({cell(termTable, r, 0), cell(termTable, r, 1),
+                              cell(termTable, r, 2)});
+        }
+        saveCustomTerminals(terminals);
         terminal_->setFocus();
     }
 
@@ -743,9 +1059,9 @@ private:
             QJsonObject host = value.toObject();
             QString id = host["id"].toString();
             hostNames_[id] = host["name"].toString();
-            bool online = host["online"].toBool();
+            hostOnline_[id] = host["online"].toBool();
             bool isSelf = host["self"].toBool() || id == selfId_;
-            if (online && !isSelf && paired.contains(id))
+            if (host["online"].toBool() && !isSelf && paired.contains(id))
                 sendCommand({{"cmd", "connect"}, {"host", id},
                              {"name", host["name"].toString()}});
         }
@@ -800,7 +1116,7 @@ private:
         }
         chatsByHost_[host] = chats;
         rebuildTree();
-        if (host == currentHost_) { updateRightPanel(); updateStatusBar(); }
+        if (host == currentHost_) { updateRightPanel(); updateTitleContext(); }
         if (host == pendingOpenHost_) {
             for (const auto &chat : chats) {
                 if (chat.session == pendingOpenSession_) {
@@ -813,83 +1129,263 @@ private:
         }
     }
 
-    // Left sidebar: node -> Agents / Terminals sections (upstream
-    // grouping: shell-only sessions under Terminals, rest Agents).
+    // ---- left sidebar ----
+    // Nodes: local, online, offline (stable). Sessions flat under
+    // node, agents then terminals, two-line rows, status icon color.
     void rebuildTree() {
         tree_->clear();
-        for (const auto &value : hosts_) {
-            QJsonObject host = value.toObject();
+        sessionIcons_.clear();
+        sessionIconChats_.clear();
+        QVector<QJsonObject> ordered;
+        for (const auto &v : hosts_) ordered.append(v.toObject());
+        auto rank = [this](const QJsonObject &h) {
+            if (h["self"].toBool() || h["id"].toString() == selfId_) return 0;
+            return h["online"].toBool() ? 1 : 2;
+        };
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [&](const QJsonObject &a, const QJsonObject &b) {
+                             return rank(a) < rank(b);
+                         });
+        for (const auto &host : ordered) {
             QString id = host["id"].toString();
             bool online = host["online"].toBool();
             bool isSelf = host["self"].toBool() || id == selfId_;
-            QString state = hostStates_.value(id);
-            QString label = host["name"].toString();
-            if (isSelf) label += "（本机）";
-            else if (!online) label += "（离线）";
-            else if (state == "connected") label += " ●";
-            else if (state == "needsPin") label += "（未配对）";
-            else if (!state.isEmpty()) label += "（" + state + "）";
-            auto *nodeItem = new QTreeWidgetItem(tree_, {label});
-            nodeItem->setIcon(0, runnerIcon(isSelf ? "laptop.svg" : "server.svg"));
+            auto *nodeItem = new QTreeWidgetItem(tree_);
             nodeItem->setData(0, Qt::UserRole, id);
             nodeItem->setData(0, Qt::UserRole + 1, "node");
+            nodeItem->setSizeHint(0, QSize(0, 30));
+            tree_->setItemWidget(nodeItem, 0,
+                                 makeNodeRow(id, host["name"].toString(), isSelf, online));
             nodeItem->setExpanded(true);
 
-            QVector<ChatInfo> agents, terminals;
-            for (const auto &chat : chatsByHost_.value(id))
-                (chat.isShell() ? terminals : agents).append(chat);
-            auto addSection = [this, nodeItem, id](const QString &name,
-                                                   const char *icon,
-                                                   const QVector<ChatInfo> &list,
-                                                   const QString &sectionKind) {
-                auto *section = new QTreeWidgetItem(
-                    nodeItem, {QString("%1 (%2)").arg(name).arg(list.size())});
-                section->setIcon(0, runnerIcon(icon));
-                section->setData(0, Qt::UserRole, id);
-                section->setData(0, Qt::UserRole + 1, sectionKind);
-                QFont font = section->font(0);
-                font.setBold(true);
-                section->setFont(0, font);
-                section->setForeground(0, QColor(0x5f, 0x61, 0x6b));
-                section->setExpanded(true);
-                for (const auto &chat : list) {
-                    QString text = "● " + chat.title;
-                    if (!chat.project.isEmpty()) text += "  · " + chat.project;
-                    auto *item = new QTreeWidgetItem(section, {text});
-                    item->setIcon(0, runnerIcon(chat.isShell() ? "terminal.svg"
-                                                               : "bot.svg"));
-                    item->setData(0, Qt::UserRole, id);
-                    item->setData(0, Qt::UserRole + 1, "chat");
-                    item->setData(0, Qt::UserRole + 2, chat.session);
-                    item->setForeground(0, statusColor(chat.status, chat.unread, flashOn_));
-                    if (chat.unread) {
-                        QFont f = item->font(0);
-                        f.setBold(true);
-                        item->setFont(0, f);
-                    }
-                    if (id == currentHost_ && chat.session == currentSession_)
-                        tree_->setCurrentItem(item);
-                }
-            };
-            addSection("Agents", "bot.svg", agents, "sectionAgents");
-            addSection("Terminals", "terminal.svg", terminals, "sectionTerminals");
+            QVector<ChatInfo> chats = chatsByHost_.value(id);
+            std::stable_partition(chats.begin(), chats.end(),
+                                  [](const ChatInfo &c) { return !c.isShell(); });
+            for (const auto &chat : chats) {
+                auto *item = new QTreeWidgetItem(nodeItem);
+                item->setData(0, Qt::UserRole, id);
+                item->setData(0, Qt::UserRole + 1, "chat");
+                item->setData(0, Qt::UserRole + 2, chat.session);
+                item->setSizeHint(0, QSize(0, 40));
+                tree_->setItemWidget(item, 0, makeSessionRow(chat));
+                if (id == currentHost_ && chat.session == currentSession_)
+                    tree_->setCurrentItem(item);
+            }
         }
     }
 
+    QWidget *makeNodeRow(const QString &id, const QString &name,
+                         bool isSelf, bool online) {
+        auto *row = new QWidget(tree_);
+        row->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(10, 2, 4, 2);
+        layout->setSpacing(6);
+        auto *icon = new QLabel(row);
+        QColor color = isSelf ? QColor(0x00, 0xa6, 0x6a)
+                       : online ? QColor(0x1c, 0x1d, 0x22)
+                                : QColor(0xc3, 0xc6, 0xcf);
+        icon->setPixmap(tintedPixmap(isSelf ? "laptop.svg" : "server.svg", color));
+        layout->addWidget(icon);
+        auto *label = new QLabel(name, row);
+        QFont f = label->font(); f.setBold(true); label->setFont(f);
+        if (!online && !isSelf)
+            label->setStyleSheet("color:#9a9daa;");
+        layout->addWidget(label);
+        if (isSelf) {
+            auto *tag = new QLabel("本机", row);
+            tag->setStyleSheet("color:#8a8d99; font-size:11px;");
+            layout->addWidget(tag);
+        }
+        layout->addStretch();
+        if (online || isSelf) {
+            auto *plus = new QPushButton("+", row);
+            plus->setObjectName("plusButton");
+            plus->setFixedSize(24, 24);
+            plus->setFocusPolicy(Qt::NoFocus);
+            plus->setToolTip("在此节点新建会话");
+            connect(plus, &QPushButton::clicked, this, [this, id, plus] {
+                showNewPopup(id, plus);
+            });
+            layout->addWidget(plus);
+        }
+        return row;
+    }
+
+    QWidget *makeSessionRow(const ChatInfo &chat) {
+        auto *row = new QWidget(tree_);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(28, 3, 8, 3);
+        layout->setSpacing(7);
+        auto *icon = new QLabel(row);
+        icon->setPixmap(tintedPixmap(chat.isShell() ? "terminal.svg" : "bot.svg",
+                                     statusColor(chat.status, chat.unread, flashOn_)));
+        icon->setAlignment(Qt::AlignTop);
+        layout->addWidget(icon);
+        QString key = chat.host + "/" + chat.session;
+        sessionIcons_[key] = icon;
+        sessionIconChats_[key] = chat;
+        auto *texts = new QVBoxLayout;
+        texts->setSpacing(0);
+        texts->setContentsMargins(0, 0, 0, 0);
+        auto *title = new QLabel(chat.title, row);
+        if (chat.unread || chat.status == "needsYou") {
+            QFont f = title->font(); f.setBold(true); title->setFont(f);
+        }
+        if (chat.status == "stopped")
+            title->setStyleSheet("color:#8a8d99;");
+        title->setTextFormat(Qt::PlainText);
+        texts->addWidget(title);
+        QString sub = chat.project;
+        if (!chat.cwd.isEmpty())
+            sub = sub.isEmpty() ? chat.cwd : sub + " · " + chat.cwd;
+        if (!sub.isEmpty()) {
+            auto *subLabel = new QLabel(sub, row);
+            subLabel->setStyleSheet("color:#8a8d99; font-size:11px;");
+            subLabel->setTextFormat(Qt::PlainText);
+            texts->addWidget(subLabel);
+        }
+        layout->addLayout(texts, 1);
+        return row;
+    }
+
     void refreshTreeColors() {
-        // Starting-status flash only; rebuild would lose expansion.
-        std::function<void(QTreeWidgetItem *)> walk = [&](QTreeWidgetItem *item) {
-            if (item->data(0, Qt::UserRole + 1).toString() == "chat") {
-                const ChatInfo *chat = findChat(
-                    item->data(0, Qt::UserRole).toString(),
-                    item->data(0, Qt::UserRole + 2).toString());
-                if (chat)
-                    item->setForeground(0, statusColor(chat->status, chat->unread, flashOn_));
-            }
-            for (int i = 0; i < item->childCount(); ++i) walk(item->child(i));
+        for (auto it = sessionIcons_.begin(); it != sessionIcons_.end(); ++it) {
+            const ChatInfo &chat = sessionIconChats_[it.key()];
+            if (chat.status == "starting")
+                it.value()->setPixmap(tintedPixmap(
+                    chat.isShell() ? "terminal.svg" : "bot.svg",
+                    statusColor(chat.status, chat.unread, flashOn_)));
+        }
+    }
+
+    // + popup: left edge aligned with sidebar right border, top at
+    // clicked node row, floating over center; + stays visible.
+    void showNewPopup(const QString &host, QPushButton *plus) {
+        auto *popup = new QFrame(this, Qt::Popup);
+        popup->setObjectName("newPopup");
+        popup->setAttribute(Qt::WA_DeleteOnClose);
+        auto *layout = new QVBoxLayout(popup);
+        layout->setContentsMargins(0, 6, 0, 6);
+        layout->setSpacing(0);
+        layout->addWidget(new QLabel(
+            "在 " + hostNames_.value(host) + " 上新建 Agent", popup));
+        auto addItem = [this, popup, layout, host](const QString &text,
+                                                   const char *icon,
+                                                   std::function<void()> fn) {
+            auto *btn = new QPushButton(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a)),
+                                        text, popup);
+            btn->setObjectName("popupItem");
+            connect(btn, &QPushButton::clicked, popup, [popup, fn] {
+                popup->close();
+                fn();
+            });
+            layout->addWidget(btn);
         };
-        for (int i = 0; i < tree_->topLevelItemCount(); ++i)
-            walk(tree_->topLevelItem(i));
+        addItem("pi", "bot.svg", [this, host] { createAgent(host, "pi", {}); });
+        addItem("Codex", "bot.svg", [this, host] { createAgent(host, "codex", {}); });
+        addItem("Claude Code", "bot.svg",
+                [this, host] { createAgent(host, "claude-code", {}); });
+        for (const auto &a : loadCustomAgents())
+            addItem(a.name, "bot.svg", [this, host, a] { createCustomAgent(host, a); });
+        auto *sep = new QFrame(popup);
+        sep->setFrameShape(QFrame::HLine);
+        sep->setStyleSheet("color:#e6e8ee;");
+        layout->addWidget(sep);
+        layout->addWidget(new QLabel("新建终端", popup));
+        addItem("PowerShell", "terminal.svg",
+                [this, host] { createTerminal(host, ""); });
+        addItem("cmd", "terminal.svg",
+                [this, host] { createTerminal(host, "cmd"); });
+        for (const auto &t : loadCustomTerminals()) {
+            QString command = t.command + (t.args.isEmpty() ? "" : " " + t.args);
+            addItem(t.name, "terminal.svg",
+                    [this, host, command] { createTerminal(host, command); });
+        }
+        popup->setFixedWidth(220);
+        popup->adjustSize();
+        // Align left edge to sidebar right border (global), top to
+        // the clicked node row.
+        QPoint sidebarRight = tree_->mapToGlobal(QPoint(tree_->width(), 0));
+        QPoint plusTop = plus->mapToGlobal(QPoint(0, 0));
+        popup->move(sidebarRight.x(), plusTop.y() - 4);
+        popup->show();
+    }
+
+    bool ensureConnected(const QString &host) {
+        if (hostStates_.value(host) == "connected") return true;
+        if (host == selfId_ || hostOnline_.value(host)) {
+            pendingPinHost_ = host;
+            sendCommand({{"cmd", "connect"}, {"host", host},
+                         {"name", hostNames_.value(host)}});
+            if (hostStates_.value(host) == "needsPin")
+                promptPin(host, hostMessages_.value(host));
+            else
+                showToast("正在连接 " + hostNames_.value(host) + "，连接后重试");
+        } else {
+            showToast("节点离线");
+        }
+        return false;
+    }
+
+    void createAgent(const QString &host, const QString &runtime,
+                     const QJsonObject &extra) {
+        if (!ensureConnected(host)) return;
+        QJsonObject cmd{{"cmd", "createChat"}, {"host", host},
+                        {"runtime", runtime},
+                        {"cols", terminal_->cols()}, {"rows", terminal_->rows()}};
+        for (auto it = extra.begin(); it != extra.end(); ++it) cmd[it.key()] = it.value();
+        sendCommand(cmd);
+    }
+
+    void createCustomAgent(const QString &host, const CustomAgent &agent) {
+        if (!ensureConnected(host)) return;
+        if (agent.command.isEmpty() && agent.args.isEmpty()) {
+            QJsonObject extra;
+            if (!agent.workingDir.isEmpty()) extra["cwd"] = agent.workingDir;
+            if (!agent.model.isEmpty()) extra["model"] = agent.model;
+            createAgent(host, agent.runtime, extra);
+            return;
+        }
+        // Command/args need a host role: create it, then start it.
+        QString handle = slugify(agent.name);
+        pendingRoleHost_ = host;
+        pendingRoleHandle_ = handle;
+        QJsonArray args;
+        for (const QString &part : agent.args.split(' ', Qt::SkipEmptyParts))
+            args.append(part);
+        QJsonObject cmd{{"cmd", "createRole"}, {"host", host},
+                        {"handle", handle}, {"name", agent.name},
+                        {"runtime", agent.runtime}, {"args", args}};
+        if (!agent.command.isEmpty()) cmd["command"] = agent.command;
+        if (!agent.workingDir.isEmpty()) cmd["workingDir"] = agent.workingDir;
+        if (!agent.model.isEmpty()) cmd["model"] = agent.model;
+        sendCommand(cmd);
+    }
+
+    void createTerminal(const QString &host, const QString &command) {
+        if (!ensureConnected(host)) return;
+        // StartShell cannot pick a shell; run command in the new
+        // default shell once it opens (cmd/custom script path).
+        pendingShellCommand_ = command;
+        pendingShellSession_.clear();
+        sendCommand({{"cmd", "createShell"}, {"host", host},
+                     {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+    }
+
+    void maybeSendPendingShellCommand() {
+        if (pendingShellCommand_.isEmpty()) return;
+        if (!pendingShellSession_.isEmpty() &&
+            pendingShellSession_ != currentSession_) return;
+        QString command = pendingShellCommand_;
+        pendingShellCommand_.clear();
+        pendingShellSession_.clear();
+        QTimer::singleShot(300, this, [this, command] {
+            QByteArray data = (command + "\r").toUtf8();
+            sendCommand({{"cmd", "input"}, {"host", currentHost_},
+                         {"session", currentSession_},
+                         {"data", QString::fromLatin1(data.toBase64())}});
+        });
     }
 
     const ChatInfo *findChat(const QString &host, const QString &session) {
@@ -902,18 +1398,12 @@ private:
         QString host = item->data(0, Qt::UserRole).toString();
         QString kind = item->data(0, Qt::UserRole + 1).toString();
         if (kind == "node") {
-            if (host == selfId_) return;
-            QString state = hostStates_.value(host);
-            if (state == "needsPin") {
-                promptPin(host, hostMessages_.value(host));
-            } else if (state.isEmpty() || state == "paused") {
-                pendingPinHost_ = host;
-                sendCommand({{"cmd", "connect"}, {"host", host},
-                             {"name", hostNames_.value(host)}});
-            }
+            if (host != selfId_ && hostOnline_.value(host) &&
+                hostStates_.value(host) != "connected")
+                ensureConnected(host);
             return;
         }
-        if (kind != "chat") return; // section headers
+        if (kind != "chat") return;
         const ChatInfo *chat = findChat(host, item->data(0, Qt::UserRole + 2).toString());
         if (chat) openChat(*chat);
     }
@@ -924,11 +1414,13 @@ private:
                          {"session", currentSession_}});
         currentHost_ = chat.host;
         currentSession_ = chat.session;
+        if (!pendingShellCommand_.isEmpty())
+            pendingShellSession_ = chat.session;
         terminal_->resetTerminal();
         updateRightPanel();
-        updateStatusBar();
+        updateTitleContext();
         if (chat.status == "stopped") {
-            statusBar()->showMessage("会话已停止，可在右侧 Changes 恢复");
+            showToast("会话已停止，可在右侧 Changes 恢复");
             return;
         }
         sendCommand({{"cmd", "openSession"}, {"host", chat.host},
@@ -947,40 +1439,25 @@ private:
                          {"name", hostNames_.value(host)}, {"pin", pin.trimmed()}});
     }
 
-    void createChat(const QString &hostHint, bool shell) {
-        QString host = hostHint;
-        if (host.isEmpty()) {
-            for (auto it = hostStates_.begin(); it != hostStates_.end(); ++it)
-                if (it.value() == "connected") { host = it.key(); break; }
-            if (host.isEmpty()) host = currentHost_;
-        }
-        if (host.isEmpty() || hostStates_.value(host) != "connected") {
-            framelessMessage(this, shell ? "新建终端" : "新建 Chat",
-                             "请先连接一个节点（点击左侧节点配对/连接）。", {"确定"});
-            return;
-        }
-        sendCommand({{"cmd", shell ? "createShell" : "createChat"}, {"host", host},
-                     {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
-    }
-
     void onContextMenu(const QPoint &pos) {
         QTreeWidgetItem *item = tree_->itemAt(pos);
         if (!item) return;
         QString host = item->data(0, Qt::UserRole).toString();
         QString kind = item->data(0, Qt::UserRole + 1).toString();
         QMenu menu(this);
-        if (kind == "node" || kind.startsWith("section")) {
-            menu.addAction(runnerIcon("square-pen.svg"), "在此节点新建 Chat",
-                           this, [this, host] { createChat(host, false); });
-            menu.addAction(runnerIcon("terminal.svg"), "在此节点新建终端",
-                           this, [this, host] { createChat(host, true); });
-            if (kind == "node")
+        if (kind == "node") {
+            menu.addAction("新建会话…", this, [this, host, pos] {
+                // Anchor like + popup at sidebar right border.
+                auto *anchor = new QPushButton(this);
+                anchor->setGeometry(tree_->width() - 28,
+                                    tree_->viewport()->mapTo(this, pos).y(), 24, 24);
+                anchor->hide();
+                showNewPopup(host, anchor);
+                anchor->deleteLater();
+            });
+            if (host != selfId_)
                 menu.addAction("连接/配对", this, [this, host] {
-                    pendingPinHost_ = host;
-                    sendCommand({{"cmd", "connect"}, {"host", host},
-                                 {"name", hostNames_.value(host)}});
-                    if (hostStates_.value(host) == "needsPin")
-                        promptPin(host, hostMessages_.value(host));
+                    ensureConnected(host);
                 });
         } else if (kind == "chat") {
             const ChatInfo *found = findChat(host, item->data(0, Qt::UserRole + 2).toString());
@@ -1034,7 +1511,12 @@ int main(int argc, char *argv[]) {
     QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
                    settings.value("font/termSize", 11).toInt());
     window.applyTerminalFont(termFont);
-    window.show();
+    // Enrollment gate: core emits enrollment/none or nodes; main
+    // window shows only once enrolled (dialog first otherwise).
     rq_init(eventCallback, &window);
+    QTimer::singleShot(1500, &window, [&window] {
+        if (!window.enrolledKnown_ && !window.isVisible())
+            window.show(); // never trap user on a silent core
+    });
     return app.exec();
 }

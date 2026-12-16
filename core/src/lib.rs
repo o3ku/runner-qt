@@ -227,6 +227,12 @@ pub extern "C" fn rq_init(
     if enrolled {
         ensure_presence();
         refresh_nodes();
+        // Node directory auto-refresh: hub has no directory push to
+        // clients, so re-list at low frequency (60s, desktop scope).
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            if with_state(|s| s.credential.is_some()) { refresh_nodes(); }
+        });
     } else {
         emit(json!({"event":"enrollment","state":"none"}));
     }
@@ -271,9 +277,34 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             "cols":cols,"rows":rows}), ""),
         "closeSession" => send_to_host(host, json!({"type":"detach","session":session}), ""),
         "createChat" => {
+            // StartChat requires role or runtime (host rejects neither).
             let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
-            if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
+            for key in ["project","cwd","runtime","role","model","effort","speed"] {
+                if let Some(v) = cmd[key].as_str() {
+                    if !v.is_empty() { msg[key] = json!(v); }
+                }
+            }
+            if msg.get("role").is_none() && msg.get("runtime").is_none() {
+                msg["runtime"] = json!("pi");
+            }
             send_to_host(host, msg, "startChat");
+        }
+        "createRole" => {
+            // Custom agent definition on the host (CreateRole carries
+            // command/args; StartChat itself cannot).
+            let mut msg = json!({"type":"createRole",
+                "handle":cmd["handle"],"name":cmd["name"],
+                "runtime":cmd["runtime"],"args":cmd["args"]});
+            for key in ["command","workingDir","model"] {
+                if let Some(v) = cmd[key].as_str() {
+                    if !v.is_empty() { msg[key] = json!(v); }
+                }
+            }
+            send_to_host(host, msg, "createRole");
+        }
+        "unpair" => {
+            with_state(|s| { s.pairings.remove(host); s.save(); });
+            refresh_nodes();
         }
         "createShell" => {
             let mut msg = json!({"type":"startShell","cols":cols,"rows":rows});

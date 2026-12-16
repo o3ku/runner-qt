@@ -92,3 +92,22 @@ colors from `app/Theme.h`.
 Icons in `app/icons/` (app icon + Lucide-style SVGs) are taken from
 upstream [yicheng47/runner](https://github.com/yicheng47/runner)
 assets (MIT, Copyright (c) 2026 Yicheng Wang; see NOTICE).
+
+## UI (confirmed design, 2026-12-16)
+
+- Left: nodes sorted local → online → offline; sessions flat under
+  node (agents first, then terminals, icon distinguishes), two-line
+  rows (name / project · path), status by icon color (iOS scheme).
+  Node row `+` opens a new-session popup aligned to the sidebar's
+  right border: pi / Codex / Claude Code + custom agents,
+  PowerShell / cmd + custom terminals.
+- Custom agents/terminals are defined in Settings （无边框，
+  Runner-style nav): agents carry name/runtime/command/args/working
+  dir/model (command/args go through a host role, since StartChat
+  cannot carry them); terminals carry name/path-or-script/args.
+  Protocol limit: StartShell cannot select a shell, so cmd/custom
+  terminals start the host default shell and run the command in it.
+- Titlebar: green brand, context, panel toggles, settings, Windows
+  caption buttons. No statusbar, no create/refresh/register buttons;
+  node list auto-refreshes (60s core re-list + presence reconnect),
+  enrollment dialog gates startup when unenrolled.
