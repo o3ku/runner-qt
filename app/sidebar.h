@@ -56,6 +56,7 @@ struct ChatInfo {
 };
 
 struct SidebarNode {
+    quint64 uid = 0; // stable identity for child indexes
     QString id, name;
     bool online = false, isSelf = false, paired = false;
     QVector<ChatInfo> sessions; // agents first, then terminals
@@ -114,11 +115,13 @@ public:
         return &nodes_[idx.row()];
     }
     const ChatInfo *chatAt(const QModelIndex &idx) const {
-        if (!idx.isValid() || !idx.parent().isValid()) return nullptr;
-        int r = idx.parent().row();
-        if (r >= nodes_.size() || idx.row() >= nodes_[r].sessions.size())
-            return nullptr;
-        return &nodes_[r].sessions[idx.row()];
+        if (!idx.isValid() || idx.internalId() == 0) return nullptr;
+        for (const auto &n : nodes_)
+            if (n.uid == idx.internalId()) {
+                if (idx.row() >= n.sessions.size()) return nullptr;
+                return &n.sessions[idx.row()];
+            }
+        return nullptr;
     }
     QModelIndex indexForSession(const QString &host,
                                 const QString &session) const {
@@ -142,11 +145,14 @@ public:
         int r = parent.row();
         if (r >= nodes_.size() || row >= nodes_[r].sessions.size())
             return {};
-        return createIndex(row, column, quintptr(r + 1));
+        return createIndex(row, column, quintptr(nodes_[r].uid));
     }
     QModelIndex parent(const QModelIndex &idx) const override {
         if (!idx.isValid() || idx.internalId() == 0) return {};
-        return createIndex(int(idx.internalId()) - 1, 0, quintptr(0));
+        for (int r = 0; r < nodes_.size(); ++r)
+            if (nodes_[r].uid == idx.internalId())
+                return createIndex(r, 0, quintptr(0));
+        return {};
     }
     int rowCount(const QModelIndex &parent = {}) const override {
         if (!parent.isValid()) return int(nodes_.size());
@@ -175,6 +181,7 @@ public:
 
 private:
     QVector<SidebarNode> nodes_;
+    quint64 nextUid_ = 1;
     bool flashOn_ = true;
 
     void syncSessions(int nodeRow, QVector<ChatInfo> &cur,
@@ -221,6 +228,8 @@ private:
             } else {
                 beginInsertRows(parent, i, i);
                 cur.insert(i, inc[i]);
+                if constexpr (std::is_same_v<T, SidebarNode>)
+                    cur[i].uid = nextUid_++;
                 endInsertRows();
                 // New node: sessions arrive with it; no child
                 // notifications needed beyond the insert itself.
