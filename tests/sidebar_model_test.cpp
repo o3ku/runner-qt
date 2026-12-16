@@ -1,6 +1,6 @@
 // SidebarModel diff test: refreshes must be incremental —
 // status ticks emit dataChanged only, no insert/remove/reset.
-#include <QApplication>
+#include <QCoreApplication>
 #include <cstdio>
 
 #include "sidebar.h"
@@ -33,7 +33,7 @@ static SidebarNode node(const char *id, bool online) {
 }
 
 int main(int argc, char *argv[]) {
-    QApplication app(argc, argv);
+    QCoreApplication app(argc, argv);
     SidebarModel model;
     int inserts = 0, removes = 0, moves = 0, changes = 0, resets = 0;
     QObject::connect(&model, &QAbstractItemModel::rowsInserted,
