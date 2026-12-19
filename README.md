@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.8.0)
+## Status (prototype 0.9.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -105,6 +105,30 @@ Working (pending device verification on Windows):
   and focused pane persist in QSettings and restore on restart —
   panes whose session no longer exists are pruned when their
   host's overview arrives, offline hosts keep their tabs waiting
+- Command palette + host switcher + shortcut parity:
+  `Ctrl+Shift+P` opens a frameless fuzzy palette over every
+  session on every node (title/project/cwd, status hint) and
+  actions (switch node, new pi/Codex/Claude Code/custom agent
+  or PowerShell/cmd/custom terminal per online node, split,
+  close tab/pane, unsplit, close other tabs, tab/pane cycling,
+  terminal find, panel toggles, settings, shortcut list, test
+  notification, refresh nodes); `Ctrl+Shift+H` is the host
+  switcher (sidebar order: local -> online paired -> online
+  unpaired -> offline) — Enter expands the node and focuses its
+  active/open session, else the session most needing attention
+  (needsYou/unread, error, working, starting, idle, stopped),
+  and only forces the sidebar open when there is no session to
+  focus (offline/unpaired/empty/local), so it works with the
+  sidebar hidden; `Ctrl+1`..`Ctrl+9` jumps to the tab with that
+  1-based index (9 is the ninth tab, not the last). Both popups
+  are keyboard-first (type to filter, arrows or Ctrl+N/P, Enter,
+  Esc, click-outside closes). Reserved shortcuts are dispatched
+  centrally before the focus widget, so the terminal cannot
+  swallow them, while non-reserved keys (plain Ctrl+letter such
+  as Ctrl+C/D/L/P) still reach the terminal untouched; in an
+  editable text field only palette/host/panels/settings fire,
+  and a modal dialog disables the main-window shortcuts. The
+  full list lives in Settings -> 关于
 - Windows notifications (tray toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status
@@ -160,14 +184,17 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 
 ## UI
 
-Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
-the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
+Light theme after upstream Runner Light. Shortcuts:
+`Ctrl+Shift+P` command palette, `Ctrl+Shift+H` host switcher,
+`Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+B` toggles the
+left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
 custom agents/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+Tab` cycle session tabs, `Ctrl+W` closes the tab,
 `Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
-`Ctrl+Shift+]` switch pane focus. Panel visibility, splitter
+`Ctrl+Shift+]` switch pane focus, `Ctrl+F` terminal find.
+Full list in Settings -> 关于. Panel visibility, splitter
 widths, window geometry and the tab/split layout persist across
 restarts.
 

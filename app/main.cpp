@@ -30,6 +30,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
@@ -59,6 +60,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextCursor>
+#include <QTextEdit>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QTimer>
@@ -70,11 +72,13 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QToolButton>
 #include <algorithm>
 #include <functional>
+#include <utility>
 
 #include "FramelessWin.h"
 #include "runner_qt_core.h"
 #include "changes_logic.h"
 #include "notify_logic.h"
+#include "palette_logic.h"
 #include "panel_layout.h"
 #include "tabs_logic.h"
 #include "terminal.h"
@@ -181,6 +185,12 @@ QLabel { background: transparent; }
              text-align: left; padding: 5px 14px; color: #1c1d22; }
 #popupItem:hover { background: #eef0f3; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
+#paletteOverlay { background: #ffffff; border: 1px solid #cdd0d7; }
+#paletteEdit { background: #ffffff; border: none; border-bottom: 1px solid #d9dbe1;
+               border-radius: 0; padding: 9px 12px; color: #1c1d22; }
+#paletteList { background: #ffffff; border: none; outline: none; }
+#paletteFooter { background: #f8f8fa; border-top: 1px solid #d9dbe1;
+                 color: #8a8d99; font-size: 11px; padding: 4px 12px; }
 #settingsNav { background: #e2e4e9; }
 #settingsNavButton { background: transparent; border: none; border-radius: 0;
                      text-align: left; padding: 0 12px; color: #1c1d22; }
@@ -519,6 +529,80 @@ struct TabPage {
     Qt::Orientation orientation = Qt::Horizontal;
 };
 
+// One command-palette / host-switcher row. `search` is the fuzzy
+// haystack (title + subtitle + keywords, incl. English aliases so
+// typing "settings" finds 设置); `hint` is the right-aligned
+// shortcut/status text.
+struct PaletteItem {
+    QString title, subtitle, hint, search;
+    QIcon icon;
+    std::function<void()> run;
+};
+inline constexpr int kPaletteSubtitleRole = Qt::UserRole + 1;
+inline constexpr int kPaletteHintRole = Qt::UserRole + 2;
+inline constexpr int kPaletteIndexRole = Qt::UserRole + 3;
+
+// Two-line palette rows (icon, title / subtitle, hint at right),
+// square selection like the sidebar.
+class PaletteDelegate : public QStyledItemDelegate {
+public:
+    explicit PaletteDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent) {}
+    QSize sizeHint(const QStyleOptionViewItem &option,
+                   const QModelIndex &) const override {
+        return QSize(option.rect.width(), 44);
+    }
+    void paint(QPainter *p, const QStyleOptionViewItem &option,
+               const QModelIndex &idx) const override {
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, idx);
+        const QRect r = opt.rect;
+        if (opt.state & QStyle::State_Selected)
+            p->fillRect(r, QColor(0xd6, 0xd9, 0xe0));
+        else if (opt.state & QStyle::State_MouseOver)
+            p->fillRect(r, QColor(0xee, 0xf0, 0xf3));
+        p->save();
+        QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
+        if (!icon.isNull())
+            icon.paint(p, QRect(r.left() + 12, r.center().y() - 8, 16, 16));
+        QString hint = idx.data(kPaletteHintRole).toString();
+        int hintWidth = hint.isEmpty() ? 0
+            : p->fontMetrics().horizontalAdvance(hint) + 24;
+        int x = r.left() + 38;
+        int w = qMax(0, r.width() - 38 - hintWidth - 8);
+        bool enabled = opt.state & QStyle::State_Enabled;
+        p->setFont(opt.font);
+        p->setPen(enabled ? QColor(0x1c, 0x1d, 0x22)
+                          : QColor(0x8a, 0x8d, 0x99));
+        p->drawText(QRect(x, r.top() + 4, w, 19),
+                    Qt::AlignVCenter | Qt::AlignLeft,
+                    p->fontMetrics().elidedText(
+                        idx.data(Qt::DisplayRole).toString(),
+                        Qt::ElideRight, w));
+        QString subtitle = idx.data(kPaletteSubtitleRole).toString();
+        if (!subtitle.isEmpty()) {
+            QFont small = opt.font;
+            small.setPointSizeF(small.pointSizeF() * 0.85);
+            p->setFont(small);
+            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->drawText(QRect(x, r.top() + 23, w, 17),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(subtitle,
+                                                    Qt::ElideRight, w));
+        }
+        if (!hint.isEmpty()) {
+            QFont small = opt.font;
+            small.setPointSizeF(small.pointSizeF() * 0.85);
+            p->setFont(small);
+            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->drawText(QRect(r.right() - hintWidth, r.top(),
+                              hintWidth - 12, r.height()),
+                        Qt::AlignVCenter | Qt::AlignRight, hint);
+        }
+        p->restore();
+    }
+};
+
 class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
@@ -573,6 +657,8 @@ public:
         centerStack_ = new QStackedWidget(splitter_);
         auto *empty = new QLabel(
             "未打开会话\n\n从左侧选择会话打开标签；右键会话可分屏打开。\n"
+            "Ctrl+Shift+P 命令面板，Ctrl+Shift+H 切换节点，"
+            "Ctrl+1…9 跳到第 1…9 个标签，\n"
             "Ctrl+Tab / Ctrl+Shift+Tab 切换标签，Ctrl+W 关闭标签，\n"
             "Ctrl+Shift+\\ 向右分屏，Ctrl+Shift+- 向下分屏，"
             "Ctrl+Shift+W 关闭分屏。",
@@ -587,7 +673,7 @@ public:
         tabs_->setMovable(true); // drag to reorder
         tabs_->tabBar()->setExpanding(false);
         tabs_->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
-        tabs_->tabBar()->installEventFilter(this); // middle-click close
+        // Tab-bar middle-click close: application event filter.
         connect(tabs_, &QTabWidget::currentChanged, this,
                 [this](int index) { onTabChanged(index); });
         connect(tabs_, &QTabWidget::tabCloseRequested, this,
@@ -626,7 +712,10 @@ public:
         tabs_->setCornerWidget(corner, Qt::TopRightCorner);
         centerStack_->addWidget(tabs_);
         centerStack_->setCurrentIndex(0);
-        buildTabActions();
+        // Reserved shortcuts are dispatched centrally in
+        // eventFilter (see handleShortcut); no QAction shortcuts,
+        // so the terminal never swallows a reserved key and
+        // non-reserved Ctrl+letter still reaches it untouched.
 
         rightPanel_ = buildRightPanel(splitter_);
         splitter_->setCollapsible(0, false);
@@ -678,6 +767,7 @@ public:
         });
         flash->start(600);
         buildTray();
+        qApp->installEventFilter(this);
     }
 
     void applyTerminalFont(const QFont &font) {
@@ -878,6 +968,27 @@ protected:
                          height() - toast_->height() - 16);
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
+        // Reserved shortcuts, intercepted at application level
+        // before the focus widget (terminal included) sees them.
+        // The overlay input keeps its own keys (navigation/Esc);
+        // Ctrl+Shift+P/H still toggle/switch overlays from there.
+        if (overlayEdit_ && watched == overlayEdit_ &&
+            event->type() == QEvent::InputMethod) {
+            overlayComposing_ =
+                !static_cast<QInputMethodEvent *>(event)
+                     ->preeditString()
+                     .isEmpty();
+        }
+        if (event->type() == QEvent::KeyPress ||
+            event->type() == QEvent::KeyRelease) {
+            auto *key = static_cast<QKeyEvent *>(event);
+            if (overlayEdit_ && watched == overlayEdit_ &&
+                event->type() == QEvent::KeyPress &&
+                handleOverlayKey(key))
+                return true;
+            if (handleShortcut(key))
+                return true;
+        }
         // Middle-click a session tab closes it (detach only).
         if (tabs_ && watched == tabs_->tabBar() &&
             event->type() == QEvent::MouseButtonRelease) {
@@ -987,6 +1098,17 @@ private:
     bool notificationsEnabled_ = true;
     notify_logic::Tracker notifyTracker_;
     QString notifyHost_, notifySession_; // click target of last toast
+    // Command palette / host switcher overlay (one at a time,
+    // rebuilt per open, deleted on close).
+    QFrame *overlay_ = nullptr;
+    QLineEdit *overlayEdit_ = nullptr;
+    QListView *overlayList_ = nullptr;
+    QStandardItemModel *overlayModel_ = nullptr;
+    QLabel *overlayFooter_ = nullptr;
+    QVector<PaletteItem> overlayItems_;
+    QString overlayKind_; // "palette" | "host"
+    QWidget *overlayReturnFocus_ = nullptr;
+    bool overlayComposing_ = false; // IME preedit in overlay input
 
     // ---- Windows notifications (tray balloon/toast) ----
     // Fed only by overview/status events already received; zero
@@ -1021,6 +1143,17 @@ private:
             }
         });
         tray_->show();
+    }
+
+    void sendTestNotification() {
+        notifyHost_.clear();
+        notifySession_.clear();
+        if (tray_ && tray_->supportsMessages())
+            tray_->showMessage("Runner 测试通知",
+                               "通知可用。点击通知可打开对应会话。",
+                               QSystemTrayIcon::Information, 8000);
+        else
+            showToast("系统不支持托盘通知");
     }
 
     void focusWindow() {
@@ -1204,7 +1337,7 @@ private:
         toggleLeft_ = addBtn("panel-left-open.svg", "左栏 (Ctrl+B)");
         toggleLeft_->setCheckable(true);
         toggleLeft_->setChecked(!tree_->isHidden());
-        toggleLeft_->setShortcut(QKeySequence("Ctrl+B"));
+        // Ctrl+B via handleShortcut, not an QAction shortcut.
         connect(toggleLeft_, &QAction::toggled, this, [this](bool on) {
             toggleLeft_->setIcon(runnerIcon(on ? "panel-left-open.svg"
                                                : "panel-left-hidden.svg"));
@@ -1213,14 +1346,14 @@ private:
         toggleRight_ = addBtn("panel-right-open.svg", "右栏 (Ctrl+Shift+B)");
         toggleRight_->setCheckable(true);
         toggleRight_->setChecked(!rightPanel_->isHidden());
-        toggleRight_->setShortcut(QKeySequence("Ctrl+Shift+B"));
+        // Ctrl+Shift+B via handleShortcut.
         connect(toggleRight_, &QAction::toggled, this, [this](bool on) {
             toggleRight_->setIcon(runnerIcon(on ? "panel-right-open.svg"
                                                 : "panel-right-hidden.svg"));
             setPanelVisible(rightPanel_, on);
         });
         auto *settings = addBtn("settings.svg", "设置 (Ctrl+,)");
-        settings->setShortcut(QKeySequence("Ctrl+,"));
+        // Ctrl+, via handleShortcut.
         connect(settings, &QAction::triggered, this, [this] { openSettings(); });
         addAction(toggleLeft_);
         addAction(toggleRight_);
@@ -1898,7 +2031,7 @@ private:
     }
 
     // ---- settings: frameless, Runner-style nav + pages ----
-    void openSettings() {
+    void openSettings(int page = 0) {
         frameless::Dialog dialog(this, "设置");
         dialog.resize(760, 520);
         auto *body = new QWidget(&dialog);
@@ -1974,7 +2107,7 @@ private:
             s.sync();
         });
         tForm->addRow(autoCopyCheck);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。标签：Ctrl+Tab/Ctrl+Shift+Tab 切换，Ctrl+W 关闭；分屏：Ctrl+Shift+\\ 向右、Ctrl+Shift+- 向下、Ctrl+Shift+W 关闭分屏、Ctrl+Shift+[/] 切换分屏焦点。", termPage);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);
@@ -2001,16 +2134,8 @@ private:
         nLayout->addWidget(notifyNote);
         auto *testRow = new QHBoxLayout;
         auto *testNotify = new QPushButton("发送测试通知", notifyPage);
-        connect(testNotify, &QPushButton::clicked, this, [this] {
-            notifyHost_.clear();
-            notifySession_.clear();
-            if (tray_ && tray_->supportsMessages())
-                tray_->showMessage("Runner 测试通知",
-                                   "通知可用。点击通知可打开对应会话。",
-                                   QSystemTrayIcon::Information, 8000);
-            else
-                showToast("系统不支持托盘通知");
-        });
+        connect(testNotify, &QPushButton::clicked, this,
+                [this] { sendTestNotification(); });
         testRow->addWidget(testNotify);
         testRow->addStretch();
         nLayout->addLayout(testRow);
@@ -2263,18 +2388,73 @@ private:
         });
         accLayout->addWidget(unpair);
         pages->addWidget(account);
-        // 关于
+        // 关于 (version + the full shortcut list)
         auto *about = new QWidget(pages);
         auto *aboutLayout = new QVBoxLayout(about);
         aboutLayout->setContentsMargins(20, 16, 20, 16);
         aboutLayout->addWidget(new QLabel(
             QString("RunnerQt\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
                 .arg(rq_core_version()).arg(rq_abi_version()), about));
-        aboutLayout->addStretch();
+        auto *shortcutTitle = new QLabel("快捷键", about);
+        QFont shortcutFont = shortcutTitle->font();
+        shortcutFont.setBold(true);
+        shortcutTitle->setFont(shortcutFont);
+        aboutLayout->addWidget(shortcutTitle);
+        const QVector<QPair<QString, QString>> shortcuts = {
+            {"Ctrl+Shift+P", "命令面板（模糊搜索全部会话与操作）"},
+            {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
+            {"Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
+            {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
+            {"Ctrl+W", "关闭当前标签（仅分离，不结束会话）"},
+            {"Ctrl+Shift+\\", "向右分屏（选择会话）"},
+            {"Ctrl+Shift+-", "向下分屏（选择会话）"},
+            {"Ctrl+Shift+W", "关闭当前分屏（仅分离）"},
+            {"Ctrl+Shift+[ / Ctrl+Shift+]", "上一个 / 下一个分屏焦点"},
+            {"Ctrl+B", "显示 / 隐藏左栏"},
+            {"Ctrl+Shift+B", "显示 / 隐藏右栏"},
+            {"Ctrl+,", "设置"},
+            {"Ctrl+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
+            {"Ctrl+Shift+C / Ctrl+Shift+V", "终端复制 / 粘贴"},
+            {"Ctrl+Shift+A", "终端全选"},
+            {"Shift+PageUp / Shift+PageDown", "终端本地滚动回溯"},
+            {"Ctrl+点击", "打开终端中的链接"},
+            {"↑ / ↓ 或 Ctrl+N / Ctrl+P", "命令面板 / 节点切换中移动选择"},
+            {"Enter / Esc", "命令面板 / 节点切换中确认 / 关闭；侧栏 Enter 打开选中会话"},
+            {"中键点击标签", "关闭该标签（仅分离）"},
+        };
+        auto *shortcutTable = new QTableWidget(
+            int(shortcuts.size()), 2, about);
+        shortcutTable->setHorizontalHeaderLabels({"快捷键", "功能"});
+        shortcutTable->horizontalHeader()->setSectionResizeMode(
+            0, QHeaderView::ResizeToContents);
+        shortcutTable->horizontalHeader()->setSectionResizeMode(
+            1, QHeaderView::Stretch);
+        shortcutTable->verticalHeader()->hide();
+        shortcutTable->verticalHeader()->setDefaultSectionSize(26);
+        shortcutTable->setEditTriggers(
+            QAbstractItemView::NoEditTriggers);
+        shortcutTable->setSelectionMode(QAbstractItemView::NoSelection);
+        shortcutTable->setFocusPolicy(Qt::NoFocus);
+        for (int r = 0; r < shortcuts.size(); ++r) {
+            shortcutTable->setItem(
+                r, 0, new QTableWidgetItem(shortcuts[r].first));
+            shortcutTable->setItem(
+                r, 1, new QTableWidgetItem(shortcuts[r].second));
+        }
+        aboutLayout->addWidget(shortcutTable, 1);
+        auto *shortcutNote = new QLabel(
+            "除上表保留键外，普通 Ctrl+字母（如 Ctrl+C 中断、Ctrl+D、"
+            "Ctrl+L、Ctrl+P 历史）原样发送到终端。在可编辑文本框"
+            "（查找框、设置输入框等）中，Ctrl+W、Ctrl+1…9 等编辑相关"
+            "保留键不拦截；Ctrl+Shift+P / H、Ctrl+B、Ctrl+, 仍生效。"
+            "设置等模态对话框打开时，主窗口快捷键不生效。", about);
+        shortcutNote->setWordWrap(true);
+        aboutLayout->addWidget(shortcutNote);
         pages->addWidget(about);
 
-        navGroup->button(0)->setChecked(true);
-        pages->setCurrentIndex(0);
+        int startPage = qBound(0, page, int(categories.size()) - 1);
+        navGroup->button(startPage)->setChecked(true);
+        pages->setCurrentIndex(startPage);
         auto *outer = new QVBoxLayout;
         outer->setContentsMargins(0, 0, 0, 0);
         outer->addWidget(body, 1);
@@ -2422,19 +2602,8 @@ private:
     // (stable). Sessions flat under node, agents then terminals.
     // The model diffs; no full rebuild on refresh/status ticks.
     void syncSidebar() {
-        QVector<QJsonObject> ordered;
-        for (const auto &v : hosts_) ordered.append(v.toObject());
-        auto rank = [this](const QJsonObject &h) {
-            if (h["self"].toBool() || h["id"].toString() == selfId_) return 0;
-            if (!h["online"].toBool()) return 3;
-            return pairedIds_.contains(h["id"].toString()) ? 1 : 2;
-        };
-        std::stable_sort(ordered.begin(), ordered.end(),
-                         [&](const QJsonObject &a, const QJsonObject &b) {
-                             return rank(a) < rank(b);
-                         });
         QVector<SidebarNode> nodes;
-        for (const auto &host : ordered) {
+        for (const QJsonObject &host : orderedHosts()) {
             SidebarNode node;
             node.id = host["id"].toString();
             node.name = host["name"].toString();
@@ -2443,9 +2612,7 @@ private:
             node.paired = pairedIds_.contains(node.id);
             node.route = hostRoutes_.value(node.id);
             node.routeEndpoint = hostRouteEndpoints_.value(node.id);
-            node.sessions = chatsByHost_.value(node.id);
-            std::stable_partition(node.sessions.begin(), node.sessions.end(),
-                                  [](const ChatInfo &c) { return !c.isShell(); });
+            node.sessions = sessionsOf(node.id);
             nodes.append(node);
         }
         sidebarModel_->sync(nodes);
@@ -2615,32 +2782,737 @@ private:
     // tab/pane only detaches. Layout persists in QSettings
     // (tabs/layout) and restores on startup; panes whose session
     // vanished are pruned when their host's overview arrives.
-    // Shortcuts: Ctrl+Tab/Ctrl+Shift+Tab cycle, Ctrl+W close tab,
-    // Ctrl+Shift+\ split right, Ctrl+Shift+- split down (both open
-    // a session chooser), Ctrl+Shift+W close focused pane,
-    // Ctrl+Shift+[ / ] focus previous/next pane.
-    void buildTabActions() {
-        auto add = [this](const char *seq, const QString &tip,
-                          std::function<void()> fn) {
-            auto *action = new QAction(tip, this);
-            action->setShortcut(QKeySequence(QLatin1String(seq)));
-            connect(action, &QAction::triggered, this, fn);
-            addAction(action);
+    // Shortcuts (Ctrl+Tab cycle, Ctrl+W close tab, split right/
+    // down with a session chooser, Ctrl+Shift+W
+    // close pane, Ctrl+Shift+[ / ] pane focus, Ctrl+1..9 jump)
+    // are dispatched in handleShortcut above.
+    // ---- command palette, host switcher, reserved shortcuts ----
+    // Ctrl+Shift+P: fuzzy palette over every session (all nodes)
+    // plus actions. Ctrl+Shift+H: host switcher in sidebar node
+    // order （本机 -> 在线已配对 -> 在线未配对 -> 离线）. Ctrl+1..9
+    // jumps to the tab with that 1-based index.
+    //
+    // Reserved keys are dispatched here from the application
+    // event filter, before the focus widget sees them, so the
+    // terminal cannot swallow them; every non-reserved key
+    // (plain Ctrl+letter included: Ctrl+C/D/L/P, Ctrl+[, ...)
+    // passes through untouched and reaches the terminal encoder.
+    // Reserved set: Ctrl+Shift+P/H, Ctrl+B, Ctrl+Shift+B, Ctrl+,,
+    // Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W, Ctrl+Shift+W,
+    // Ctrl+Shift+\ / - / [ / ], Ctrl+F, Ctrl+1..9. In an editable
+    // text field only the global ones (palette/host/panels/
+    // settings) fire, so Ctrl+W in the find bar still edits text;
+    // a modal dialog (Settings, PIN, ...) disables them all.
+    // The full list is documented in Settings -> 关于.
+    QVector<QJsonObject> orderedHosts() {
+        QVector<QJsonObject> ordered;
+        for (const auto &v : hosts_) ordered.append(v.toObject());
+        auto rank = [this](const QJsonObject &h) {
+            return palette_logic::nodeRank(hostIsSelf(h),
+                                           h["online"].toBool(),
+                                           pairedIds_.contains(
+                                               h["id"].toString()));
         };
-        add("Ctrl+Tab", "下一个标签", [this] { cycleTab(1); });
-        add("Ctrl+Shift+Tab", "上一个标签", [this] { cycleTab(-1); });
-        add("Ctrl+W", "关闭标签", [this] {
-            if (tabs_->currentIndex() >= 0) closeTab(tabs_->currentIndex());
-        });
-        add("Ctrl+Shift+\\", "向右分屏",
-            [this] { splitCurrentWithChooser(Qt::Horizontal); });
-        add("Ctrl+Shift+-", "向下分屏",
-            [this] { splitCurrentWithChooser(Qt::Vertical); });
-        add("Ctrl+Shift+W", "关闭分屏", [this] {
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [&](const QJsonObject &a, const QJsonObject &b) {
+                             return rank(a) < rank(b);
+                         });
+        return ordered;
+    }
+    bool hostIsSelf(const QJsonObject &host) const {
+        return host["self"].toBool() ||
+               host["id"].toString() == selfId_;
+    }
+    // Sessions of one node, agents before terminals (sidebar order).
+    QVector<ChatInfo> sessionsOf(const QString &host) {
+        QVector<ChatInfo> chats = chatsByHost_.value(host);
+        std::stable_partition(chats.begin(), chats.end(),
+                              [](const ChatInfo &c) { return !c.isShell(); });
+        return chats;
+    }
+    static QString statusLabel(const QString &status, bool unread) {
+        QString label = status == "working" ? "工作中"
+                        : status == "starting" ? "启动中"
+                        : status == "needsYou" ? "需要决定"
+                        : status == "error" ? "出错"
+                        : status == "stopped" ? "已停止"
+                                              : "空闲";
+        return unread ? label + " · 未读" : label;
+    }
+
+    enum Shortcut {
+        ShortcutNone = 0,
+        ShortcutPalette,
+        ShortcutHost,
+        ShortcutToggleLeft,
+        ShortcutToggleRight,
+        ShortcutSettings,
+        ShortcutNextTab,
+        ShortcutPrevTab,
+        ShortcutCloseTab,
+        ShortcutClosePane,
+        ShortcutSplitRight,
+        ShortcutSplitDown,
+        ShortcutPrevPane,
+        ShortcutNextPane,
+        ShortcutFind,
+        ShortcutJumpTab = 100, // + digit 1..9
+    };
+    Shortcut classifyShortcut(QKeyEvent *key) const {
+        Qt::KeyboardModifiers mods = key->modifiers();
+        if (!(mods & Qt::ControlModifier)) return ShortcutNone;
+        // AltGr arrives as Ctrl+Alt on Windows: never steal it.
+        if (mods & (Qt::AltModifier | Qt::MetaModifier))
+            return ShortcutNone;
+        bool shift = mods & Qt::ShiftModifier;
+        switch (key->key()) {
+        case Qt::Key_P: return shift ? ShortcutPalette : ShortcutNone;
+        case Qt::Key_H: return shift ? ShortcutHost : ShortcutNone;
+        case Qt::Key_B:
+            return shift ? ShortcutToggleRight : ShortcutToggleLeft;
+        case Qt::Key_Comma: return shift ? ShortcutNone : ShortcutSettings;
+        case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
+        case Qt::Key_Backtab: return ShortcutPrevTab;
+        case Qt::Key_W: return shift ? ShortcutClosePane : ShortcutCloseTab;
+        case Qt::Key_Backslash:
+            return shift ? ShortcutSplitRight : ShortcutNone;
+        case Qt::Key_Minus: return shift ? ShortcutSplitDown : ShortcutNone;
+        case Qt::Key_BracketLeft:
+            return shift ? ShortcutPrevPane : ShortcutNone;
+        case Qt::Key_BracketRight:
+            return shift ? ShortcutNextPane : ShortcutNone;
+        case Qt::Key_F: return shift ? ShortcutNone : ShortcutFind;
+        default:
+            if (!shift && key->key() >= Qt::Key_1 &&
+                key->key() <= Qt::Key_9)
+                return Shortcut(ShortcutJumpTab +
+                                (key->key() - Qt::Key_1) + 1);
+            return ShortcutNone;
+        }
+    }
+    bool focusInEditableText() {
+        QWidget *focus = QApplication::focusWidget();
+        if (auto *edit = qobject_cast<QLineEdit *>(focus))
+            return !edit->isReadOnly();
+        if (auto *edit = qobject_cast<QPlainTextEdit *>(focus))
+            return !edit->isReadOnly();
+        if (auto *edit = qobject_cast<QTextEdit *>(focus))
+            return !edit->isReadOnly();
+        return false;
+    }
+    // True when the key was a reserved shortcut and is consumed.
+    bool handleShortcut(QKeyEvent *key) {
+        Shortcut shortcut = classifyShortcut(key);
+        if (shortcut == ShortcutNone) return false;
+        if (shortcut == ShortcutPalette || shortcut == ShortcutHost) {
+            if (QApplication::activeModalWidget()) return false;
+            if (!overlay_ && !isVisible()) return false;
+            if (key->type() == QEvent::KeyRelease ||
+                key->isAutoRepeat())
+                return true;
+            toggleOverlay(shortcut == ShortcutPalette ? "palette"
+                                                      : "host");
+            return true;
+        }
+        if (overlay_) return false; // keys belong to the overlay input
+        if (QApplication::activeModalWidget() || !isVisible())
+            return false;
+        bool global = shortcut == ShortcutToggleLeft ||
+                      shortcut == ShortcutToggleRight ||
+                      shortcut == ShortcutSettings;
+        if (!global && focusInEditableText()) return false;
+        // Reserved keys never reach the terminal, press or release
+        // (the release would otherwise hit the Kitty encoder).
+        if (key->type() == QEvent::KeyRelease) return true;
+        switch (shortcut) {
+        case ShortcutToggleLeft:
+            if (toggleLeft_) toggleLeft_->toggle();
+            break;
+        case ShortcutToggleRight:
+            if (toggleRight_) toggleRight_->toggle();
+            break;
+        case ShortcutSettings:
+            if (!key->isAutoRepeat()) openSettings();
+            break;
+        case ShortcutNextTab: cycleTab(1); break;
+        case ShortcutPrevTab: cycleTab(-1); break;
+        case ShortcutCloseTab:
+            if (tabs_->currentIndex() >= 0)
+                closeTab(tabs_->currentIndex());
+            break;
+        case ShortcutClosePane:
             if (SessionPane *pane = focusedPane()) closePane(pane);
+            break;
+        case ShortcutSplitRight:
+            splitCurrentWithChooser(Qt::Horizontal);
+            break;
+        case ShortcutSplitDown:
+            splitCurrentWithChooser(Qt::Vertical);
+            break;
+        case ShortcutPrevPane: cyclePane(-1); break;
+        case ShortcutNextPane: cyclePane(1); break;
+        case ShortcutFind:
+            if (SessionPane *pane = focusedPane()) {
+                pane->term->setFocus();
+                pane->term->openFind();
+            }
+            break;
+        default: { // Ctrl+1..9: jump by tab index
+            int digit = int(shortcut) - ShortcutJumpTab;
+            int index = palette_logic::jumpTabIndex(
+                digit, int(tabPages_.size()));
+            if (index >= 0)
+                tabs_->setCurrentIndex(index);
+            else
+                showToast(QString("无第 %1 个标签").arg(digit));
+            break;
+        }
+        }
+        return true;
+    }
+
+    void toggleOverlay(const QString &kind) {
+        if (overlay_ && overlayKind_ == kind) {
+            closeOverlay(true);
+            return;
+        }
+        showOverlay(kind);
+    }
+    // Frameless square popup under the titlebar, keyboard-first:
+    // type to fuzzy-filter, arrows/Ctrl+N/P move, Enter runs,
+    // Esc closes, click-outside closes (Qt::Popup).
+    void showOverlay(const QString &kind) {
+        QWidget *returnFocus = overlay_ ? overlayReturnFocus_
+                                        : QApplication::focusWidget();
+        if (overlay_) closeOverlay(false);
+        overlayKind_ = kind;
+        overlayReturnFocus_ = returnFocus;
+        overlayComposing_ = false;
+        overlayItems_ = kind == "host" ? buildHostItems()
+                                       : buildPaletteItems();
+        auto *frame = new QFrame(this, Qt::Popup |
+                                           Qt::FramelessWindowHint);
+        overlay_ = frame;
+        frame->setObjectName("paletteOverlay");
+        frame->setAttribute(Qt::WA_DeleteOnClose);
+        frame->setFocusPolicy(Qt::NoFocus);
+        auto *layout = new QVBoxLayout(frame);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        overlayEdit_ = new QLineEdit(frame);
+        overlayEdit_->setObjectName("paletteEdit");
+        overlayEdit_->setPlaceholderText(
+            kind == "host" ? "切换节点（输入过滤）…"
+                           : "搜索会话或操作…");
+        overlayEdit_->setClearButtonEnabled(true);
+        layout->addWidget(overlayEdit_);
+        overlayModel_ = new QStandardItemModel(frame);
+        overlayList_ = new QListView(frame);
+        overlayList_->setObjectName("paletteList");
+        overlayList_->setModel(overlayModel_);
+        overlayList_->setItemDelegate(new PaletteDelegate(overlayList_));
+        overlayList_->setFocusPolicy(Qt::NoFocus);
+        overlayList_->setMouseTracking(true);
+        overlayList_->setUniformItemSizes(true);
+        overlayList_->setSelectionMode(
+            QAbstractItemView::SingleSelection);
+        overlayList_->setHorizontalScrollBarPolicy(
+            Qt::ScrollBarAlwaysOff);
+        layout->addWidget(overlayList_);
+        overlayFooter_ = new QLabel(frame);
+        overlayFooter_->setObjectName("paletteFooter");
+        layout->addWidget(overlayFooter_);
+        connect(overlayEdit_, &QLineEdit::textChanged, this,
+                [this](const QString &text) { refreshOverlay(text); });
+        connect(overlayList_, &QListView::clicked, this,
+                [this](const QModelIndex &idx) {
+                    executeOverlayItem(idx);
+                });
+        connect(overlayList_, &QAbstractItemView::entered, this,
+                [this](const QModelIndex &idx) {
+                    overlayList_->setCurrentIndex(idx);
+                });
+        connect(frame, &QObject::destroyed, this, [this, frame] {
+            if (overlay_ != frame) return;
+            overlay_ = nullptr;
+            overlayEdit_ = nullptr;
+            overlayList_ = nullptr;
+            overlayModel_ = nullptr;
+            overlayFooter_ = nullptr;
+            overlayKind_.clear();
+            overlayReturnFocus_ = nullptr;
+            // Click-outside close: do not strand keyboard focus.
+            QTimer::singleShot(0, this, [this] {
+                if (overlay_ || QApplication::activeModalWidget())
+                    return;
+                QWidget *focus = QApplication::focusWidget();
+                if ((!focus || focus == this) && focusedPane())
+                    focusedPane()->term->setFocus();
+            });
         });
-        add("Ctrl+Shift+[", "上一个分屏", [this] { cyclePane(-1); });
-        add("Ctrl+Shift+]", "下一个分屏", [this] { cyclePane(1); });
+        // No per-widget event filter on the input: the application
+        // filter already sees its keys (a second filter on the
+        // same object would double-handle them).
+        refreshOverlay(QString());
+        int width = qBound(360, kind == "host" ? 520 : 640,
+                           qMax(360, this->width() - 48));
+        frame->resize(width, overlayHeight());
+        frame->move(mapToGlobal(
+            QPoint((this->width() - width) / 2, 56)));
+        frame->show();
+        overlayEdit_->setFocus();
+    }
+    int overlayHeight() {
+        int maxRows = qBound(1, (height() - 140) / 44, 8);
+        int rows = overlayModel_
+                       ? qMin(overlayModel_->rowCount(), maxRows)
+                       : 0;
+        int edit = overlayEdit_ ? overlayEdit_->sizeHint().height() : 40;
+        int footer = overlayFooter_
+                         ? overlayFooter_->sizeHint().height()
+                         : 24;
+        return edit + rows * 44 + footer + 2;
+    }
+    void refreshOverlay(const QString &query) {
+        if (!overlayModel_ || !overlayList_) return;
+        QString q = query.trimmed();
+        QVector<QPair<int, int>> scored; // score, overlayItems_ index
+        for (int i = 0; i < overlayItems_.size(); ++i) {
+            const PaletteItem &item = overlayItems_[i];
+            if (q.isEmpty()) {
+                scored.append({0, i});
+                continue;
+            }
+            int title = palette_logic::fuzzyScore(
+                q.toStdString(), item.title.toStdString());
+            int search = palette_logic::fuzzyScore(
+                q.toStdString(), item.search.toStdString());
+            if (title < 0 && search < 0) continue;
+            int score = search;
+            if (title >= 0) score = qMax(score, title + 30);
+            scored.append({score, i});
+        }
+        if (!q.isEmpty())
+            std::stable_sort(scored.begin(), scored.end(),
+                             [](const QPair<int, int> &a,
+                                const QPair<int, int> &b) {
+                                 return a.first > b.first;
+                             });
+        overlayModel_->clear();
+        for (const auto &entry : scored) {
+            const PaletteItem &item = overlayItems_[entry.second];
+            auto *row = new QStandardItem(item.icon, item.title);
+            row->setData(item.subtitle, kPaletteSubtitleRole);
+            row->setData(item.hint, kPaletteHintRole);
+            row->setData(entry.second, kPaletteIndexRole);
+            row->setEditable(false);
+            overlayModel_->appendRow(row);
+        }
+        if (overlayModel_->rowCount() == 0) {
+            auto *row = new QStandardItem("无匹配项");
+            row->setData(overlayKind_ == "host"
+                             ? "没有匹配的节点"
+                             : "没有匹配的会话或操作，换个关键词试试",
+                         kPaletteSubtitleRole);
+            row->setData(-1, kPaletteIndexRole);
+            row->setEnabled(false);
+            row->setEditable(false);
+            overlayModel_->appendRow(row);
+        }
+        overlayList_->setCurrentIndex(overlayModel_->index(0, 0));
+        if (overlayFooter_)
+            overlayFooter_->setText(
+                QString("%1 项 · ↑↓ / Ctrl+N/P 选择 · Enter %2 · Esc 关闭")
+                    .arg(scored.size())
+                    .arg(overlayKind_ == "host" ? "切换" : "执行"));
+        if (overlay_ && overlay_->isVisible())
+            overlay_->resize(overlay_->width(), overlayHeight());
+    }
+    bool handleOverlayKey(QKeyEvent *key) {
+        if (!overlay_ || !overlayList_ || !overlayModel_) return false;
+        // IME composition owns Enter/Esc/arrows (candidate pick).
+        if (overlayComposing_) return false;
+        Qt::KeyboardModifiers mods = key->modifiers();
+        bool ctrl = mods & Qt::ControlModifier;
+        int count = overlayModel_->rowCount();
+        auto move = [this, count](int delta) {
+            if (count <= 0) return;
+            int cur = overlayList_->currentIndex().row();
+            int next = cur < 0 ? 0 : (cur + delta) % count;
+            if (next < 0) next += count;
+            QModelIndex idx = overlayModel_->index(next, 0);
+            overlayList_->setCurrentIndex(idx);
+            overlayList_->scrollTo(idx);
+        };
+        switch (key->key()) {
+        case Qt::Key_Escape:
+            closeOverlay(true);
+            return true;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            executeOverlayItem(overlayList_->currentIndex());
+            return true;
+        case Qt::Key_Down: move(1); return true;
+        case Qt::Key_Up: move(-1); return true;
+        case Qt::Key_PageDown: move(8); return true;
+        case Qt::Key_PageUp: move(-8); return true;
+        case Qt::Key_Home:
+            if (overlayEdit_ && overlayEdit_->text().isEmpty()) {
+                move(-count);
+                return true;
+            }
+            return false; // cursor to start of the query
+        case Qt::Key_End:
+            if (overlayEdit_ && overlayEdit_->text().isEmpty()) {
+                move(count - 1);
+                return true;
+            }
+            return false;
+        case Qt::Key_N:
+            if (ctrl) { move(1); return true; }
+            return false;
+        case Qt::Key_P:
+            // Plain Ctrl+P moves up; Ctrl+Shift+P toggles the
+            // overlay (handled by handleShortcut).
+            if (ctrl && !(mods & Qt::ShiftModifier)) {
+                move(-1);
+                return true;
+            }
+            return false;
+        case Qt::Key_U:
+            if (ctrl && overlayEdit_) {
+                overlayEdit_->clear();
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    void closeOverlay(bool restoreFocus) {
+        if (!overlay_) return;
+        QFrame *frame = overlay_;
+        QWidget *returnFocus = overlayReturnFocus_;
+        // Clear first so the destroyed handler does not treat
+        // this as a click-outside close.
+        overlay_ = nullptr;
+        overlayEdit_ = nullptr;
+        overlayList_ = nullptr;
+        overlayModel_ = nullptr;
+        overlayFooter_ = nullptr;
+        overlayKind_.clear();
+        overlayReturnFocus_ = nullptr;
+        frame->close();
+        if (restoreFocus) {
+            if (returnFocus && returnFocus->isVisible())
+                returnFocus->setFocus();
+            else if (SessionPane *pane = focusedPane())
+                pane->term->setFocus();
+        }
+    }
+    void executeOverlayItem(const QModelIndex &idx) {
+        if (!idx.isValid() || !overlayModel_) return;
+        int itemIndex = idx.data(kPaletteIndexRole).toInt();
+        if (itemIndex < 0 || itemIndex >= overlayItems_.size()) return;
+        PaletteItem item = overlayItems_[itemIndex];
+        closeOverlay(false);
+        // Run after the popup is gone: actions may open a modal
+        // dialog (Settings), a menu (split chooser) or the other
+        // overlay (switch node).
+        QTimer::singleShot(0, this, [this, item] {
+            if (item.run) item.run();
+            if (!overlay_ && !QApplication::activeModalWidget()) {
+                QWidget *focus = QApplication::focusWidget();
+                if ((!focus || focus == this) && focusedPane())
+                    focusedPane()->term->setFocus();
+            }
+        });
+    }
+
+    QVector<PaletteItem> buildHostItems() {
+        QVector<PaletteItem> items;
+        for (const QJsonObject &host : orderedHosts()) {
+            QString id = host["id"].toString();
+            QString name = host["name"].toString();
+            bool self = hostIsSelf(host);
+            bool online = host["online"].toBool();
+            QStringList parts;
+            if (self) {
+                parts << "本机" << "不作为主机，无会话列表";
+            } else {
+                parts << (online ? "在线" : "离线")
+                      << (pairedIds_.contains(id) ? "已配对" : "未配对");
+                QString route = routeShortLabel(hostRoutes_.value(id));
+                if (!route.isEmpty()) parts << route;
+                parts << QString("%1 个会话")
+                             .arg(sessionsOf(id).size());
+            }
+            PaletteItem item;
+            item.title = self ? name + "（本机）" : name;
+            item.subtitle = parts.join(" · ");
+            item.hint = currentHost_ == id ? "当前" : "";
+            item.icon = QIcon(tintedPixmap(
+                self ? "laptop.svg" : "server.svg",
+                self ? QColor(0x00, 0xa6, 0x6a)
+                     : online ? QColor(0x1c, 0x1d, 0x22)
+                              : QColor(0xc3, 0xc6, 0xcf)));
+            item.search = item.title + " " + item.subtitle +
+                          " host node switch 切换节点";
+            item.run = [this, id] { selectNode(id); };
+            items.append(item);
+        }
+        if (items.isEmpty()) {
+            PaletteItem item;
+            item.title = "暂无节点";
+            item.subtitle = "节点列表尚未到达，稍后再试";
+            item.search = item.title;
+            item.run = [this] { showToast("暂无节点"); };
+            items.append(item);
+        }
+        return items;
+    }
+
+    // Enter in the host switcher: expand the node in the sidebar
+    // and focus its active/open session, else the session most
+    // needing attention (palette_logic::pickSessionIndex). The
+    // sidebar is only forced open when there is no session to
+    // focus (offline / unpaired / empty / this machine), so
+    // switching works with the sidebar hidden.
+    void selectNode(const QString &host) {
+        QModelIndex nodeIdx = sidebarModel_->indexForNode(host);
+        if (nodeIdx.isValid()) tree_->expand(nodeIdx);
+        auto revealSidebar = [this] {
+            if (!tree_->isHidden()) return;
+            if (toggleLeft_ && !toggleLeft_->isChecked())
+                toggleLeft_->setChecked(true);
+            else
+                setPanelVisible(tree_, true);
+        };
+        auto selectRow = [this](const QModelIndex &idx) {
+            if (!idx.isValid()) return;
+            tree_->setCurrentIndex(idx);
+            if (!tree_->isHidden()) tree_->scrollTo(idx);
+        };
+        QString name = hostNames_.value(host);
+        if (host == selfId_) {
+            revealSidebar();
+            selectRow(nodeIdx);
+            showToast("本机不作为主机，无会话列表");
+            return;
+        }
+        if (!hostOnline_.value(host)) {
+            revealSidebar();
+            selectRow(nodeIdx);
+            showToast("节点离线：" + name);
+            return;
+        }
+        if (hostStates_.value(host) != "connected") {
+            revealSidebar();
+            selectRow(nodeIdx);
+            ensureConnected(host); // connect / PIN pairing flow
+            return;
+        }
+        QVector<ChatInfo> sessions = sessionsOf(host);
+        if (sessions.isEmpty()) {
+            revealSidebar();
+            selectRow(nodeIdx);
+            showToast(name + " 暂无会话，可用节点行 + 新建");
+            return;
+        }
+        SessionPane *pane = nullptr;
+        if (currentHost_ == host)
+            pane = paneFor(host, currentSession_);
+        if (!pane)
+            for (auto *tab : tabPages_) {
+                for (auto *p : tab->panes)
+                    if (p->host == host) { pane = p; break; }
+                if (pane) break;
+            }
+        if (pane) {
+            focusPane(pane, true);
+            selectRow(sidebarModel_->indexForSession(host,
+                                                     pane->session));
+            return;
+        }
+        std::vector<palette_logic::SessionState> states;
+        for (const auto &chat : sessions)
+            states.push_back({chat.status.toStdString(), chat.unread});
+        int pick = palette_logic::pickSessionIndex(states);
+        if (pick < 0) pick = 0;
+        openChat(sessions[pick]);
+        selectRow(sidebarModel_->indexForSession(
+            host, sessions[pick].session));
+    }
+
+    QVector<PaletteItem> buildPaletteItems() {
+        QVector<PaletteItem> items;
+        // Sessions first (all nodes, sidebar order), then actions.
+        for (const QJsonObject &host : orderedHosts()) {
+            QString hostId = host["id"].toString();
+            QString hostName = host["name"].toString();
+            for (const ChatInfo &chat : sessionsOf(hostId)) {
+                PaletteItem item;
+                item.title = chat.title;
+                QStringList parts{"会话", hostName};
+                if (!chat.project.isEmpty()) parts << chat.project;
+                if (!chat.cwd.isEmpty()) parts << chat.cwd;
+                item.subtitle = parts.join(" · ");
+                item.hint = statusLabel(chat.status, chat.unread) +
+                            (paneFor(chat.host, chat.session)
+                                 ? " · 已打开"
+                                 : "");
+                item.icon = QIcon(tintedPixmap(
+                    chat.isShell() ? "terminal.svg" : "bot.svg",
+                    statusColor(chat.status, chat.unread, flashOn_)));
+                item.search = item.title + " " + item.subtitle + " " +
+                              chat.runtime +
+                              " session chat agent terminal 会话";
+                item.run = [this, chat] { openChat(chat); };
+                items.append(item);
+            }
+        }
+        auto add = [&items](const QString &title,
+                            const QString &subtitle,
+                            const QString &hint, const QIcon &icon,
+                            const QString &keywords,
+                            std::function<void()> run) {
+            PaletteItem item;
+            item.title = title;
+            item.subtitle = subtitle;
+            item.hint = hint;
+            item.icon = icon;
+            item.search = title + " " + subtitle + " " + keywords;
+            item.run = std::move(run);
+            items.append(item);
+        };
+        QIcon greenBot(tintedPixmap("bot.svg", QColor(0x00, 0xa6, 0x6a)));
+        QIcon greenTerm(
+            tintedPixmap("terminal.svg", QColor(0x00, 0xa6, 0x6a)));
+        add("切换节点…", "操作 · 选择要聚焦的节点", "Ctrl+Shift+H",
+            runnerIcon("server.svg"), "switch host node 切换节点",
+            [this] { showOverlay("host"); });
+        // New agent/terminal per node (same set as the node-row
+        // + popup; offline nodes cannot create, so they are out).
+        for (const QJsonObject &host : orderedHosts()) {
+            QString hostId = host["id"].toString();
+            QString hostName = host["name"].toString();
+            if (!host["online"].toBool() && !hostIsSelf(host)) continue;
+            auto addAgent = [&](const QString &label,
+                                std::function<void()> run) {
+                add(QString("在 %1 新建 %2 Agent").arg(hostName, label),
+                    "操作 · 新建 Agent", "", greenBot,
+                    "new agent create 新建 " + hostName, std::move(run));
+            };
+            addAgent("pi", [this, hostId] {
+                createAgent(hostId, "pi", {});
+            });
+            addAgent("Codex", [this, hostId] {
+                createAgent(hostId, "codex", {});
+            });
+            addAgent("Claude Code", [this, hostId] {
+                createAgent(hostId, "claude-code", {});
+            });
+            for (const CustomAgent &agent : loadCustomAgents())
+                addAgent(agent.name + "（自定义）",
+                         [this, hostId, agent] {
+                             createCustomAgent(hostId, agent);
+                         });
+            auto addTerminal = [&](const QString &label,
+                                   const QString &command) {
+                add(QString("在 %1 新建 %2 终端").arg(hostName, label),
+                    "操作 · 新建终端", "", greenTerm,
+                    "new terminal shell create 新建 " + hostName,
+                    [this, hostId, command] {
+                        createTerminal(hostId, command);
+                    });
+            };
+            addTerminal("PowerShell", "");
+            addTerminal("cmd", "cmd");
+            for (const CustomTerminal &term : loadCustomTerminals())
+                addTerminal(term.name + "（自定义）",
+                            term.command +
+                                (term.args.isEmpty()
+                                     ? QString()
+                                     : " " + term.args));
+        }
+        // Tabs and splits (only what currently applies).
+        if (!tabPages_.isEmpty()) {
+            add("向右分屏…", "操作 · 选择会话放入右侧分屏",
+                "Ctrl+Shift+\\", runnerIcon("split-right.svg"),
+                "split right pane 分屏",
+                [this] { splitCurrentWithChooser(Qt::Horizontal); });
+            add("向下分屏…", "操作 · 选择会话放入下方分屏",
+                "Ctrl+Shift+-", runnerIcon("split-down.svg"),
+                "split down pane 分屏",
+                [this] { splitCurrentWithChooser(Qt::Vertical); });
+            add("关闭当前标签", "操作 · 仅分离，不结束会话", "Ctrl+W",
+                QIcon(), "close tab 关闭标签", [this] {
+                    if (tabs_->currentIndex() >= 0)
+                        closeTab(tabs_->currentIndex());
+                });
+            if (tabPages_.size() > 1) {
+                add("关闭其他标签", "操作 · 仅分离，不结束会话", "",
+                    QIcon(), "close other tabs 关闭其他标签", [this] {
+                        int keep = tabs_->currentIndex();
+                        for (int i = int(tabPages_.size()) - 1; i >= 0;
+                             --i)
+                            if (i != keep) closeTab(i);
+                    });
+                add("下一个标签", "操作", "Ctrl+Tab", QIcon(),
+                    "next tab 下一个标签", [this] { cycleTab(1); });
+                add("上一个标签", "操作", "Ctrl+Shift+Tab", QIcon(),
+                    "previous tab 上一个标签",
+                    [this] { cycleTab(-1); });
+            }
+            TabPage *tab = activeTab();
+            if (tab && tab->panes.size() == 2) {
+                add("关闭当前分屏", "操作 · 仅分离，不结束会话",
+                    "Ctrl+Shift+W", QIcon(), "close pane 关闭分屏",
+                    [this] {
+                        if (SessionPane *pane = focusedPane())
+                            closePane(pane);
+                    });
+                add("取消分屏", "操作 · 保留聚焦分屏", "", QIcon(),
+                    "unsplit pane 取消分屏", [this] {
+                        unsplitTab(tabs_->currentIndex());
+                    });
+                add("切换分屏焦点", "操作", "Ctrl+Shift+[ / ]", QIcon(),
+                    "focus pane 分屏焦点", [this] { cyclePane(1); });
+            }
+            add("终端查找", "操作 · 在当前终端中查找", "Ctrl+F",
+                runnerIcon("terminal.svg"), "find search 查找",
+                [this] {
+                    if (SessionPane *pane = focusedPane()) {
+                        pane->term->setFocus();
+                        pane->term->openFind();
+                    }
+                });
+        }
+        add(tree_->isHidden() ? "显示左栏" : "隐藏左栏",
+            "操作 · 节点与会话列表", "Ctrl+B",
+            runnerIcon("panel-left-open.svg"),
+            "toggle left panel sidebar 左栏",
+            [this] { if (toggleLeft_) toggleLeft_->toggle(); });
+        add(rightPanel_->isHidden() ? "显示右栏" : "隐藏右栏",
+            "操作 · Files / Changes", "Ctrl+Shift+B",
+            runnerIcon("panel-right-open.svg"),
+            "toggle right panel 右栏",
+            [this] { if (toggleRight_) toggleRight_->toggle(); });
+        add("打开设置", "操作", "Ctrl+,", runnerIcon("settings.svg"),
+            "settings preferences 设置", [this] { openSettings(); });
+        add("查看快捷键一览", "操作 · 设置 → 关于", "",
+            runnerIcon("settings.svg"), "shortcuts keys 快捷键",
+            [this] { openSettings(7); });
+        add("发送测试通知", "操作 · Windows 通知", "",
+            runnerIcon("message-square.svg"),
+            "test notification 通知",
+            [this] { sendTestNotification(); });
+        add("刷新节点列表", "操作", "", runnerIcon("refresh-cw.svg"),
+            "refresh nodes 刷新节点", [this] {
+                sendCommand({{"cmd", "refreshNodes"}});
+                showToast("已请求刷新节点列表");
+            });
+        return items;
     }
 
     SessionPane *paneFor(const QString &host, const QString &session) {
@@ -2686,7 +3558,7 @@ private:
         auto *pane = new SessionPane(host, session, title, this);
         pane->term->setTerminalFont(termFont_);
         pane->term->setAutoCopy(autoCopy_);
-        pane->term->installEventFilter(this);
+        // Pane FocusIn tracking: application event filter.
         connect(pane->closeButton, &QToolButton::clicked, this,
                 [this, pane] { closePane(pane); });
         connect(pane->term, &TerminalWidget::inputBytes, this,

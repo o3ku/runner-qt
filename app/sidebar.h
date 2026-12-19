@@ -146,6 +146,11 @@ public:
             }
         return nullptr;
     }
+    QModelIndex indexForNode(const QString &host) const {
+        for (int r = 0; r < nodes_.size(); ++r)
+            if (nodes_[r].id == host) return index(r, 0);
+        return {};
+    }
     QModelIndex indexForSession(const QString &host,
                                 const QString &session) const {
         for (int r = 0; r < nodes_.size(); ++r) {

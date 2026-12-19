@@ -68,6 +68,11 @@ add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
 target_include_directories(tabs-logic-test PRIVATE app)
 add_test(NAME tabs-logic COMMAND tabs-logic-test)
 
+# Pure-logic test for palette fuzzy scoring / host switching.
+add_executable(palette-logic-test tests/palette_logic_test.cpp)
+target_include_directories(palette-logic-test PRIVATE app)
+add_test(NAME palette-logic COMMAND palette-logic-test)
+
 # Pure-logic test for notification transition detection (no Qt needed).
 add_executable(notify-logic-test tests/notify_logic_test.cpp)
 target_include_directories(notify-logic-test PRIVATE app)

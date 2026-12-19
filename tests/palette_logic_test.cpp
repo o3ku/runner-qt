@@ -1,0 +1,75 @@
+// Logic test for app/palette_logic.h — fuzzy scoring for the
+// command palette / host switcher, node ordering, Ctrl+1..9 tab
+// jumps, and which session a host switch focuses.
+#include <cstdio>
+
+#include "palette_logic.h"
+
+using namespace palette_logic;
+
+static int failures = 0;
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+int main() {
+    // Empty / whitespace query matches everything with score 0.
+    CHECK(fuzzyScore("", "anything") == 0);
+    CHECK(fuzzyScore("  ", "anything") == 0);
+    // Non-subsequence does not match; order matters.
+    CHECK(fuzzyScore("xyz", "xay") == -1);
+    CHECK(fuzzyScore("ba", "ab") == -1);
+    CHECK(fuzzyScore("abcd", "abc") == -1);
+    // Case-insensitive, and query whitespace is ignored.
+    CHECK(fuzzyScore("PI", "pi agent") > 0);
+    CHECK(fuzzyScore("new pi", "newpi") > 0);
+    CHECK(fuzzyScore("newpi", "new pi agent") > 0);
+    // Exact beats prefix beats scattered; contiguous beats gapped.
+    CHECK(fuzzyScore("pi", "pi") > fuzzyScore("pi", "pi agent"));
+    CHECK(fuzzyScore("pi", "pi agent") > fuzzyScore("pi", "p...i"));
+    CHECK(fuzzyScore("ab", "aab") > fuzzyScore("ab", "axb"));
+    // Word boundaries and camelCase humps score up.
+    CHECK(fuzzyScore("cp", "command palette") >
+          fuzzyScore("cp", "xcommandxpalette"));
+    CHECK(fuzzyScore("cc", "ClaudeCode") > fuzzyScore("cc", "claudexcode"));
+    // Chinese matches whole characters; a partial-character query
+    // (invalid UTF-8 bytes) must not match inside a character.
+    CHECK(fuzzyScore("设置", "打开设置") > 0);
+    CHECK(fuzzyScore("设", "设置") > fuzzyScore("设", "x设"));
+    CHECK(fuzzyScore("\xe8\xae", "设置") == -1);
+    // Full-width query letters fold to ASCII.
+    CHECK(fuzzyScore("ｐｉ", "pi") > 0);
+
+    // Node order: local, online paired, online unpaired, offline.
+    CHECK(nodeRank(true, false, false) == 0);
+    CHECK(nodeRank(false, true, true) == 1);
+    CHECK(nodeRank(false, true, false) == 2);
+    CHECK(nodeRank(false, false, true) == 3);
+    CHECK(nodeRank(false, false, false) == 3);
+
+    // Ctrl+1..9 is a 1-based tab index, not "last tab" for 9.
+    CHECK(jumpTabIndex(1, 3) == 0);
+    CHECK(jumpTabIndex(3, 3) == 2);
+    CHECK(jumpTabIndex(4, 3) == -1);
+    CHECK(jumpTabIndex(9, 20) == 8);
+    CHECK(jumpTabIndex(9, 5) == -1);
+    CHECK(jumpTabIndex(0, 5) == -1);
+    CHECK(jumpTabIndex(1, 0) == -1);
+
+    // Host switch focuses needsYou/unread first, then error,
+    // working, starting, idle, stopped; earliest wins ties.
+    CHECK(pickSessionIndex({}) == -1);
+    CHECK(pickSessionIndex({{"idle", false}}) == 0);
+    CHECK(pickSessionIndex({{"idle", false}, {"needsYou", false}}) == 1);
+    CHECK(pickSessionIndex({{"error", false}, {"idle", true}}) == 1);
+    CHECK(pickSessionIndex({{"stopped", false}, {"idle", false}}) == 1);
+    CHECK(pickSessionIndex({{"working", false}, {"starting", false}}) == 0);
+    CHECK(pickSessionIndex({{"idle", false}, {"idle", false}}) == 0);
+
+    if (failures == 0) std::printf("palette_logic_test: all checks passed\n");
+    return failures == 0 ? 0 : 1;
+}

@@ -1672,7 +1672,7 @@ void TerminalWidget::buildFindBar() {
     findBar_->setObjectName(QStringLiteral("findBar"));
     findBar_->setStyleSheet(
         QStringLiteral("#findBar{background:#fffdfa;border:1px solid "
-                       "#dfdad9;border-radius:6px;}"
+                       "#dfdad9;border-radius:0;}"
                        "QLineEdit{border:none;background:transparent;}"
                        "QToolButton{border:none;padding:2px 6px;}"
                        "QToolButton:hover{background:#f2e9e1;}"));
