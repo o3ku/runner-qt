@@ -103,4 +103,12 @@ target_link_libraries(terminal-image-test PRIVATE Qt6::Widgets Qt6::Svg
 if(WIN32)
     target_link_libraries(terminal-image-test PRIVATE ntdll kernel32)
 endif()
+# Static Qt: the offscreen platform plugin must be imported
+# explicitly, or QApplication cannot start headless in CI.
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(terminal-image-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(terminal-image-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
 add_test(NAME terminal-image COMMAND terminal-image-test)

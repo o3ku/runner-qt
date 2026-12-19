@@ -4,6 +4,10 @@
 // painted pixmap, and checks pixels. Also covers Kitty delete and
 // scrolling a placement out of the viewport.
 #include <QApplication>
+#include <QtPlugin>
+#ifdef RQ_HAVE_OFFSCREEN_PLUGIN
+Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
+#endif
 #include <QBuffer>
 #include <QImage>
 #include <cstdio>
