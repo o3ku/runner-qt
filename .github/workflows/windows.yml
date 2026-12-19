@@ -49,6 +49,8 @@ jobs:
           cmake --build build
           .\build\panel-layout-test.exe
           if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
+          .\build\notify-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
           .\build\sidebar-model-test.exe
           if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }

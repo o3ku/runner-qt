@@ -23,12 +23,14 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QSystemTrayIcon>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -44,6 +46,7 @@
 
 #include "FramelessWin.h"
 #include "runner_qt_core.h"
+#include "notify_logic.h"
 #include "panel_layout.h"
 #include "terminal.h"
 #include "sidebar.h"
@@ -197,6 +200,13 @@ static QString framelessInput(QWidget *parent, const QString &title,
     return edit->text();
 }
 
+// One session transition worth a Windows notification (collected
+// per overview/status event, presented batched).
+struct PendingNotification {
+    notify_logic::Kind kind;
+    QString host, session, title;
+};
+
 // Custom agent/terminal definitions (Settings, persisted QSettings).
 struct CustomAgent { QString name, runtime, command, args, workingDir, model; };
 struct CustomTerminal { QString name, command, args; };
@@ -347,6 +357,7 @@ public:
             sidebarModel_->setFlash(flashOn_);
         });
         flash->start(600);
+        buildTray();
     }
 
     void applyTerminalFont(const QFont &font) { terminal_->setTerminalFont(font); }
@@ -403,12 +414,15 @@ public:
         } else if (type == "overview") {
             onOverview(host, ev["overview"].toObject());
         } else if (type == "status") {
+            QVector<PendingNotification> pending;
             for (auto &chat : chatsByHost_[host]) {
                 if (chat.session == ev["session"].toString()) {
                     chat.status = ev["status"].toString();
                     chat.unread = ev["unread"].toBool();
+                    collectNotification(chat, pending);
                 }
             }
+            presentNotifications(pending);
             syncSidebar();
             if (host == currentHost_ && ev["session"].toString() == currentSession_) {
                 updateRightPanel();
@@ -540,6 +554,119 @@ private:
     QString pendingShellCommand_, pendingShellSession_;
     QString filesHost_, filesPathValue_, filesParent_;
     bool flashOn_ = true;
+    QSystemTrayIcon *tray_ = nullptr;
+    bool notificationsEnabled_ = true;
+    notify_logic::Tracker notifyTracker_;
+    QString notifyHost_, notifySession_; // click target of last toast
+
+    // ---- Windows notifications (tray balloon/toast) ----
+    // Fed only by overview/status events already received; zero
+    // extra hub requests. The tray icon stays visible (showMessage
+    // needs it on Windows) and doubles as a restore/quit entry.
+    // Closing the window still quits (quitOnLastWindowClosed), and
+    // the icon is a child of the window, so no orphan icon remains.
+    void buildTray() {
+        notificationsEnabled_ =
+            QSettings().value("notifications/enabled", true).toBool();
+        tray_ = new QSystemTrayIcon(runnerIcon("app-icon.png"), this);
+        tray_->setToolTip("Runner");
+        auto *menu = new QMenu(this);
+        menu->addAction("打开 Runner", this, [this] { focusWindow(); });
+        menu->addSeparator();
+        menu->addAction("退出", this, [this] {
+            saveLayout();
+            QApplication::quit();
+        });
+        tray_->setContextMenu(menu);
+        connect(tray_, &QSystemTrayIcon::activated, this,
+                [this](QSystemTrayIcon::ActivationReason reason) {
+                    if (reason == QSystemTrayIcon::Trigger ||
+                        reason == QSystemTrayIcon::DoubleClick)
+                        focusWindow();
+                });
+        connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
+            focusWindow();
+            if (const ChatInfo *found = findChat(notifyHost_, notifySession_)) {
+                ChatInfo chat = *found;
+                openChat(chat);
+            }
+        });
+        tray_->show();
+    }
+
+    void focusWindow() {
+        if (enrollDialog_) {
+            enrollDialog_->raise();
+            enrollDialog_->activateWindow();
+            return;
+        }
+        if (isMinimized()) showNormal(); else show();
+        raise();
+        activateWindow();
+    }
+
+    // Observe one session's latest state. Always recorded (even
+    // when notifications are off or the session is being viewed)
+    // so baselines stay current and nothing replays later.
+    void collectNotification(const ChatInfo &chat,
+                             QVector<PendingNotification> &out) {
+        // Currently open in the active window: no notification
+        // (iOS clears unread on open). Minimized/background still
+        // notifies, including for the open session.
+        bool viewing = chat.host == currentHost_ &&
+                       chat.session == currentSession_ && isVisible() &&
+                       isActiveWindow() && !isMinimized();
+        notify_logic::Kind kind = notifyTracker_.observe(
+            chat.host.toStdString(), chat.session.toStdString(),
+            {chat.status.toStdString(), chat.unread}, viewing);
+        if (kind != notify_logic::Kind::None)
+            out.append({kind, chat.host, chat.session, chat.title});
+    }
+
+    static QString notifyLabel(notify_logic::Kind kind) {
+        switch (kind) {
+        case notify_logic::Kind::NeedsYou: return "需要你的决定";
+        case notify_logic::Kind::Error: return "会话出错";
+        default: return "任务完成";
+        }
+    }
+
+    void presentNotifications(const QVector<PendingNotification> &items) {
+        if (items.isEmpty() || !notificationsEnabled_ || !tray_ ||
+            !tray_->supportsMessages())
+            return;
+        notifyHost_ = items.first().host;
+        notifySession_ = items.first().session;
+        if (items.size() == 1) {
+            const auto &item = items.first();
+            QString hostName = hostNames_.value(item.host);
+            tray_->showMessage(
+                notifyLabel(item.kind) + "：" + item.title,
+                hostName.isEmpty() ? "点击打开会话"
+                                   : hostName + " · 点击打开会话",
+                item.kind == notify_logic::Kind::Error
+                    ? QSystemTrayIcon::Critical
+                : item.kind == notify_logic::Kind::NeedsYou
+                    ? QSystemTrayIcon::Warning
+                    : QSystemTrayIcon::Information,
+                8000);
+            return;
+        }
+        // One overview can carry several transitions; a single
+        // summary toast instead of a burst. Click opens the first.
+        QStringList lines;
+        for (int i = 0; i < items.size() && i < 5; ++i) {
+            QString hostName = hostNames_.value(items[i].host);
+            lines.append("· " + notifyLabel(items[i].kind) + "：" +
+                         items[i].title +
+                         (hostName.isEmpty() ? "" : "（" + hostName + "）"));
+        }
+        if (items.size() > 5)
+            lines.append(QString("…等 %1 个会话").arg(items.size()));
+        tray_->showMessage(
+            QString("Runner：%1 个会话有更新").arg(items.size()),
+            lines.join('\n'), QSystemTrayIcon::Information, 8000);
+    }
 
     // ---- enrollment gate (before main window) ----
     void showEnrollmentDialog() {
@@ -909,7 +1036,7 @@ private:
         auto *pages = new QStackedWidget(body);
         auto *navGroup = new QButtonGroup(nav);
         navGroup->setExclusive(true);
-        const QStringList categories = {"外观", "终端", "Agents",
+        const QStringList categories = {"外观", "终端", "通知", "Agents",
                                         "终端类型", "账户", "关于"};
         for (int i = 0; i < categories.size(); ++i) {
             auto *btn = new QPushButton(categories[i], nav);
@@ -959,6 +1086,44 @@ private:
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);
+        // 通知 (instant save, like custom agents/terminals)
+        auto *notifyPage = new QWidget(pages);
+        auto *nLayout = new QVBoxLayout(notifyPage);
+        nLayout->setContentsMargins(20, 16, 20, 16);
+        auto *notifyCheck = new QCheckBox(
+            "会话状态变化时发送 Windows 通知", notifyPage);
+        notifyCheck->setChecked(notificationsEnabled_);
+        connect(notifyCheck, &QCheckBox::toggled, this, [this](bool on) {
+            notificationsEnabled_ = on;
+            QSettings s;
+            s.setValue("notifications/enabled", on);
+            s.sync();
+        });
+        nLayout->addWidget(notifyCheck);
+        auto *notifyNote = new QLabel(
+            "覆盖所有已配对节点：任务完成（working/starting → idle 或新未读）、"
+            "需要你的决定（needsYou）、会话出错时通知。当前正在查看的会话不通知，"
+            "启动时已有的状态不补发。点击通知打开对应会话。修改即时保存。",
+            notifyPage);
+        notifyNote->setWordWrap(true);
+        nLayout->addWidget(notifyNote);
+        auto *testRow = new QHBoxLayout;
+        auto *testNotify = new QPushButton("发送测试通知", notifyPage);
+        connect(testNotify, &QPushButton::clicked, this, [this] {
+            notifyHost_.clear();
+            notifySession_.clear();
+            if (tray_ && tray_->supportsMessages())
+                tray_->showMessage("Runner 测试通知",
+                                   "通知可用。点击通知可打开对应会话。",
+                                   QSystemTrayIcon::Information, 8000);
+            else
+                showToast("系统不支持托盘通知");
+        });
+        testRow->addWidget(testNotify);
+        testRow->addStretch();
+        nLayout->addLayout(testRow);
+        nLayout->addStretch();
+        pages->addWidget(notifyPage);
 
         // Agents / 终端类型 CRUD tables
         auto makeCrudPage = [pages](const QStringList &headers, const QString &note,
@@ -1260,7 +1425,15 @@ private:
                 chats.append(chat);
             }
         }
+        QVector<PendingNotification> pending;
+        std::set<std::string> present;
+        for (const auto &chat : chats) {
+            present.insert(chat.session.toStdString());
+            collectNotification(chat, pending);
+        }
+        notifyTracker_.retainOnly(host.toStdString(), present);
         chatsByHost_[host] = chats;
+        presentNotifications(pending);
         syncSidebar();
         if (host == currentHost_) { updateRightPanel(); updateTitleContext(); }
         if (host == pendingOpenHost_) {

@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.2.1)
+## Status (prototype 0.3.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -31,6 +31,13 @@ Working (pending device verification on Windows):
   scroll region, scrollback (wheel), REP expansion, IME commit,
   snapshot replay with precedingChar/unfinishedLen restore
 - Resume stopped sessions; markViewed on open
+- Windows notifications (tray toast) on session transitions across
+  paired nodes: task complete (working/starting -> idle or new
+  unread), needsYou, error. Fed by the existing overview/status
+  events only (no extra hub requests); first sight is baseline (no
+  replay), duplicates deduped, the session being viewed does not
+  notify, click opens the session. Toggle + test button in
+  Settings -> 通知 (default on, instant save)
 
 Stubbed / missing:
 - libghostty-vt rendering (planned replacement for the VT renderer)
@@ -80,7 +87,8 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 
 Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
 the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
-settings (UI font and terminal font, persisted). Panel visibility,
+settings (UI/terminal font, notifications, custom agents/terminals,
+persisted). Panel visibility,
 splitter widths and window geometry persist across restarts.
 
 ## Attribution

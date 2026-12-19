@@ -35,6 +35,11 @@ add_executable(panel-layout-test tests/panel_layout_test.cpp)
 target_include_directories(panel-layout-test PRIVATE app)
 add_test(NAME panel-layout COMMAND panel-layout-test)
 
+# Pure-logic test for notification transition detection (no Qt needed).
+add_executable(notify-logic-test tests/notify_logic_test.cpp)
+target_include_directories(notify-logic-test PRIVATE app)
+add_test(NAME notify-logic COMMAND notify-logic-test)
+
 add_executable(sidebar-model-test tests/sidebar_model_test.cpp app/sidebar.h app/icons.qrc)
 target_include_directories(sidebar-model-test PRIVATE app)
 target_link_libraries(sidebar-model-test PRIVATE Qt6::Widgets Qt6::Svg)
