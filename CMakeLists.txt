@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Svg)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Svg Network)
 
 # Rust protocol core, built by cargo before cmake (see CI / README).
 # Override with -DRQ_CORE_LIB=/path/to/librunner_qt_core.a if needed.
@@ -42,7 +42,7 @@ add_executable(runner-qt app/main.cpp app/terminal.cpp app/sidebar.h app/icons.q
 target_include_directories(runner-qt PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
-target_link_libraries(runner-qt PRIVATE Qt6::Widgets Qt6::Svg
+target_link_libraries(runner-qt PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network
                       "${RQ_CORE_LIB}" "${RQ_GHOSTTY_VT_LIB}")
 if(WIN32)
     file(WRITE "${CMAKE_BINARY_DIR}/runner-qt.rc"
