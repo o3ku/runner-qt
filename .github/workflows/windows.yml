@@ -60,7 +60,9 @@ jobs:
             "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_DEFAULT_TRIPLET" `
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
             -DVCPKG_MANIFEST_MODE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
           cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
           .\build\panel-layout-test.exe
           if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
           .\build\notify-logic-test.exe
