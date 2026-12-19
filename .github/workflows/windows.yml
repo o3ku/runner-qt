@@ -78,11 +78,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
-          $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru
-          if (-not $proc.WaitForExit(60000)) {
-            $proc.Kill()
-            throw "terminal-image-test timed out after 60s"
-          }
+          $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `
+            -RedirectStandardOutput terminal-image-test.log `
+            -RedirectStandardError terminal-image-test.err
+          $done = $proc.WaitForExit(60000)
+          if (-not $done) { $proc.Kill(); $proc.WaitForExit() }
+          Get-Content terminal-image-test.log -ErrorAction SilentlyContinue
+          Get-Content terminal-image-test.err -ErrorAction SilentlyContinue
+          if (-not $done) { throw "terminal-image-test timed out after 60s" }
           if ($proc.ExitCode -ne 0) { throw "terminal-image-test failed" }
 
       - name: Package

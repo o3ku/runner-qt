@@ -98,7 +98,7 @@ add_executable(terminal-image-test tests/terminal_image_test.cpp
 target_include_directories(terminal-image-test PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(terminal-image-test PRIVATE GHOSTTY_STATIC)
-target_link_libraries(terminal-image-test PRIVATE Qt6::Widgets
+target_link_libraries(terminal-image-test PRIVATE Qt6::Widgets Qt6::Svg
                       "${RQ_GHOSTTY_VT_LIB}")
 if(WIN32)
     target_link_libraries(terminal-image-test PRIVATE ntdll kernel32)

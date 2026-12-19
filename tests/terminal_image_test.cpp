@@ -45,7 +45,9 @@ static QByteArray pngBase64(QColor color, int w = 8, int h = 8) {
 }
 
 int main(int argc, char **argv) {
+    step("start");
     QApplication app(argc, argv);
+    step("app-created");
 
     step("kitty-rgba");
     // --- Kitty raw RGBA (f=32), 2x2 red, placed over 4x2 cells ---
