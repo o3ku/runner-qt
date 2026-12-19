@@ -27,6 +27,7 @@
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -397,16 +398,36 @@ public:
             }
         } else if (type == "nodes") {
             enrolledKnown_ = true; enrolled_ = true;
+            directEnabled_ = ev["directEnabled"].toBool(true);
+            endpoints_ = ev["endpoints"].toObject();
             if (!isVisible() && !enrollDialog_) show();
             onNodes(ev);
+        } else if (type == "endpoints") {
+            directEnabled_ = ev["directEnabled"].toBool(true);
+            endpoints_ = ev["endpoints"].toObject();
+            refreshDirectTable();
         } else if (type == "presence") {
             if (ev["connected"].toBool())
                 sendCommand({{"cmd", "refreshNodes"}});
         } else if (type == "hostState") {
             hostStates_[host] = ev["state"].toString();
             hostMessages_[host] = ev["message"].toString();
+            hostRoutes_[host] = ev["route"].toString();
+            hostRouteEndpoints_[host] = ev["endpoint"].toString();
             syncSidebar();
             updateTitleContext();
+            refreshDirectTable();
+            // Reconnected (route switch / drop): re-attach the
+            // session being viewed so its terminal resumes.
+            if (ev["state"].toString() == "connected" &&
+                host == currentHost_ && !currentSession_.isEmpty()) {
+                const ChatInfo *chat = findChat(host, currentSession_);
+                if (!chat || chat->status != "stopped")
+                    sendCommand({{"cmd", "openSession"}, {"host", host},
+                                 {"session", currentSession_},
+                                 {"cols", terminal_->cols()},
+                                 {"rows", terminal_->rows()}});
+            }
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
                 pendingPinHost_.clear();
                 promptPin(host, ev["message"].toString());
@@ -545,6 +566,14 @@ private:
     QJsonArray hosts_;
     QString selfId_, accountUser_;
     QMap<QString, QString> hostStates_, hostMessages_, hostNames_;
+    // Current route per host ("lan"/"tailscale"/"relay"/"") and
+    // its direct endpoint, from hostState events; learned/manual
+    // endpoints + toggle from nodes/endpoints events (core state).
+    QMap<QString, QString> hostRoutes_, hostRouteEndpoints_;
+    QJsonObject endpoints_;
+    bool directEnabled_ = true;
+    QTableWidget *directTable_ = nullptr; // Settings 连接 page, while open
+    QStringList directTableHosts_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
@@ -1019,6 +1048,39 @@ private:
     }
 
 
+    // Refresh the Settings 连接 table (current route + endpoints)
+    // from core events while the dialog is open. Signals blocked:
+    // programmatic fills must not look like manual edits.
+    void refreshDirectTable() {
+        if (!directTable_) return;
+        QSignalBlocker blocker(directTable_);
+        for (int r = 0; r < directTableHosts_.size(); ++r) {
+            QString host = directTableHosts_[r];
+            QString route = hostRoutes_.value(host);
+            QString routeText = route == "lan" ? "局域网直连"
+                                : route == "tailscale" ? "Tailscale 直连"
+                                : route == "relay" ? "中继" : "未连接";
+            if (auto *item = directTable_->item(r, 1))
+                item->setText(routeText);
+            QJsonObject routes = endpoints_[host].toObject();
+            const char *fields[2] = {"lan", "tailscale"};
+            for (int c = 0; c < 2; ++c) {
+                auto *item = directTable_->item(r, 2 + c);
+                if (!item) continue;
+                QJsonObject ep = routes[fields[c]].toObject();
+                item->setText(ep["display"].toString());
+                bool manual = ep["manual"].toBool();
+                item->setForeground(manual || ep.isEmpty()
+                                        ? QColor(0x1c, 0x1d, 0x22)
+                                        : QColor(0x8a, 0x8d, 0x99));
+                item->setToolTip(ep.isEmpty()
+                    ? "未学习到；可手动填写 IP 或 MagicDNS 主机名"
+                    : manual ? "手动设置；清空恢复自动学习"
+                             : "自动学习（Welcome）；编辑后变为手动设置");
+            }
+        }
+    }
+
     // ---- settings: frameless, Runner-style nav + pages ----
     void openSettings() {
         frameless::Dialog dialog(this, "设置");
@@ -1036,8 +1098,8 @@ private:
         auto *pages = new QStackedWidget(body);
         auto *navGroup = new QButtonGroup(nav);
         navGroup->setExclusive(true);
-        const QStringList categories = {"外观", "终端", "通知", "Agents",
-                                        "终端类型", "账户", "关于"};
+        const QStringList categories = {"外观", "终端", "通知", "连接",
+                                        "Agents", "终端类型", "账户", "关于"};
         for (int i = 0; i < categories.size(); ++i) {
             auto *btn = new QPushButton(categories[i], nav);
             btn->setObjectName("settingsNavButton");
@@ -1135,6 +1197,77 @@ private:
         nLayout->addLayout(testRow);
         nLayout->addStretch();
         pages->addWidget(notifyPage);
+        // 连接 (direct routes; toggle + manual endpoints instant
+        // save into core state, live channels re-race on change)
+        auto *directPage = new QWidget(pages);
+        auto *dLayout = new QVBoxLayout(directPage);
+        dLayout->setContentsMargins(20, 16, 20, 16);
+        auto *directCheck = new QCheckBox(
+            "优先直连（局域网 / Tailscale），失败自动回退 hub 中继",
+            directPage);
+        directCheck->setChecked(directEnabled_);
+        connect(directCheck, &QCheckBox::toggled, this, [this](bool on) {
+            directEnabled_ = on;
+            sendCommand({{"cmd", "setDirectEnabled"}, {"enabled", on}});
+        });
+        dLayout->addWidget(directCheck);
+        auto *directNote = new QLabel(
+            "与桌面端相同的线路顺序：局域网 → Tailscale → 中继。"
+            "前提：主机 Runner 设置 → Remote access 中已开启 Local network / "
+            "Tailscale（默认关），且 Windows 防火墙放行。地址由连接时的 "
+            "Welcome 自动学习（灰色），也可手动填写 IP 或 MagicDNS 主机名"
+            "（可带 :端口，默认 41920）；手动地址不被自动学习覆盖，"
+            "清空恢复自动学习。本机节点不监听回环地址，请填本机的"
+            "局域网或 Tailscale IP。修改即时保存并立即重新选路。",
+            directPage);
+        directNote->setWordWrap(true);
+        dLayout->addWidget(directNote);
+        auto *directTable = new QTableWidget(0, 4, directPage);
+        directTable->setHorizontalHeaderLabels(
+            {"节点", "当前线路", "局域网地址", "Tailscale 地址"});
+        directTable->horizontalHeader()->setSectionResizeMode(
+            QHeaderView::Stretch);
+        directTable->verticalHeader()->hide();
+        directTable->verticalHeader()->setDefaultSectionSize(28);
+        directTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        directTableHosts_.clear();
+        for (const auto &v : hosts_) {
+            QJsonObject h = v.toObject();
+            QString id = h["id"].toString();
+            if (!pairedIds_.contains(id) && !endpoints_.contains(id))
+                continue;
+            int r = directTable->rowCount();
+            directTable->insertRow(r);
+            directTableHosts_.append(id);
+            auto *nameItem = new QTableWidgetItem(h["name"].toString());
+            nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
+            directTable->setItem(r, 0, nameItem);
+            auto *routeItem = new QTableWidgetItem();
+            routeItem->setFlags(routeItem->flags() & ~Qt::ItemIsEditable);
+            directTable->setItem(r, 1, routeItem);
+            directTable->setItem(r, 2, new QTableWidgetItem());
+            directTable->setItem(r, 3, new QTableWidgetItem());
+        }
+        directTable_ = directTable;
+        refreshDirectTable();
+        connect(directTable, &QTableWidget::itemChanged, this,
+                [this](QTableWidgetItem *item) {
+            if (!directTable_ || item->column() < 2) return;
+            QString host = directTableHosts_.value(item->row());
+            if (host.isEmpty()) return;
+            sendCommand({{"cmd", "setManualEndpoint"}, {"host", host},
+                         {"route", item->column() == 2 ? "lan" : "tailscale"},
+                         {"address", item->text().trimmed()}});
+        });
+        dLayout->addWidget(directTable, 1);
+        if (directTableHosts_.isEmpty()) {
+            auto *emptyNote = new QLabel(
+                "暂无已配对节点；配对后这里会列出各节点的直连地址。",
+                directPage);
+            emptyNote->setWordWrap(true);
+            dLayout->addWidget(emptyNote);
+        }
+        pages->addWidget(directPage);
 
         // Agents / 终端类型 CRUD tables
         auto makeCrudPage = [pages](const QStringList &headers, const QString &note,
@@ -1333,7 +1466,10 @@ private:
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         outer->addWidget(buttons);
         dialog.contentLayout()->addLayout(outer);
-        if (dialog.exec() != QDialog::Accepted) return;
+        int dialogResult = dialog.exec();
+        directTable_ = nullptr;
+        directTableHosts_.clear();
+        if (dialogResult != QDialog::Accepted) return;
 
         QFont uiFont(uiFamily->currentFont().family(), uiSize->value());
         QFont termFont(termFamily->currentFont().family(), termSize->value());
@@ -1483,6 +1619,8 @@ private:
             node.online = host["online"].toBool();
             node.isSelf = host["self"].toBool() || node.id == selfId_;
             node.paired = pairedIds_.contains(node.id);
+            node.route = hostRoutes_.value(node.id);
+            node.routeEndpoint = hostRouteEndpoints_.value(node.id);
             node.sessions = chatsByHost_.value(node.id);
             std::stable_partition(node.sessions.begin(), node.sessions.end(),
                                   [](const ChatInfo &c) { return !c.isShell(); });

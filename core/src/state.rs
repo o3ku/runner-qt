@@ -12,7 +12,9 @@ pub struct Pairing {
     pub host_name: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+fn default_true() -> bool { true }
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct State {
     /// X25519 identity private key (base64), generated on first run.
     pub identity_private_key: String,
@@ -22,6 +24,29 @@ pub struct State {
     pub account_display_name: Option<String>,
     #[serde(default)]
     pub pairings: HashMap<String, Pairing>,
+    /// Prefer LAN/Tailscale direct routes, relay as fallback
+    /// (Settings -> 连接, default on like desktop).
+    #[serde(default = "default_true")]
+    pub direct_enabled: bool,
+    /// Learned/manual direct endpoints + last-good route per node,
+    /// keyed by relay host id (same key as `pairings`).
+    #[serde(default)]
+    pub routes: HashMap<String, crate::route::NodeRoutes>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            identity_private_key: String::new(),
+            host_id: None,
+            credential: None,
+            account_username: None,
+            account_display_name: None,
+            pairings: HashMap::new(),
+            direct_enabled: true,
+            routes: HashMap::new(),
+        }
+    }
 }
 
 pub fn state_path() -> PathBuf {

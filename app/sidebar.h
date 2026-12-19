@@ -59,12 +59,33 @@ struct SidebarNode {
     quint64 uid = 0; // stable identity for child indexes
     QString id, name;
     bool online = false, isSelf = false, paired = false;
+    // Current connection route: "lan" | "tailscale" | "relay" | ""
+    // (not connected), plus the direct endpoint when direct.
+    QString route, routeEndpoint;
     QVector<ChatInfo> sessions; // agents first, then terminals
     bool sameHeader(const SidebarNode &o) const {
         return id == o.id && name == o.name && online == o.online &&
-               isSelf == o.isSelf && paired == o.paired;
+               isSelf == o.isSelf && paired == o.paired &&
+               route == o.route && routeEndpoint == o.routeEndpoint;
     }
 };
+
+// Short route tag painted after the node name; empty when offline.
+inline QString routeShortLabel(const QString &route) {
+    if (route == "lan" || route == "tailscale")
+        return QStringLiteral("直连");
+    if (route == "relay") return QStringLiteral("中继");
+    return {};
+}
+// Node-row tooltip spelling the route out.
+inline QString routeTooltip(const QString &route, const QString &endpoint) {
+    if (route == "lan")
+        return QStringLiteral("局域网直连 ") + endpoint;
+    if (route == "tailscale")
+        return QStringLiteral("Tailscale 直连 ") + endpoint;
+    if (route == "relay") return QStringLiteral("经 hub 中继");
+    return {};
+}
 
 class SidebarModel : public QAbstractItemModel {
     Q_OBJECT
@@ -87,6 +108,8 @@ public:
                      cur.online = inc.online;
                      cur.isSelf = inc.isSelf;
                      cur.paired = inc.paired;
+                     cur.route = inc.route;
+                     cur.routeEndpoint = inc.routeEndpoint;
                      if (headerChanged) {
                          QModelIndex idx = index(row, 0);
                          emit dataChanged(idx, idx);
@@ -166,6 +189,10 @@ public:
             if (role == NodeIdRole) return n->id;
             if (role == KindRole) return QStringLiteral("node");
             if (role == Qt::DisplayRole) return n->name;
+            if (role == Qt::ToolTipRole) {
+                QString tip = routeTooltip(n->route, n->routeEndpoint);
+                if (!tip.isEmpty()) return tip;
+            }
         } else if (const ChatInfo *c = chatAt(idx)) {
             if (role == NodeIdRole) return c->host;
             if (role == KindRole) return QStringLiteral("chat");
@@ -286,20 +313,33 @@ public:
             p->setPen(!n->online && !n->isSelf ? QColor(0x9a, 0x9d, 0xaa)
                                                : QColor(0x1c, 0x1d, 0x22));
             int x = r.left() + 32;
-            QRect textRect(x, r.top(), r.width() - 32 - 32, r.height());
+            QString routeTag = routeShortLabel(n->route);
+            int tagReserve = (n->isSelf ? 34 : 0) +
+                             (routeTag.isEmpty() ? 0 : 34);
+            QRect textRect(x, r.top(),
+                           qMax(0, r.width() - 32 - 32 - tagReserve),
+                           r.height());
             p->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(n->name, Qt::ElideRight,
                                                     textRect.width()));
+            int tagX = x + qMin(p->fontMetrics().horizontalAdvance(n->name),
+                                textRect.width()) + 6;
+            QFont smallFont = opt.font;
+            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
             if (n->isSelf) {
-                int nameW = qMin(p->fontMetrics().horizontalAdvance(n->name),
-                                 textRect.width());
-                QFont smallFont = opt.font;
-                smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
                 p->setFont(smallFont);
                 p->setPen(QColor(0x8a, 0x8d, 0x99));
-                p->drawText(QRect(x + nameW + 6, r.top(), 40, r.height()),
+                p->drawText(QRect(tagX, r.top(), 40, r.height()),
                             Qt::AlignVCenter | Qt::AlignLeft,
                             QStringLiteral("本机"));
+                tagX += 28;
+            }
+            if (!routeTag.isEmpty()) {
+                p->setFont(smallFont);
+                p->setPen(n->route == "relay" ? QColor(0x8a, 0x8d, 0x99)
+                                              : QColor(0x00, 0xa6, 0x6a));
+                p->drawText(QRect(tagX, r.top(), 40, r.height()),
+                            Qt::AlignVCenter | Qt::AlignLeft, routeTag);
             }
             if (n->online || n->isSelf) {
                 QRect plus = plusRect(r);

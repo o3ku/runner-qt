@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.4.0)
+## Status (prototype 0.5.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -15,6 +15,20 @@ Working (pending device verification on Windows):
 - Per-node companion channel: CPace PIN pairing, Noise IK reconnect,
   records framing/credit, 15s ping with half-open detection,
   reconnect backoff (cap 60s), paused-host handling
+- Direct connection (LAN / Tailscale) bypassing the hub relay,
+  desktop route order LAN -> Tailscale -> Relay: endpoints learned
+  from the Welcome `lan`/`tailscale` fields (or entered manually in
+  Settings -> 连接）, direct dials race with a 500ms head start
+  before the relay joins (relay starts at once when it won last
+  time), LAN 2s / Tailscale 3s attempt timeouts, direct failures
+  fall back to relay and never unpair. Same Noise IK + companion
+  v1, no re-pairing; PIN pairing stays on the relay. Node rows show
+  直连/中继 with a route tooltip. Prerequisite: enable Local
+  network / Tailscale in the host Runner Settings -> Remote access
+  (default off) and allow the Windows firewall prompt; the host
+  does not listen on loopback, so a same-machine node dials its
+  LAN/Tailscale IP. Toggle in Settings -> 连接 (default on,
+  instant save, live channels re-race)
 - Left tree: all nodes, sessions grouped under Agents / Terminals
   (shell kind) with iOS status colors (error red, needsYou/unread
   orange, working green, starting flashing green, idle grey,
@@ -63,7 +77,9 @@ Stubbed / missing:
 
 Hub communication follows the desktop/iOS scope: enrollment,
 presence, node list on demand, one channel per connected node,
-15s ping. No extra polling.
+15s ping. No extra polling. Direct routes add no hub requests;
+the relay race leg is the same channel open the desktop client
+makes, and it is cancelled when a direct route wins first.
 
 ## State file
 
@@ -102,7 +118,8 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 
 Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
 the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
-settings (UI/terminal font, notifications, custom agents/terminals,
+settings (UI/terminal font, notifications, direct routes,
+custom agents/terminals,
 persisted). Panel visibility,
 splitter widths and window geometry persist across restarts.
 

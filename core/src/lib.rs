@@ -8,6 +8,7 @@ mod channel;
 mod conn;
 mod cpace;
 mod records;
+mod route;
 mod state;
 
 pub use state::Pairing;
@@ -98,11 +99,14 @@ fn refresh_nodes() {
     std::thread::spawn(move || match api::list_hosts(&credential) {
         Ok(v) => {
             let hosts = v["hosts"].clone();
-            let (self_id, paired) = with_state(|s| (
+            let (self_id, paired, direct_enabled, endpoints) = with_state(|s| (
                 s.host_id.clone(),
                 s.pairings.keys().cloned().collect::<Vec<_>>(),
+                s.direct_enabled,
+                endpoints_json(s),
             ));
-            emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired}));
+            emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired,
+                        "directEnabled":direct_enabled,"endpoints":endpoints}));
         }
         Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
     });
@@ -194,6 +198,21 @@ fn ensure_host(host_id: &str, host_name: &str) -> Option<std::sync::mpsc::Sender
     Some(tx)
 }
 
+/// Per-node direct endpoints for the UI (Settings -> 连接 table).
+fn endpoints_json(state: &state::State) -> Value {
+    let mut map = serde_json::Map::new();
+    for (host, routes) in &state.routes {
+        map.insert(host.clone(), routes.to_json());
+    }
+    Value::Object(map)
+}
+
+fn emit_endpoints() {
+    let (direct_enabled, endpoints) = with_state(|s| (s.direct_enabled, endpoints_json(s)));
+    emit(json!({"event":"endpoints","directEnabled":direct_enabled,
+                "endpoints":endpoints}));
+}
+
 fn send_to_host(host_id: &str, msg: Value, tag: &str) {
     let tx = { core().lock().unwrap().hosts.get(host_id).cloned() };
     if let Some(tx) = tx {
@@ -212,7 +231,8 @@ pub extern "C" fn rq_core_version() -> *const c_char {
 }
 
 /// Register the JSON event callback and start presence if enrolled.
-/// Events: enrollment, nodes, hostState, welcome, overview, status,
+/// Events: enrollment, nodes, hostState (with route/endpoint),
+/// welcome (with route/endpoint), endpoints, overview, status,
 /// snapshot, output, resized, closed, closing, result, error, presence.
 #[no_mangle]
 pub extern "C" fn rq_init(
@@ -245,7 +265,8 @@ pub extern "C" fn rq_init(
 /// createChat{host,project?,cols,rows} | createShell{host,project?,cwd?,cols,rows} |
 /// folders{host,path?} | deleteChat{host,tab} |
 /// renameChat{host,tab,name} | resumeSession{host,session,cols,rows} |
-/// markViewed{host,session}
+/// markViewed{host,session} | setDirectEnabled{enabled} |
+/// setManualEndpoint{host,route,address}
 #[no_mangle]
 pub extern "C" fn rq_command(json_ptr: *const c_char) {
     if json_ptr.is_null() { return; }
@@ -303,8 +324,56 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             send_to_host(host, msg, "createRole");
         }
         "unpair" => {
-            with_state(|s| { s.pairings.remove(host); s.save(); });
+            with_state(|s| {
+                s.pairings.remove(host);
+                s.routes.remove(host);
+                s.save();
+            });
             refresh_nodes();
+        }
+        "setDirectEnabled" => {
+            // Instant save; live channels whose route no longer
+            // matches the policy reconnect and re-race.
+            let enabled = cmd["enabled"].as_bool().unwrap_or(true);
+            with_state(|s| { s.direct_enabled = enabled; s.save(); });
+            let senders: Vec<_> = core().lock().unwrap()
+                .hosts.values().cloned().collect();
+            for tx in senders {
+                let _ = tx.send(conn::HostCmd::RoutePolicyChanged(enabled));
+            }
+            emit_endpoints();
+        }
+        "setManualEndpoint" => {
+            // {host, route: "lan"|"tailscale", address: "ip[:port]"};
+            // empty address clears the manual endpoint (learning
+            // resumes from the next welcome).
+            let route_kind = match cmd["route"].as_str() {
+                Some("lan") => route::RouteKind::Lan,
+                Some("tailscale") => route::RouteKind::Tailscale,
+                _ => return,
+            };
+            match route::parse_manual_endpoint(cmd["address"].as_str().unwrap_or("")) {
+                Ok(endpoint) => {
+                    with_state(|s| {
+                        let entry = s.routes.entry(host.to_string()).or_default();
+                        match route_kind {
+                            route::RouteKind::Lan => entry.lan = endpoint,
+                            _ => entry.tailscale = endpoint,
+                        }
+                        s.save();
+                    });
+                    let tx = { core().lock().unwrap().hosts.get(host).cloned() };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(conn::HostCmd::EndpointsChanged);
+                    }
+                    emit_endpoints();
+                }
+                Err(message) => {
+                    emit(json!({"event":"error","host":host,"tag":"direct",
+                                "code":"badEndpoint","message":message}));
+                    emit_endpoints(); // UI reverts the cell
+                }
+            }
         }
         "createShell" => {
             let mut msg = json!({"type":"startShell","cols":cols,"rows":rows});

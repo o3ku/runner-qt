@@ -105,6 +105,24 @@ int main(int argc, char *argv[]) {
     CHECK(inserts == 1);
     CHECK(model.rowCount(model.index(1, 0)) == 1);
 
+    // Route tag: relay -> direct is a header dataChanged only,
+    // and the tooltip spells the route out.
+    inserts = removes = moves = changes = 0;
+    a.route = "relay";
+    model.sync({a, c});
+    CHECK(changes == 1 && inserts == 0 && removes == 0 && moves == 0);
+    CHECK(model.data(model.index(0, 0), Qt::ToolTipRole).toString()
+              .contains(QString::fromUtf8("中继")));
+    a.route = "lan";
+    a.routeEndpoint = "192.168.1.42:41920";
+    model.sync({a, c});
+    CHECK(model.data(model.index(0, 0), Qt::ToolTipRole).toString()
+              .contains("192.168.1.42:41920"));
+    CHECK(routeShortLabel("lan") == QString::fromUtf8("直连"));
+    CHECK(routeShortLabel("tailscale") == QString::fromUtf8("直连"));
+    CHECK(routeShortLabel("relay") == QString::fromUtf8("中继"));
+    CHECK(routeShortLabel("").isEmpty());
+
     if (failures == 0) std::printf("sidebar model test OK\n");
     return failures ? 1 : 0;
 }

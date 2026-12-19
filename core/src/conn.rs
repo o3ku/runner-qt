@@ -2,14 +2,29 @@
 //! mirroring iOS HostConnection/HostPresenceService behavior:
 //! 15s companion ping, reconnect backoff capped at 60s, no polling
 //! beyond that (hub-communication principle).
+//!
+//! Route selection follows the desktop client: for a paired node,
+//! LAN and Tailscale direct dials (ws://<endpoint>/runner/v1/channel,
+//! no Authorization/subprotocol/Origin, same Noise IK + companion
+//! v1, raw channel frames) race in parallel; the hub relay joins
+//! after a 500ms head start (immediately when relay won last time,
+//! so repeat reconnects are not slowed). PIN pairing always uses
+//! the relay — direct PIN pairing is rejected by the host, and
+//! PairLink first pairing is out of scope. Direct failures are
+//! neutral: they never mark the node unpaired, the relay result is
+//! authoritative.
 use crate::channel::{ChannelError, ConnectClient, PairingClient};
 use crate::records::Records;
+use crate::route::{self, Endpoint, NodeRoutes, RouteKind};
 use crate::{emit, with_state, Pairing};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::net::ToSocketAddrs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::Message;
@@ -18,6 +33,11 @@ pub enum HostCmd {
     Pair(String),
     /// Companion message without id; tag correlates the result event.
     Send(Value, String),
+    /// Settings direct toggle flipped; reconnect if the live route
+    /// no longer matches the policy.
+    RoutePolicyChanged(bool),
+    /// Manual endpoint edited for this host; reconnect to re-race.
+    EndpointsChanged,
     Shutdown,
 }
 
@@ -42,8 +62,60 @@ fn open_relay(path_and_query: &str, credential: &str, protocol: &str) -> Result<
     Ok(ws)
 }
 
-fn recv_frame(ws: &mut Ws, deadline: Instant) -> Result<Vec<u8>, String> {
+/// Direct dial, mirroring desktop `connect_direct`: plain TCP to the
+/// endpoint (connect timeout bounded by the attempt deadline), then
+/// a WebSocket upgrade to /runner/v1/channel with only the standard
+/// upgrade headers — no Authorization, no subprotocol, no Origin.
+/// `into_client_request` produces exactly that header set.
+fn open_direct(endpoint: &Endpoint, deadline: Instant) -> Result<Ws, String> {
+    let addrs: Vec<std::net::SocketAddr> = (endpoint.address.as_str(), endpoint.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("解析 {} 失败: {e}", endpoint.address))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("解析 {} 无结果", endpoint.address));
+    }
+    let url = format!("ws://{}{}", endpoint.display(), route::DIRECT_PATH);
+    let mut last_err = "direct connect failed".to_string();
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timeout".into());
+        }
+        let tcp = match std::net::TcpStream::connect_timeout(&addr, remaining) {
+            Ok(tcp) => tcp,
+            Err(e) => { last_err = e.to_string(); continue; }
+        };
+        let _ = tcp.set_nodelay(true);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timeout".into());
+        }
+        let _ = tcp.set_read_timeout(Some(remaining));
+        let _ = tcp.set_write_timeout(Some(remaining));
+        let req = url.clone().into_client_request().map_err(|e| e.to_string())?;
+        match tungstenite::client(req, tungstenite::stream::MaybeTlsStream::Plain(tcp)) {
+            Ok((ws, _)) => {
+                // Handshake done; the channel loop polls nonblocking
+                // with its own deadlines, so drop the socket timeouts.
+                if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+                    let _ = s.set_read_timeout(None);
+                    let _ = s.set_write_timeout(None);
+                }
+                return Ok(ws);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn recv_frame(ws: &mut Ws, deadline: Instant, cancel: Option<&AtomicBool>)
+    -> Result<Vec<u8>, String> {
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err("cancelled".into());
+        }
         match ws.read() {
             Ok(Message::Binary(data)) => return Ok(data.to_vec()),
             Ok(Message::Ping(p)) => { let _ = ws.send(Message::Pong(p)); }
@@ -58,8 +130,11 @@ fn recv_frame(ws: &mut Ws, deadline: Instant) -> Result<Vec<u8>, String> {
     }
 }
 
-fn host_event(host: &str, state: &str, message: &str) {
-    emit(json!({"event":"hostState","host":host,"state":state,"message":message}));
+fn host_event(host: &str, state: &str, message: &str,
+              route: Option<RouteKind>, endpoint: Option<&Endpoint>) {
+    emit(json!({"event":"hostState","host":host,"state":state,"message":message,
+                "route":route.map(|r| r.as_str()).unwrap_or(""),
+                "endpoint":endpoint.map(|e| e.display()).unwrap_or_default()}));
 }
 
 pub fn host_thread(host_id: String, host_name: String, credential: String, rx: Receiver<HostCmd>) {
@@ -68,39 +143,48 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
     loop {
         let pairing = with_state(|s| s.pairings.get(&host_id).cloned());
         if pairing.is_none() && pending_pin.is_none() {
-            host_event(&host_id, "needsPin", "");
+            host_event(&host_id, "needsPin", "", None, None);
             match rx.recv() {
                 Ok(HostCmd::Pair(pin)) => pending_pin = Some(pin),
                 Ok(HostCmd::Shutdown) | Err(_) => return,
-                Ok(HostCmd::Send(_, _)) => continue,
+                Ok(_) => continue,
             }
         }
-        host_event(&host_id, if pending_pin.is_some() { "pairing" } else { "connecting" }, "");
+        host_event(&host_id, if pending_pin.is_some() { "pairing" } else { "connecting" },
+                   "", None, None);
         match run_channel(&host_id, &host_name, &credential, pairing, pending_pin.take(), &rx) {
             ChannelOutcome::Shutdown => return,
+            ChannelOutcome::Reconnect => {
+                // Route policy/endpoint change or endpoints just
+                // learned over relay: re-race immediately.
+                attempt = 0;
+            }
             ChannelOutcome::NeedsPin(msg) => {
-                host_event(&host_id, "needsPin", &msg);
+                host_event(&host_id, "needsPin", &msg, None, None);
                 attempt = 0;
             }
             ChannelOutcome::Paused => {
-                host_event(&host_id, "paused", "");
+                host_event(&host_id, "paused", "", None, None);
                 // Wait for an explicit command before reconnecting.
-                match rx.recv() {
-                    Ok(HostCmd::Shutdown) | Err(_) => return,
-                    Ok(HostCmd::Pair(pin)) => pending_pin = Some(pin),
-                    Ok(HostCmd::Send(_, _)) => {}
+                loop {
+                    match rx.recv() {
+                        Ok(HostCmd::Shutdown) | Err(_) => return,
+                        Ok(HostCmd::Pair(pin)) => { pending_pin = Some(pin); break; }
+                        Ok(HostCmd::Send(_, _)) => break,
+                        Ok(_) => continue, // policy edits don't wake a paused host
+                    }
                 }
                 attempt = 0;
             }
             ChannelOutcome::Dropped(msg) => {
                 attempt += 1;
-                host_event(&host_id, "reconnecting", &msg);
+                host_event(&host_id, "reconnecting", &msg, None, None);
                 let cap = 60f64.min(2f64.powi(attempt as i32 - 1));
                 let delay = cap * (0.5 + 0.5 * rand::random::<f64>());
                 match rx.recv_timeout(Duration::from_secs_f64(delay)) {
                     Ok(HostCmd::Shutdown) => return,
                     Ok(HostCmd::Pair(pin)) => pending_pin = Some(pin),
-                    Ok(HostCmd::Send(_, _)) => {}
+                    Ok(_) => {} // user action: retry now
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -109,7 +193,7 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
     }
 }
 
-enum ChannelOutcome { Shutdown, NeedsPin(String), Paused, Dropped(String) }
+enum ChannelOutcome { Shutdown, Reconnect, NeedsPin(String), Paused, Dropped(String) }
 
 fn reject_message(reason: &str, pairing: bool) -> ChannelOutcome {
     match reason {
@@ -123,17 +207,54 @@ fn reject_message(reason: &str, pairing: bool) -> ChannelOutcome {
     }
 }
 
-fn run_channel(host_id: &str, host_name: &str, credential: &str,
-               pairing: Option<Pairing>, pin: Option<String>,
-               rx: &Receiver<HostCmd>) -> ChannelOutcome {
-    let mut ws = match open_relay(&format!("/relay/client?host={host_id}"), credential, "runner-client.v1") {
-        Ok(ws) => ws,
-        Err(e) => return ChannelOutcome::Dropped(e),
-    };
-    set_nonblocking(&ws, true);
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// A channel that completed Noise + hello/welcome on one route.
+struct Established {
+    ws: Ws,
+    records: Records,
+    welcome: Value,
+    route: RouteKind,
+    endpoint: Option<Endpoint>,
+    new_pairing: Option<Pairing>,
+    /// Companion messages that arrived before the welcome; the
+    /// winner's are dispatched, losers' are dropped with the socket.
+    pre_welcome: Vec<Value>,
+}
 
-    // Handshake: pairing (XXpsk3+CPace) or reconnect (IK).
+/// Direct-route failures are neutral (fall through to the next
+/// route; never unpaired). Relay failures carry the outcome the
+/// host thread should act on.
+enum AttemptError {
+    Outcome(ChannelOutcome),
+    Neutral(String),
+}
+
+fn attempt(route_kind: RouteKind, endpoint: Option<Endpoint>,
+           host_id: &str, host_name: &str, credential: &str,
+           pairing: Option<Pairing>, pin: Option<String>,
+           deadline: Instant, cancel: Option<&AtomicBool>)
+    -> Result<Established, AttemptError> {
+    let direct = route_kind.is_direct();
+    let fail = |msg: String| -> AttemptError {
+        if direct { AttemptError::Neutral(msg) }
+        else { AttemptError::Outcome(ChannelOutcome::Dropped(msg)) }
+    };
+    let reject = |reason: &str, pairing: bool| -> AttemptError {
+        if direct { AttemptError::Neutral(format!("reject:{reason}")) }
+        else { AttemptError::Outcome(reject_message(reason, pairing)) }
+    };
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+
+    let mut ws = match route_kind {
+        RouteKind::Relay => open_relay(&format!("/relay/client?host={host_id}"),
+                                       credential, "runner-client.v1")
+            .map_err(fail)?,
+        _ => open_direct(endpoint.as_ref().expect("direct endpoint"), deadline)
+            .map_err(fail)?,
+    };
+    if cancelled() { return Err(fail("cancelled".into())); }
+    set_nonblocking(&ws, true);
+
+    // Handshake: pairing (XXpsk3+CPace, relay only) or reconnect (IK).
     let mut new_pairing: Option<Pairing> = None;
     let transport = if let Some(pin) = &pin {
         let client_priv = crate::random_bytes(32);
@@ -141,20 +262,18 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
         let scalar: [u8; 32] = crate::random_bytes(32).try_into().unwrap();
         let (client, frame) = match PairingClient::start(&client_priv, pin, sid, &scalar) {
             Ok(v) => v,
-            Err(e) => return ChannelOutcome::NeedsPin(e.to_string()),
+            Err(e) => return Err(AttemptError::Outcome(
+                ChannelOutcome::NeedsPin(e.to_string()))),
         };
         if ws.send(Message::Binary(frame.into())).is_err() {
-            return ChannelOutcome::Dropped("send failed".into());
+            return Err(fail("send failed".into()));
         }
-        let reply = match recv_frame(&mut ws, deadline) {
-            Ok(f) => f,
-            Err(e) => return ChannelOutcome::Dropped(e),
-        };
+        let reply = recv_frame(&mut ws, deadline, cancel).map_err(fail)?;
         let device_name = crate::device_name();
         match client.finish(&reply, &device_name) {
             Ok((transport, finish, host_key)) => {
                 if ws.send(Message::Binary(finish.into())).is_err() {
-                    return ChannelOutcome::Dropped("send failed".into());
+                    return Err(fail("send failed".into()));
                 }
                 new_pairing = Some(Pairing {
                     client_private_key: B64.encode(&client_priv),
@@ -163,8 +282,9 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                 });
                 transport
             }
-            Err(ChannelError::Reject(r)) => return reject_message(&r, true),
-            Err(e) => return ChannelOutcome::NeedsPin(e.to_string()),
+            Err(ChannelError::Reject(r)) => return Err(reject(&r, true)),
+            Err(e) => return Err(AttemptError::Outcome(
+                ChannelOutcome::NeedsPin(e.to_string()))),
         }
     } else {
         let pairing = pairing.expect("pairing or pin");
@@ -172,25 +292,224 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
         let host_pub = B64.decode(&pairing.host_public_key).unwrap_or_default();
         let (client, frame) = match ConnectClient::start(&client_priv, &host_pub) {
             Ok(v) => v,
-            Err(e) => return ChannelOutcome::Dropped(e.to_string()),
+            Err(e) => return Err(fail(e.to_string())),
         };
         if ws.send(Message::Binary(frame.into())).is_err() {
-            return ChannelOutcome::Dropped("send failed".into());
+            return Err(fail("send failed".into()));
         }
-        let reply = match recv_frame(&mut ws, deadline) {
-            Ok(f) => f,
-            Err(e) => return ChannelOutcome::Dropped(e),
-        };
+        let reply = recv_frame(&mut ws, deadline, cancel).map_err(fail)?;
         match client.accept(&reply) {
             Ok(t) => t,
-            Err(ChannelError::Reject(r)) => return reject_message(&r, false),
-            Err(e) => return ChannelOutcome::Dropped(e.to_string()),
+            Err(ChannelError::Reject(r)) => return Err(reject(&r, false)),
+            Err(e) => return Err(fail(e.to_string())),
         }
     };
+    if cancelled() { return Err(fail("cancelled".into())); }
 
     let mut records = Records::new(transport);
+    // Hello, then wait for welcome (first decrypted data proves pairing).
+    let hello = json!({"type":"hello","versions":[1],"client":"qt",
+                       "build": concat!("RunnerQt-", env!("CARGO_PKG_VERSION"))});
+    if records.queue(serde_json::to_vec(&hello).unwrap()).is_err() {
+        return Err(fail("queue hello".into()));
+    }
+    let mut pre_welcome: Vec<Value> = Vec::new();
+    loop {
+        if drain(&mut ws, &mut records).is_err() { return Err(fail("send".into())); }
+        let frame = recv_frame(&mut ws, deadline, cancel).map_err(fail)?;
+        match records.receive(&frame) {
+            Ok(Some(data)) => {
+                if let Ok(msg) = serde_json::from_slice::<Value>(&data) {
+                    if msg["type"] == "welcome" {
+                        return Ok(Established {
+                            ws, records, welcome: msg, route: route_kind,
+                            endpoint, new_pairing, pre_welcome,
+                        });
+                    } else if msg["type"] == "error" {
+                        return Err(fail(format!("[{}] {}",
+                            msg["code"].as_str().unwrap_or(""),
+                            msg["message"].as_str().unwrap_or(""))));
+                    } else {
+                        pre_welcome.push(msg);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(fail(e)),
+        }
+        let _ = records.flush_credit(true).map(|f| f.map(|f| ws.send(Message::Binary(f.into()))));
+    }
+}
+
+/// Race the planned routes for a paired node. Direct dials start at
+/// once; the relay joins after its head start. First success wins,
+/// with a short grace for a higher-priority route that worked last
+/// time (see route::grace_for). Losers are cancelled and dropped.
+fn race(host_id: &str, host_name: &str, credential: &str,
+        pairing: Pairing, direct_enabled: bool, routes: NodeRoutes)
+    -> Result<Established, ChannelOutcome> {
+    let plan = route::plan(direct_enabled, &routes);
+    if plan == [RouteKind::Relay] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        return attempt(RouteKind::Relay, None, host_id, host_name, credential,
+                       Some(pairing), None, deadline, None)
+            .map_err(|e| match e {
+                AttemptError::Outcome(o) => o,
+                AttemptError::Neutral(m) => ChannelOutcome::Dropped(m),
+            });
+    }
+    let start = Instant::now();
+    let head_start = route::relay_head_start(routes.last_route, routes.has_direct());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<(RouteKind, Result<Established, AttemptError>)>();
+    for kind in &plan {
+        let (tx, cancel) = (tx.clone(), cancel.clone());
+        let (host_id, host_name, credential, pairing) = (
+            host_id.to_string(), host_name.to_string(),
+            credential.to_string(), pairing.clone());
+        let endpoint = routes.endpoint(*kind).cloned();
+        let kind = *kind;
+        std::thread::spawn(move || {
+            if kind == RouteKind::Relay && !head_start.is_zero() {
+                // Head start: give direct a chance to win before
+                // touching the hub at all.
+                let until = start + head_start;
+                while Instant::now() < until {
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send((kind, Err(AttemptError::Neutral("cancelled".into()))));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            let deadline = match kind.direct_timeout() {
+                Some(timeout) => start + timeout,
+                None => Instant::now() + Duration::from_secs(30),
+            };
+            let result = attempt(kind, endpoint, &host_id, &host_name, &credential,
+                                 Some(pairing), None, deadline, Some(&cancel));
+            // If the race already committed, the receiver is gone
+            // and the established channel drops here.
+            let _ = tx.send((kind, result));
+        });
+    }
+    drop(tx);
+
+    let mut pending: Vec<RouteKind> = plan.clone();
+    let mut successes: Vec<Established> = Vec::new();
+    let mut relay_failure: Option<ChannelOutcome> = None;
+    let mut grace_deadline: Option<Instant> = None;
+    loop {
+        if !successes.is_empty() {
+            let best_rank = successes.iter().map(|s| s.route.rank()).min().unwrap();
+            let higher_pending = pending.iter().any(|r| r.rank() < best_rank);
+            if !higher_pending {
+                break;
+            }
+            let winner = successes.iter()
+                .find(|s| s.route.rank() == best_rank).unwrap().route;
+            match grace_deadline {
+                None => {
+                    let grace = route::grace_for(winner, routes.last_route);
+                    if grace.is_zero() { break; }
+                    grace_deadline = Some(Instant::now() + grace);
+                }
+                Some(at) if Instant::now() >= at => break,
+                Some(_) => {}
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let wait = grace_deadline
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(100))
+            .min(Duration::from_millis(100));
+        match rx.recv_timeout(wait) {
+            Ok((kind, result)) => {
+                pending.retain(|r| *r != kind);
+                match result {
+                    Ok(est) => successes.push(est),
+                    Err(AttemptError::Outcome(o)) => {
+                        if kind == RouteKind::Relay { relay_failure = Some(o); }
+                    }
+                    Err(AttemptError::Neutral(_)) => {}
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    cancel.store(true, Ordering::SeqCst);
+    if successes.is_empty() {
+        return Err(relay_failure
+            .unwrap_or_else(|| ChannelOutcome::Dropped("所有线路连接失败".into())));
+    }
+    successes.sort_by_key(|s| s.route.rank());
+    Ok(successes.into_iter().next().unwrap())
+}
+
+fn run_channel(host_id: &str, host_name: &str, credential: &str,
+               pairing: Option<Pairing>, pin: Option<String>,
+               rx: &Receiver<HostCmd>) -> ChannelOutcome {
+    let (direct_enabled, routes) = with_state(|s| (
+        s.direct_enabled,
+        s.routes.get(host_id).cloned().unwrap_or_default(),
+    ));
+    let established = if let Some(pin) = pin {
+        // PIN pairing always goes through the authenticated relay
+        // (desktop behavior; the host rejects direct PIN pairing).
+        let deadline = Instant::now() + Duration::from_secs(30);
+        match attempt(RouteKind::Relay, None, host_id, host_name, credential,
+                      pairing, Some(pin), deadline, None) {
+            Ok(est) => est,
+            Err(AttemptError::Outcome(o)) => return o,
+            Err(AttemptError::Neutral(m)) => return ChannelOutcome::Dropped(m),
+        }
+    } else {
+        match race(host_id, host_name, credential,
+                   pairing.expect("pairing or pin"), direct_enabled, routes) {
+            Ok(est) => est,
+            Err(outcome) => return outcome,
+        }
+    };
+    let Established { mut ws, mut records, welcome, route: route_kind,
+                      endpoint, new_pairing, pre_welcome } = established;
+
+    if let Some(p) = new_pairing {
+        with_state(|s| { s.pairings.insert(host_id.to_string(), p); s.save(); });
+    }
+    // Learn direct endpoints from the welcome (any route) and cache
+    // the route that just worked.
+    let endpoints_changed = with_state(|s| {
+        let entry = s.routes.entry(host_id.to_string()).or_default();
+        let changed = entry.learn(&welcome);
+        entry.last_route = Some(route_kind);
+        s.save();
+        changed
+    });
+    emit(json!({"event":"welcome","host":host_id,
+                "name":welcome["name"],"features":welcome["features"],
+                "route":route_kind.as_str(),
+                "endpoint":endpoint.as_ref().map(|e| e.display()).unwrap_or_default()}));
+    // Endpoints newly learned over the relay (host just enabled
+    // LAN/Tailscale, or first pairing): reconnect once to race
+    // direct, before any overview/session state is built on relay.
+    // Unchanged endpoints never retrigger this, so no loop when
+    // direct turns out unreachable.
+    if route_kind == RouteKind::Relay && direct_enabled && endpoints_changed
+        && with_state(|s| s.routes.get(host_id).is_some_and(|r| r.has_direct())) {
+        return ChannelOutcome::Reconnect;
+    }
+    host_event(host_id, "connected", "", Some(route_kind), endpoint.as_ref());
+
     let mut next_id: u64 = 1;
     let mut pending_tags: HashMap<u64, String> = HashMap::new();
+    let mut snapshot_buf: Vec<u8> = Vec::new();
+    let mut snapshot_meta = json!({});
+    for msg in &pre_welcome {
+        dispatch(host_id, msg, &mut pending_tags, &mut snapshot_buf, &mut snapshot_meta);
+    }
     let mut send_msg = |records: &mut Records, mut msg: Value, tag: &str,
                         pending: &mut HashMap<u64, String>| -> Result<(), String> {
         msg["id"] = json!(next_id);
@@ -198,46 +517,6 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
         next_id += 1;
         records.queue(serde_json::to_vec(&msg).unwrap())
     };
-
-    // Hello, then wait for welcome (first decrypted data proves pairing).
-    let hello = json!({"type":"hello","versions":[1],"client":"qt",
-                       "build": concat!("RunnerQt-", env!("CARGO_PKG_VERSION"))});
-    if records.queue(serde_json::to_vec(&hello).unwrap()).is_err() {
-        return ChannelOutcome::Dropped("queue hello".into());
-    }
-    let mut welcomed = false;
-    let mut snapshot_buf: Vec<u8> = Vec::new();
-    let mut snapshot_meta = json!({});
-    while !welcomed {
-        if drain(&mut ws, &mut records).is_err() { return ChannelOutcome::Dropped("send".into()); }
-        let frame = match recv_frame(&mut ws, deadline) {
-            Ok(f) => f,
-            Err(e) => return ChannelOutcome::Dropped(e),
-        };
-        match records.receive(&frame) {
-            Ok(Some(data)) => {
-                if let Ok(msg) = serde_json::from_slice::<Value>(&data) {
-                    if msg["type"] == "welcome" {
-                        welcomed = true;
-                        emit(json!({"event":"welcome","host":host_id,
-                                    "name":msg["name"],"features":msg["features"]}));
-                    } else if msg["type"] == "error" {
-                        return ChannelOutcome::Dropped(format!("[{}] {}",
-                            msg["code"].as_str().unwrap_or(""), msg["message"].as_str().unwrap_or("")));
-                    } else {
-                        dispatch(host_id, &msg, &mut pending_tags, &mut snapshot_buf, &mut snapshot_meta);
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => return ChannelOutcome::Dropped(e),
-        }
-        let _ = records.flush_credit(true).map(|f| f.map(|f| ws.send(Message::Binary(f.into()))));
-    }
-    if let Some(p) = new_pairing {
-        with_state(|s| { s.pairings.insert(host_id.to_string(), p); s.save(); });
-    }
-    host_event(host_id, "connected", "");
     let _ = send_msg(&mut records, json!({"type":"overview"}), "overview", &mut pending_tags);
 
     let mut last_ping = Instant::now();
@@ -251,6 +530,23 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                     let _ = send_msg(&mut records, msg, &tag, &mut pending_tags);
                 }
                 Ok(HostCmd::Pair(_)) => {} // already connected
+                Ok(HostCmd::RoutePolicyChanged(enabled)) => {
+                    let has_direct = with_state(|s| s.routes.get(host_id)
+                        .is_some_and(|r| r.has_direct()));
+                    if (!enabled && route_kind.is_direct())
+                        || (enabled && route_kind == RouteKind::Relay && has_direct) {
+                        return ChannelOutcome::Reconnect;
+                    }
+                }
+                Ok(HostCmd::EndpointsChanged) => {
+                    let (enabled, has_direct) = with_state(|s| (
+                        s.direct_enabled,
+                        s.routes.get(host_id).is_some_and(|r| r.has_direct()),
+                    ));
+                    if enabled && (route_kind.is_direct() || has_direct) {
+                        return ChannelOutcome::Reconnect;
+                    }
+                }
                 Ok(HostCmd::Shutdown) => return ChannelOutcome::Shutdown,
                 Err(_) => break,
             }
@@ -303,7 +599,9 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                 Err(e) => return ChannelOutcome::Dropped(e),
             },
             Ok(Message::Ping(p)) => { let _ = ws.send(Message::Pong(p)); }
-            Ok(Message::Close(_)) => return ChannelOutcome::Dropped("closed by relay".into()),
+            Ok(Message::Close(_)) => return ChannelOutcome::Dropped(
+                if route_kind.is_direct() { "直连已断开".into() }
+                else { "closed by relay".into() }),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));
@@ -422,5 +720,130 @@ fn presence_once(credential: &str, welcomed: &std::sync::atomic::AtomicBool) -> 
                 return None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn keypair() -> (Vec<u8>, Vec<u8>) {
+        let params = "Noise_IK_25519_ChaChaPoly_SHA256".parse().unwrap();
+        let kp = snow::Builder::new(params).generate_keypair().unwrap();
+        (kp.private, kp.public)
+    }
+
+    /// Fake direct host: WS upgrade on /runner/v1/channel, Noise IK
+    /// responder, hello -> welcome advertising a LAN endpoint.
+    /// Verifies the dial carries no Authorization / subprotocol /
+    /// Origin (desktop connect_direct) and that IK + records work
+    /// over the direct socket exactly as over relay.
+    #[test]
+    fn direct_attempt_handshake_and_welcome() {
+        let (host_priv, host_pub) = keypair();
+        let (client_priv, _client_pub) = keypair();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = {
+            let captured = captured.clone();
+            std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept_hdr(tcp,
+                    |req: &tungstenite::handshake::server::Request,
+                     resp: tungstenite::handshake::server::Response| {
+                        let mut lines = vec![req.uri().to_string()];
+                        for (name, _) in req.headers() {
+                            lines.push(name.as_str().to_lowercase());
+                        }
+                        *captured.lock().unwrap() = lines;
+                        Ok(resp)
+                    }).unwrap();
+                // IK first frame (kind 0x01), reply kind 0x02.
+                let first = loop {
+                    if let Ok(Message::Binary(data)) = ws.read() { break data; }
+                };
+                assert_eq!(first[0], 0x01);
+                let params = "Noise_IK_25519_ChaChaPoly_SHA256".parse().unwrap();
+                let mut noise = snow::Builder::new(params)
+                    .prologue(crate::channel::CONNECT_PROLOGUE)
+                    .local_private_key(&host_priv)
+                    .build_responder().unwrap();
+                let mut buf = vec![0u8; 1024];
+                noise.read_message(&first[1..], &mut buf).unwrap();
+                let n = noise.write_message(&[], &mut buf).unwrap();
+                let mut reply = vec![0x02u8];
+                reply.extend_from_slice(&buf[..n]);
+                ws.send(Message::Binary(reply.into())).unwrap();
+                let mut records = Records::new(noise.into_transport_mode().unwrap());
+                loop {
+                    match ws.read() {
+                        Ok(Message::Binary(frame)) => {
+                            if let Ok(Some(data)) = records.receive(&frame) {
+                                let msg: Value = serde_json::from_slice(&data).unwrap();
+                                if msg["type"] == "hello" {
+                                    let welcome = json!({"type":"welcome","version":1,
+                                        "name":"Studio","runnerVersion":"0.22.0",
+                                        "platform":"windows","features":[],
+                                        "lan":{"address":"192.168.1.42","port":41920}});
+                                    records.queue(serde_json::to_vec(&welcome).unwrap()).unwrap();
+                                    while let Ok(Some(f)) = records.next_frame() {
+                                        if ws.send(Message::Binary(f.into())).is_err() { return; }
+                                    }
+                                }
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            })
+        };
+        let pairing = Pairing {
+            client_private_key: B64.encode(&client_priv),
+            host_public_key: B64.encode(&host_pub),
+            host_name: "Studio".into(),
+        };
+        // Loopback here only because the fake host is local; real
+        // endpoints are LAN/Tailscale (parser rejects loopback).
+        let endpoint = Endpoint { address: "127.0.0.1".into(), port, manual: false };
+        let est = attempt(RouteKind::Lan, Some(endpoint), "42", "Studio", "cred",
+                          Some(pairing), None,
+                          Instant::now() + Duration::from_secs(5), None)
+            .unwrap_or_else(|_| panic!("direct attempt should succeed"));
+        assert_eq!(est.route, RouteKind::Lan);
+        assert_eq!(est.welcome["name"], "Studio");
+        let mut routes = NodeRoutes::default();
+        assert!(routes.learn(&est.welcome));
+        assert_eq!(routes.lan.as_ref().unwrap().address, "192.168.1.42");
+        drop(est);
+        server.join().unwrap();
+        let lines = captured.lock().unwrap();
+        assert_eq!(lines[0], route::DIRECT_PATH);
+        for forbidden in ["authorization", "sec-websocket-protocol", "origin"] {
+            assert!(!lines.iter().any(|h| h == forbidden),
+                    "direct dial must not send {forbidden}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn direct_attempt_failure_is_neutral() {
+        // A refused direct dial must not produce a NeedsPin/Dropped
+        // outcome; the race falls through to the relay.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (client_priv, _) = keypair();
+        let (_, host_pub) = keypair();
+        let pairing = Pairing {
+            client_private_key: B64.encode(&client_priv),
+            host_public_key: B64.encode(&host_pub),
+            host_name: "Studio".into(),
+        };
+        let endpoint = Endpoint { address: "127.0.0.1".into(), port, manual: false };
+        let result = attempt(RouteKind::Lan, Some(endpoint), "42", "Studio", "cred",
+                             Some(pairing), None,
+                             Instant::now() + Duration::from_secs(5), None);
+        assert!(matches!(result, Err(AttemptError::Neutral(_))));
     }
 }
