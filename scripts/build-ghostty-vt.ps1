@@ -65,4 +65,12 @@ try {
 } finally { Pop-Location }
 
 if (-not (Test-Path $lib)) { throw "expected static lib missing: $lib" }
+
+# Zig bundles LLVM compiler_rt.obj; Rust's compiler_builtins defines
+# the same weak helpers (__extendhfsf2, ...) and MSVC link.exe
+# rejects the conflicting weak-extern defaults (LNK1227, which
+# /FORCE:MULTIPLE does not override). Drop compiler_rt.obj: the
+# Rust core linked into the same exe provides these helpers.
+& lib.exe /nologo "/REMOVE:compiler_rt.obj" "/OUT:$lib" $lib
+if ($LASTEXITCODE -ne 0) { throw "lib.exe /REMOVE:compiler_rt.obj failed" }
 Write-Host "libghostty-vt built: $lib"

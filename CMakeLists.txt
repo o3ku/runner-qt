@@ -51,10 +51,9 @@ if(WIN32)
     # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
                           kernel32 dwmapi comctl32)
-    # Zig's compiler_rt and Rust's compiler_builtins both define weak
-    # helpers (e.g. __extendhfsf2) with conflicting weak-extern
-    # defaults (LNK1227); either implementation is correct.
-    target_link_options(runner-qt PRIVATE /FORCE:MULTIPLE)
+    # (compiler_rt.obj is stripped from ghostty-vt-static.lib by
+    # scripts/build-ghostty-vt.ps1: its weak helpers conflict with
+    # Rust's compiler_builtins at MSVC link time, LNK1227.)
     set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 
