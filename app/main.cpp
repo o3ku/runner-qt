@@ -3,6 +3,18 @@
 // exchanges JSON with it. Frameless chrome via FramelessWin.h.
 #include <QAction>
 #include <QApplication>
+#include <QtPlugin>
+// Static Qt: image-format plugins for OSC 1337 inline images
+// (PNG is built into QtGui; JPEG/GIF/WebP are plugins).
+#ifdef RQ_HAVE_JPEG_PLUGIN
+Q_IMPORT_PLUGIN(QJpegPlugin)
+#endif
+#ifdef RQ_HAVE_GIF_PLUGIN
+Q_IMPORT_PLUGIN(QGifPlugin)
+#endif
+#ifdef RQ_HAVE_WEBP_PLUGIN
+Q_IMPORT_PLUGIN(QWebpPlugin)
+#endif
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QDesktopServices>

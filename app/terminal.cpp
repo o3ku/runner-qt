@@ -407,6 +407,17 @@ void TerminalWidget::placeInlineImage(const inlineimage::Parsed &parsed) {
     QByteArray raw = QByteArray::fromBase64(parsed.base64);
     QImage image;
     if (!image.loadFromData(raw) || image.isNull()) {
+        // Static Qt without image-format plugins imported cannot
+        // sniff every format; PNG/JPEG magic + explicit format
+        // covers the common inline-image payloads regardless.
+        if (raw.startsWith(QByteArrayLiteral("\x89PNG")))
+            image.loadFromData(raw, "PNG");
+        else if (raw.startsWith(QByteArrayLiteral("\xff\xd8")))
+            image.loadFromData(raw, "JPEG");
+        else if (raw.startsWith(QByteArrayLiteral("GIF8")))
+            image.loadFromData(raw, "GIF");
+    }
+    if (image.isNull()) {
         // Undecodable payload: leave a visible placeholder line so
         // the layout still shows something arrived.
         QString name = QString::fromUtf8(

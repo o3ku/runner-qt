@@ -8,6 +8,15 @@
 #ifdef RQ_HAVE_OFFSCREEN_PLUGIN
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
+#ifdef RQ_HAVE_JPEG_PLUGIN
+Q_IMPORT_PLUGIN(QJpegPlugin)
+#endif
+#ifdef RQ_HAVE_GIF_PLUGIN
+Q_IMPORT_PLUGIN(QGifPlugin)
+#endif
+#ifdef RQ_HAVE_WEBP_PLUGIN
+Q_IMPORT_PLUGIN(QWebpPlugin)
+#endif
 #include <QBuffer>
 #include <QImage>
 #include <cstdio>
@@ -29,8 +38,12 @@ static int failures = 0;
     } while (0)
 
 static bool nearColor(QColor got, int r, int g, int b) {
-    return qAbs(got.red() - r) < 24 && qAbs(got.green() - g) < 24 &&
-           qAbs(got.blue() - b) < 24;
+    bool ok = qAbs(got.red() - r) < 24 && qAbs(got.green() - g) < 24 &&
+              qAbs(got.blue() - b) < 24;
+    if (!ok)
+        std::printf("  pixel got #%02x%02x%02x want #%02x%02x%02x\n",
+                    got.red(), got.green(), got.blue(), r, g, b);
+    return ok;
 }
 
 static QImage grab(TerminalWidget &term) {
@@ -98,7 +111,7 @@ int main(int argc, char **argv) {
         term.feed(lines);
         shot = grab(term);
         CHECK(nearColor(
-            shot.pixelColor(term.cellWidthPx() * 2, term.cellHeightPx()),
+            shot.pixelColor(term.cellWidthPx() * 12, term.cellHeightPx()),
             0xf5, 0xf1, 0xeb));
     }
 

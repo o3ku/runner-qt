@@ -103,6 +103,21 @@ target_link_libraries(terminal-image-test PRIVATE Qt6::Widgets Qt6::Svg
 if(WIN32)
     target_link_libraries(terminal-image-test PRIVATE ntdll kernel32)
 endif()
+foreach(_pair IN ITEMS "QJpegPlugin JPEG" "QGifPlugin GIF"
+                       "QWebpPlugin WEBP")
+    string(REPLACE " " ";" _pair_list ${_pair})
+    list(GET _pair_list 0 _img_plugin)
+    list(GET _pair_list 1 _img_upper)
+    if(TARGET Qt6::${_img_plugin})
+        target_link_libraries(runner-qt PRIVATE Qt6::${_img_plugin})
+        target_compile_definitions(runner-qt
+                                   PRIVATE RQ_HAVE_${_img_upper}_PLUGIN)
+        target_link_libraries(terminal-image-test
+                              PRIVATE Qt6::${_img_plugin})
+        target_compile_definitions(terminal-image-test
+                                   PRIVATE RQ_HAVE_${_img_upper}_PLUGIN)
+    endif()
+endforeach()
 # Static Qt: the offscreen platform plugin must be imported
 # explicitly, or QApplication cannot start headless in CI.
 if(TARGET Qt6::QOffscreenIntegrationPlugin)
