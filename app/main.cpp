@@ -581,9 +581,9 @@ public:
                         Qt::ElideRight, w));
         QString subtitle = idx.data(kPaletteSubtitleRole).toString();
         if (!subtitle.isEmpty()) {
-            QFont small = opt.font;
-            small.setPointSizeF(small.pointSizeF() * 0.85);
-            p->setFont(small);
+            QFont smallFont = opt.font;
+            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
+            p->setFont(smallFont);
             p->setPen(QColor(0x8a, 0x8d, 0x99));
             p->drawText(QRect(x, r.top() + 23, w, 17),
                         Qt::AlignVCenter | Qt::AlignLeft,
@@ -591,9 +591,9 @@ public:
                                                     Qt::ElideRight, w));
         }
         if (!hint.isEmpty()) {
-            QFont small = opt.font;
-            small.setPointSizeF(small.pointSizeF() * 0.85);
-            p->setFont(small);
+            QFont smallFont = opt.font;
+            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
+            p->setFont(smallFont);
             p->setPen(QColor(0x8a, 0x8d, 0x99));
             p->drawText(QRect(r.right() - hintWidth, r.top(),
                               hintWidth - 12, r.height()),
