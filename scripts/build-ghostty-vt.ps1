@@ -49,12 +49,14 @@ $zig = Join-Path $work "zig-x86_64-windows-0.17.0\zig.exe"
 $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $work "zig-global-cache"
 Push-Location (Join-Path $work "libghostty-vt-1.0.2")
 try {
+    # Quote every -D arg: PowerShell would otherwise split
+    # -Dversion-string=1.0.2 at the dot.
     & $zig build `
-        -Demit-lib-vt `
-        -Demit-xcframework=false `
-        -Doptimize=ReleaseFast `
-        -Dtarget=x86_64-windows-msvc `
-        -Dversion-string=1.0.2 `
+        "-Demit-lib-vt" `
+        "-Demit-xcframework=false" `
+        "-Doptimize=ReleaseFast" `
+        "-Dtarget=x86_64-windows-msvc" `
+        "-Dversion-string=1.0.2" `
         "-Dvt-features=+search,+selection,+input_encode" `
         --prefix $work `
         --cache-dir (Join-Path $work "zig-cache") `
