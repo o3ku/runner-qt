@@ -76,8 +76,14 @@ jobs:
           $env:QT_QPA_PLATFORM = "offscreen"
           .\build\sidebar-model-test.exe
           if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }
-          .\build\terminal-image-test.exe
-          if ($LASTEXITCODE -ne 0) { throw "terminal-image-test failed" }
+          # Bounded: a hang here must fail fast with the step log,
+          # not eat the whole job timeout.
+          $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru
+          if (-not $proc.WaitForExit(60000)) {
+            $proc.Kill()
+            throw "terminal-image-test timed out after 60s"
+          }
+          if ($proc.ExitCode -ne 0) { throw "terminal-image-test failed" }
 
       - name: Package
         shell: pwsh

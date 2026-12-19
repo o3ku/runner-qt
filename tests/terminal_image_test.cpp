@@ -8,6 +8,11 @@
 #include <QImage>
 #include <cstdio>
 
+static void step(const char *name) {
+    std::printf("step: %s\n", name);
+    std::fflush(stdout);
+}
+
 #include "terminal.h"
 
 static int failures = 0;
@@ -42,6 +47,7 @@ static QByteArray pngBase64(QColor color, int w = 8, int h = 8) {
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
 
+    step("kitty-rgba");
     // --- Kitty raw RGBA (f=32), 2x2 red, placed over 4x2 cells ---
     {
         TerminalWidget term;
@@ -65,6 +71,7 @@ int main(int argc, char **argv) {
         CHECK(nearColor(shot.pixelColor(cx, cy), 0xf5, 0xf1, 0xeb));
     }
 
+    step("kitty-png");
     // --- Kitty PNG (f=100) via the sys PNG decode callback ---
     {
         TerminalWidget term;
@@ -89,6 +96,7 @@ int main(int argc, char **argv) {
             0xf5, 0xf1, 0xeb));
     }
 
+    step("osc1337");
     // --- iTerm2 OSC 1337 inline PNG, 4x2 cells, blue ---
     {
         TerminalWidget term;
@@ -112,6 +120,7 @@ int main(int argc, char **argv) {
                         0, 0, 255));
     }
 
+    step("osc1337-chunked");
     // --- Chunked delivery: sequence split mid-base64 ---
     {
         TerminalWidget term;
