@@ -71,6 +71,16 @@ if (-not (Test-Path $lib)) { throw "expected static lib missing: $lib" }
 # rejects the conflicting weak-extern defaults (LNK1227, which
 # /FORCE:MULTIPLE does not override). Drop compiler_rt.obj: the
 # Rust core linked into the same exe provides these helpers.
-& lib.exe /nologo "/REMOVE:compiler_rt.obj" "/OUT:$lib" $lib
-if ($LASTEXITCODE -ne 0) { throw "lib.exe /REMOVE:compiler_rt.obj failed" }
+$members = & lib.exe /nologo /LIST $lib
+Write-Host "ghostty-vt-static.lib members:"
+$members | ForEach-Object { Write-Host "  $_" }
+foreach ($member in $members) {
+    if ($member -match 'compiler_rt\.obj$') {
+        & lib.exe /nologo "/REMOVE:$member" "/OUT:$lib" $lib
+        if ($LASTEXITCODE -ne 0) {
+            throw "lib.exe /REMOVE:$member failed"
+        }
+        Write-Host "removed $member"
+    }
+}
 Write-Host "libghostty-vt built: $lib"
