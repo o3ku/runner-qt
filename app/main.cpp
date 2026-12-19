@@ -17,9 +17,12 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #endif
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QFileSystemModel>
 #include <QFontComboBox>
@@ -39,8 +42,13 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QMainWindow>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QNetworkAccessManager>
 #include <QNetworkInterface>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
+#include <QPointer>
+#include <QProgressBar>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QPlainTextEdit>
@@ -53,6 +61,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardPaths>
 #include <QStackedWidget>
 #include <QSyntaxHighlighter>
 #include <QSysInfo>
@@ -82,6 +91,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "panel_layout.h"
 #include "tabs_logic.h"
 #include "terminal.h"
+#include "update_logic.h"
 #include "sidebar.h"
 
 // RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa sidebar #e2e4e9 line
@@ -185,6 +195,14 @@ QLabel { background: transparent; }
              text-align: left; padding: 5px 14px; color: #1c1d22; }
 #popupItem:hover { background: #eef0f3; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
+#updateBanner { background: #e6f4ea; border-bottom: 1px solid #b7dfc2; }
+#updateBanner QLabel { background: transparent; color: #14532d; }
+#updateBanner QPushButton { background: #ffffff; border: 1px solid #9fd3ae;
+                            border-radius: 0; padding: 3px 10px; color: #14532d; }
+#updateBanner QPushButton:hover { background: #eef7f0; }
+QProgressBar { background: #ffffff; border: 1px solid #d9dbe1; border-radius: 0;
+               text-align: center; color: #1c1d22; }
+QProgressBar::chunk { background: #00a66a; }
 #paletteOverlay { background: #ffffff; border: 1px solid #cdd0d7; }
 #paletteEdit { background: #ffffff; border: none; border-bottom: 1px solid #d9dbe1;
                border-radius: 0; padding: 9px 12px; color: #1c1d22; }
@@ -767,6 +785,10 @@ public:
         });
         flash->start(600);
         buildTray();
+        net_ = new QNetworkAccessManager(this);
+        // Auto-update check: delayed so startup/enrollment settles
+        // first; throttled to once a day inside maybeAutoCheckUpdate.
+        QTimer::singleShot(8000, this, [this] { maybeAutoCheckUpdate(); });
         qApp->installEventFilter(this);
     }
 
@@ -1098,6 +1120,41 @@ private:
     bool notificationsEnabled_ = true;
     notify_logic::Tracker notifyTracker_;
     QString notifyHost_, notifySession_; // click target of last toast
+    // ---- auto-update (GitHub Releases; see update_logic.h) ----
+    struct UpdateInfo {
+        QString version;   // normalized, e.g. "0.10.0"
+        QString tag;       // e.g. "v0.10.0"
+        QString notesUrl;  // release page
+        QString assetUrl;  // runner-qt-windows.zip download URL
+        QString sha256;    // expected zip hash (may be fetched lazily)
+        QString sha256Url; // .sha256 asset URL, if published
+        qint64 size = 0;
+    };
+    QNetworkAccessManager *net_ = nullptr;
+    UpdateInfo update_;
+    bool updateAvailable_ = false;
+    bool updateCheckInFlight_ = false;
+    int autoCheckAttempts_ = 0;
+    QWidget *updateBanner_ = nullptr;
+    QLabel *updateBannerLabel_ = nullptr;
+    QPushButton *updateBannerDownload_ = nullptr;
+    QAction *settingsAction_ = nullptr;
+    // Settings → 关于 widgets, valid only while the dialog is open.
+    QPointer<QLabel> settingsUpdateStatus_;
+    QPointer<QPushButton> settingsCheckBtn_, settingsDownloadBtn_,
+        settingsNotesBtn_;
+    bool settingsDownloadRequested_ = false;
+    // Download state (one at a time; mirror first, direct fallback).
+    bool downloading_ = false;
+    bool downloadCancelled_ = false;
+    int downloadAttempt_ = 0; // 0 = ghfast mirror, 1 = direct GitHub
+    QNetworkReply *downloadReply_ = nullptr;
+    QFile *downloadFile_ = nullptr;
+    QString downloadZipPath_;   // final verified zip location
+    QString downloadedVersion_; // version of downloadZipPath_, if verified
+    QPointer<frameless::Dialog> downloadDialog_;
+    QPointer<QLabel> downloadStatus_;
+    QPointer<QProgressBar> downloadBar_;
     // Command palette / host switcher overlay (one at a time,
     // rebuilt per open, deleted on close).
     QFrame *overlay_ = nullptr;
@@ -1232,6 +1289,597 @@ private:
             lines.join('\n'), QSystemTrayIcon::Information, 8000);
     }
 
+    // ---- auto-update: GitHub Releases check / download / apply ----
+    // Check api.github.com/repos/syrr/runner-qt/releases/latest on
+    // startup (once a day, toggle in Settings → 关于） and manually.
+    // Download goes through the ghfast mirror with direct-GitHub
+    // fallback; the zip's SHA-256 (asset digest / .sha256 asset /
+    // release notes) must verify before anything is applied, and
+    // applying always waits for an explicit confirmation. The old
+    // exe is kept as runner-qt.exe.old-v<version> for rollback.
+    static QString currentVersion() {
+        return QString::fromUtf8(rq_core_version());
+    }
+
+    void maybeAutoCheckUpdate() {
+        if (!isVisible()) {
+            // Enrollment gate still up; retry a few times, then
+            // give up until next launch (manual check still works).
+            if (++autoCheckAttempts_ <= 6)
+                QTimer::singleShot(15000, this,
+                                   [this] { maybeAutoCheckUpdate(); });
+            return;
+        }
+        QSettings s;
+        bool enabled = s.value("update/autoCheck", true).toBool();
+        qint64 last = s.value("update/lastCheck", 0).toLongLong();
+        if (!update_logic::autoCheckDue(
+                enabled, last, QDateTime::currentSecsSinceEpoch()))
+            return;
+        // Record the attempt up front: offline/rate-limited still
+        // counts, so a broken network never causes a check loop.
+        s.setValue("update/lastCheck", QDateTime::currentSecsSinceEpoch());
+        s.sync();
+        checkForUpdates(false);
+    }
+
+    void checkForUpdates(bool manual) {
+        if (updateCheckInFlight_) {
+            if (manual) showToast("正在检查更新…");
+            return;
+        }
+        updateCheckInFlight_ = true;
+        if (settingsCheckBtn_) settingsCheckBtn_->setEnabled(false);
+        if (settingsUpdateStatus_)
+            settingsUpdateStatus_->setText("正在检查更新…");
+        QNetworkRequest req(QUrl(
+            "https://api.github.com/repos/syrr/runner-qt/releases/latest"));
+        req.setRawHeader("Accept", "application/vnd.github+json");
+        req.setRawHeader("X-GitHub-Api-Version", "2022-11-28");
+        req.setHeader(QNetworkRequest::UserAgentHeader,
+                      "RunnerQt/" + currentVersion());
+        req.setTransferTimeout(15000);
+        QNetworkReply *reply = net_->get(req);
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, manual] {
+            updateCheckInFlight_ = false;
+            if (settingsCheckBtn_) settingsCheckBtn_->setEnabled(true);
+            int status = reply->attribute(
+                QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            QByteArray body = reply->readAll();
+            reply->deleteLater();
+            auto fail = [this, manual](const QString &why) {
+                // Auto check fails silently (offline, rate limit).
+                if (settingsUpdateStatus_)
+                    settingsUpdateStatus_->setText("检查失败：" + why);
+                if (manual && !settingsUpdateStatus_)
+                    framelessMessage(this, "检查更新",
+                                     "检查失败：" + why, {"确定"});
+            };
+            if (status == 403 || status == 429) {
+                fail("GitHub API 限流，稍后再试");
+                return;
+            }
+            if (status != 200) {
+                fail(status ? QString("GitHub 返回 HTTP %1").arg(status)
+                            : QString("网络不可用"));
+                return;
+            }
+            QJsonObject rel = QJsonDocument::fromJson(body).object();
+            QString tag = rel["tag_name"].toString();
+            if (tag.isEmpty()) {
+                fail("响应无法解析");
+                return;
+            }
+            QSettings s;
+            s.setValue("update/lastCheck",
+                       QDateTime::currentSecsSinceEpoch());
+            s.sync();
+            if (!update_logic::isNewer(tag.toStdString(),
+                                       currentVersion().toStdString())) {
+                updateAvailable_ = false;
+                refreshUpdateUi();
+                if (settingsUpdateStatus_)
+                    settingsUpdateStatus_->setText(
+                        "已是最新版本 v" + currentVersion());
+                if (manual && !settingsUpdateStatus_)
+                    showToast("已是最新版本 v" + currentVersion());
+                return;
+            }
+            UpdateInfo info;
+            info.tag = tag;
+            info.version = QString::fromStdString(
+                update_logic::normalizeVersion(tag.toStdString()));
+            info.notesUrl = rel["html_url"].toString();
+            for (const auto &v : rel["assets"].toArray()) {
+                QJsonObject asset = v.toObject();
+                QString name = asset["name"].toString();
+                if (name == "runner-qt-windows.zip") {
+                    info.assetUrl =
+                        asset["browser_download_url"].toString();
+                    info.size = asset["size"].toVariant().toLongLong();
+                    // GitHub publishes "sha256:<hex>" digests.
+                    info.sha256 = QString::fromStdString(
+                        update_logic::extractSha256(
+                            asset["digest"].toString().toStdString()));
+                } else if (name == "runner-qt-windows.zip.sha256") {
+                    info.sha256Url =
+                        asset["browser_download_url"].toString();
+                }
+            }
+            if (info.sha256.isEmpty())
+                info.sha256 = QString::fromStdString(
+                    update_logic::extractSha256(
+                        rel["body"].toString().toStdString()));
+            update_ = info;
+            updateAvailable_ = !info.assetUrl.isEmpty();
+            refreshUpdateUi();
+            if (!updateAvailable_) {
+                fail("新版本缺少 Windows 安装包");
+                return;
+            }
+            bool dismissed =
+                s.value("update/dismissedVersion").toString() ==
+                info.version;
+            if (manual || !dismissed) {
+                if (updateBanner_) updateBanner_->show();
+                showToast("发现新版本 v" + info.version +
+                          "，点顶部横幅下载");
+            }
+        });
+    }
+
+    // Banner / settings-button badge / Settings → 关于 widgets.
+    void refreshUpdateUi() {
+        if (settingsAction_)
+            settingsAction_->setToolTip(
+                updateAvailable_
+                    ? "设置（有新版本 v" + update_.version + "）"
+                    : "设置 (Ctrl+,)");
+        if (updateBannerLabel_ && updateAvailable_)
+            updateBannerLabel_->setText(
+                "RunnerQt v" + update_.version + " 已发布（当前 v" +
+                currentVersion() + "）");
+        if (updateBannerDownload_) {
+            updateBannerDownload_->setText(
+                downloadedVersion_ == update_.version && updateAvailable_
+                    ? "立即更新"
+                    : "下载更新");
+            updateBannerDownload_->setEnabled(!downloading_);
+        }
+        if (settingsUpdateStatus_ && updateAvailable_)
+            settingsUpdateStatus_->setText(
+                "发现新版本 v" + update_.version + "（当前 v" +
+                currentVersion() + "）");
+        if (settingsDownloadBtn_) {
+            settingsDownloadBtn_->setVisible(updateAvailable_);
+            settingsDownloadBtn_->setText(
+                downloadedVersion_ == update_.version
+                    ? "立即更新到 v" + update_.version
+                    : "下载更新 v" + update_.version);
+            settingsDownloadBtn_->setEnabled(!downloading_);
+        }
+        if (settingsNotesBtn_)
+            settingsNotesBtn_->setVisible(updateAvailable_);
+    }
+
+    void downloadUpdate() {
+        if (!updateAvailable_ || downloading_) return;
+        if (downloadedVersion_ == update_.version &&
+            QFile::exists(downloadZipPath_)) {
+            promptApplyUpdate(); // already downloaded + verified
+            return;
+        }
+        downloading_ = true;
+        downloadCancelled_ = false;
+        refreshUpdateUi();
+        showDownloadDialog();
+        if (!update_.sha256.isEmpty() || update_.sha256Url.isEmpty()) {
+            startDownloadAttempt(0);
+            return;
+        }
+        // No digest/notes hash: fetch the published .sha256 asset
+        // first (mirror, then direct); without a hash we refuse to
+        // download at all rather than apply unverified bytes.
+        setDownloadStatus("正在获取 SHA-256 校验文件…");
+        fetchChecksum(0);
+    }
+
+    void fetchChecksum(int attempt) {
+        QString url = attempt == 0
+            ? QString::fromStdString(
+                  update_logic::mirrorUrl(update_.sha256Url.toStdString()))
+            : update_.sha256Url;
+        QNetworkRequest req{QUrl(url)};
+        req.setHeader(QNetworkRequest::UserAgentHeader,
+                      "RunnerQt/" + currentVersion());
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+        QNetworkReply *reply = net_->get(req);
+        downloadReply_ = reply;
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, attempt] {
+            downloadReply_ = nullptr;
+            int status = reply->attribute(
+                QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            QString text = QString::fromUtf8(reply->readAll());
+            reply->deleteLater();
+            if (downloadCancelled_) {
+                finishDownloadCancelled();
+                return;
+            }
+            QString hash = QString::fromStdString(
+                update_logic::extractSha256(text.toStdString()));
+            if (status == 200 && !hash.isEmpty()) {
+                update_.sha256 = hash;
+                startDownloadAttempt(0);
+            } else if (attempt == 0) {
+                fetchChecksum(1);
+            } else {
+                downloading_ = false;
+                closeDownloadDialog();
+                refreshUpdateUi();
+                framelessMessage(
+                    this, "更新",
+                    "无法获取 v" + update_.version +
+                        " 的 SHA-256 校验值，已停止下载（不应用未校验的"
+                        "文件）。可稍后重试，或打开发行说明手动下载。",
+                    {"确定"});
+            }
+        });
+    }
+
+    void showDownloadDialog() {
+        auto *dialog = new frameless::Dialog(
+            this, "下载更新 v" + update_.version);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setMinimumWidth(420);
+        auto *body = new QWidget(dialog);
+        auto *layout = new QVBoxLayout(body);
+        layout->setContentsMargins(16, 14, 16, 14);
+        layout->setSpacing(10);
+        downloadStatus_ = new QLabel("准备下载…", body);
+        downloadStatus_->setWordWrap(true);
+        layout->addWidget(downloadStatus_);
+        downloadBar_ = new QProgressBar(body);
+        downloadBar_->setRange(0, 100);
+        downloadBar_->setValue(0);
+        layout->addWidget(downloadBar_);
+        auto *row = new QHBoxLayout;
+        row->addStretch();
+        auto *cancel = new QPushButton("取消", body);
+        connect(cancel, &QPushButton::clicked, this,
+                [this] { cancelDownload(); });
+        row->addWidget(cancel);
+        layout->addLayout(row);
+        dialog->contentLayout()->addWidget(body);
+        downloadDialog_ = dialog;
+        // Closing the dialog (X) cancels like the button.
+        connect(dialog, &QDialog::finished, this, [this](int) {
+            if (downloading_) cancelDownload();
+        });
+        dialog->show();
+    }
+
+    void setDownloadStatus(const QString &text) {
+        if (downloadStatus_) downloadStatus_->setText(text);
+    }
+
+    void closeDownloadDialog() {
+        if (downloadDialog_) {
+            auto *dialog = downloadDialog_.data();
+            downloadDialog_ = nullptr;
+            dialog->close();
+        }
+    }
+
+    void cancelDownload() {
+        if (!downloading_) return;
+        downloadCancelled_ = true;
+        if (downloadReply_)
+            downloadReply_->abort(); // finished handler cleans up
+        else
+            finishDownloadCancelled();
+    }
+
+    void finishDownloadCancelled() {
+        downloading_ = false;
+        if (downloadFile_) {
+            downloadFile_->close();
+            downloadFile_->remove();
+            delete downloadFile_;
+            downloadFile_ = nullptr;
+        }
+        closeDownloadDialog();
+        refreshUpdateUi();
+        showToast("已取消下载更新");
+    }
+
+    void startDownloadAttempt(int attempt) {
+        downloadAttempt_ = attempt;
+        QString dir = QStandardPaths::writableLocation(
+                          QStandardPaths::TempLocation) +
+                      "/runner-qt-update-" + update_.version;
+        QDir().mkpath(dir);
+        downloadZipPath_ = dir + "/runner-qt-windows.zip";
+        QString partPath = downloadZipPath_ + ".part";
+        downloadFile_ = new QFile(partPath);
+        if (!downloadFile_->open(QIODevice::WriteOnly |
+                                 QIODevice::Truncate)) {
+            delete downloadFile_;
+            downloadFile_ = nullptr;
+            downloading_ = false;
+            closeDownloadDialog();
+            refreshUpdateUi();
+            framelessMessage(this, "更新",
+                             "无法写入临时目录：" + dir, {"确定"});
+            return;
+        }
+        QString url = attempt == 0
+            ? QString::fromStdString(
+                  update_logic::mirrorUrl(update_.assetUrl.toStdString()))
+            : update_.assetUrl;
+        setDownloadStatus(attempt == 0
+                              ? "正在经 ghfast 镜像下载 v" +
+                                    update_.version + "…"
+                              : "镜像失败，正在直连 GitHub 下载 v" +
+                                    update_.version + "…");
+        if (downloadBar_) downloadBar_->setValue(0);
+        QNetworkRequest req{QUrl(url)};
+        req.setHeader(QNetworkRequest::UserAgentHeader,
+                      "RunnerQt/" + currentVersion());
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(120000);
+        QNetworkReply *reply = net_->get(req);
+        downloadReply_ = reply;
+        connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+            if (downloadFile_) downloadFile_->write(reply->readAll());
+        });
+        connect(reply, &QNetworkReply::downloadProgress, this,
+                [this](qint64 received, qint64 total) {
+            if (total <= 0 && update_.size > 0) total = update_.size;
+            if (downloadBar_ && total > 0)
+                downloadBar_->setValue(int(received * 100 / total));
+            setDownloadStatus(
+                QString("正在下载 v%1（%2）：%3 / %4 MB")
+                    .arg(update_.version,
+                         downloadAttempt_ == 0 ? "ghfast 镜像"
+                                               : "GitHub 直连")
+                    .arg(received / 1048576.0, 0, 'f', 1)
+                    .arg(total > 0 ? QString::number(total / 1048576.0,
+                                                     'f', 1)
+                                   : QString("?")));
+        });
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, attempt, partPath] {
+            downloadReply_ = nullptr;
+            int status = reply->attribute(
+                QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (downloadFile_) {
+                downloadFile_->write(reply->readAll());
+                downloadFile_->close();
+            }
+            bool ok = reply->error() == QNetworkReply::NoError &&
+                      status == 200;
+            QString errorText = reply->errorString();
+            reply->deleteLater();
+            if (downloadCancelled_) {
+                finishDownloadCancelled();
+                return;
+            }
+            auto discardPart = [this, partPath] {
+                if (downloadFile_) {
+                    delete downloadFile_;
+                    downloadFile_ = nullptr;
+                }
+                QFile::remove(partPath);
+            };
+            if (!ok) {
+                discardPart();
+                if (attempt == 0) {
+                    startDownloadAttempt(1); // direct-GitHub fallback
+                    return;
+                }
+                downloading_ = false;
+                closeDownloadDialog();
+                refreshUpdateUi();
+                framelessMessage(
+                    this, "更新",
+                    "下载失败（镜像与直连均失败）：" + errorText +
+                        "\n可稍后重试，或打开发行说明手动下载。",
+                    {"确定"});
+                return;
+            }
+            if (downloadFile_) {
+                delete downloadFile_;
+                downloadFile_ = nullptr;
+            }
+            QFile::remove(downloadZipPath_);
+            if (!QFile::rename(partPath, downloadZipPath_)) {
+                QFile::remove(partPath);
+                downloading_ = false;
+                closeDownloadDialog();
+                refreshUpdateUi();
+                framelessMessage(this, "更新",
+                                 "下载文件落盘失败，已停止。", {"确定"});
+                return;
+            }
+            verifyDownloadedZip(attempt);
+        });
+    }
+
+    static QString fileSha256(const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) return {};
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&file)) return {};
+        return QString::fromLatin1(hash.result().toHex());
+    }
+
+    void verifyDownloadedZip(int attempt) {
+        setDownloadStatus("下载完成，正在校验 SHA-256…");
+        if (downloadBar_) downloadBar_->setValue(100);
+        QString actual = fileSha256(downloadZipPath_);
+        if (update_.sha256.isEmpty() ||
+            !update_logic::sha256Matches(update_.sha256.toStdString(),
+                                         actual.toStdString())) {
+            QFile::remove(downloadZipPath_);
+            if (attempt == 0 && !update_.sha256.isEmpty()) {
+                // Mirror served wrong bytes; try direct once.
+                setDownloadStatus("镜像文件校验不符，切换直连重试…");
+                startDownloadAttempt(1);
+                return;
+            }
+            downloading_ = false;
+            closeDownloadDialog();
+            refreshUpdateUi();
+            framelessMessage(
+                this, "更新",
+                update_.sha256.isEmpty()
+                    ? "该版本未发布 SHA-256 校验值，已删除下载文件，"
+                      "不应用未校验的更新。"
+                    : "SHA-256 校验不符，已删除下载文件，不应用该更新。\n"
+                      "期望：" + update_.sha256 + "\n实际：" + actual,
+                {"确定"});
+            return;
+        }
+        downloading_ = false;
+        downloadedVersion_ = update_.version;
+        closeDownloadDialog();
+        refreshUpdateUi();
+        promptApplyUpdate();
+    }
+
+    // Explicit confirmation before anything is replaced.
+    void promptApplyUpdate() {
+        int choice = framelessMessage(
+            this, "更新到 v" + update_.version,
+            "已下载并通过 SHA-256 校验。\n\n"
+            "「立即重启更新」会替换当前程序并重启（会话仅分离，"
+            "不会结束）；旧版保留为 runner-qt.exe.old-v" +
+                currentVersion() + "，出问题可手动改名回滚。\n"
+            "也可以先打开下载文件夹手动处理。",
+            {"立即重启更新", "稍后", "打开下载文件夹"});
+        if (choice == 0)
+            extractAndApply();
+        else if (choice == 2)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(
+                QFileInfo(downloadZipPath_).absolutePath()));
+    }
+
+    void extractAndApply() {
+        QString dir = QFileInfo(downloadZipPath_).absolutePath() +
+                      "/extracted";
+        QDir(dir).removeRecursively();
+        QDir().mkpath(dir);
+        showToast("正在解压更新…");
+        auto *process = new QProcess(this);
+        auto onDone = [this, process, dir](bool ok) {
+            if (process->property("done").toBool()) return;
+            process->setProperty("done", true);
+            process->deleteLater();
+            QString newExe = dir + "/runner-qt.exe";
+            if (!ok || !QFile::exists(newExe)) {
+                // Recursive fallback: zip layout may gain a folder.
+                QDirIterator it(dir, {"runner-qt.exe"}, QDir::Files,
+                                QDirIterator::Subdirectories);
+                newExe = it.hasNext() ? it.next() : QString();
+            }
+            if (newExe.isEmpty() || QFileInfo(newExe).size() < 1048576) {
+                int choice = framelessMessage(
+                    this, "更新",
+                    "解压失败或安装包内容异常，未做任何替换。\n"
+                    "已校验的 zip 在下载文件夹中，可手动解压替换。",
+                    {"打开下载文件夹", "确定"});
+                if (choice == 0)
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(
+                        QFileInfo(downloadZipPath_).absolutePath()));
+                return;
+            }
+            applyUpdate(newExe);
+        };
+        connect(process,
+                QOverload<int, QProcess::ExitStatus>::of(
+                    &QProcess::finished),
+                this, [process, onDone](int code, QProcess::ExitStatus) {
+                    onDone(code == 0);
+                });
+        connect(process, &QProcess::errorOccurred, this,
+                [this, process, dir, onDone](QProcess::ProcessError) {
+            // No tar.exe (very old Windows): PowerShell fallback.
+            if (process->property("retried").toBool()) {
+                onDone(false);
+                return;
+            }
+            process->setProperty("retried", true);
+            process->start(
+                "powershell",
+                {"-NoProfile", "-NonInteractive", "-Command",
+                 "Expand-Archive -LiteralPath '" +
+                     QString(downloadZipPath_).replace("'", "''") +
+                     "' -DestinationPath '" +
+                     QString(dir).replace("'", "''") + "' -Force"});
+        });
+        // bsdtar ships with Windows 10 1803+ and reads zip.
+        process->start("tar", {"-xf", downloadZipPath_, "-C", dir});
+    }
+
+    void applyUpdate(const QString &newExe) {
+#ifdef Q_OS_WIN
+        QString exePath = QCoreApplication::applicationFilePath();
+        QString oldPath = exePath + ".old-v" + currentVersion();
+        auto failWithFolder = [this](const QString &why) {
+            int choice = framelessMessage(
+                this, "更新", why + "\n未完成替换，当前版本不受影响。",
+                {"打开下载文件夹", "确定"});
+            if (choice == 0)
+                QDesktopServices::openUrl(QUrl::fromLocalFile(
+                    QFileInfo(downloadZipPath_).absolutePath()));
+        };
+        if (QFile::exists(oldPath) && !QFile::remove(oldPath)) {
+            failWithFolder("无法删除上一代备份 " +
+                           QFileInfo(oldPath).fileName() +
+                           "（可能仍有旧实例在运行）。");
+            return;
+        }
+        // Windows allows renaming a running exe; that frees the
+        // original path for the new binary. Any failure before the
+        // new exe is in place renames the old one back (rollback).
+        if (!QFile::rename(exePath, oldPath)) {
+            failWithFolder("无法替换当前程序文件（目录可能不可写，"
+                           "或有其他实例在运行）。");
+            return;
+        }
+        if (!QFile::copy(newExe, exePath)) {
+            QFile::remove(exePath);
+            QFile::rename(oldPath, exePath); // rollback
+            failWithFolder("写入新版本失败，已回滚到当前版本。");
+            return;
+        }
+        saveLayout();
+        if (!QProcess::startDetached(exePath, {},
+                                     QFileInfo(exePath).absolutePath())) {
+            QFile::remove(exePath);
+            QFile::rename(oldPath, exePath); // rollback
+            failWithFolder("新版本启动失败，已回滚到当前版本。");
+            return;
+        }
+        QApplication::quit();
+#else
+        Q_UNUSED(newExe);
+        int choice = framelessMessage(
+            this, "更新",
+            "当前平台不支持原地替换；已校验的 zip 在下载文件夹中，"
+            "请手动解压替换。",
+            {"打开下载文件夹", "确定"});
+        if (choice == 0)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(
+                QFileInfo(downloadZipPath_).absolutePath()));
+#endif
+    }
+
     // ---- enrollment gate (before main window) ----
     void showEnrollmentDialog() {
         if (enrollDialog_) return;
@@ -1353,6 +2001,7 @@ private:
             setPanelVisible(rightPanel_, on);
         });
         auto *settings = addBtn("settings.svg", "设置 (Ctrl+,)");
+        settingsAction_ = settings;
         // Ctrl+, via handleShortcut.
         connect(settings, &QAction::triggered, this, [this] { openSettings(); });
         addAction(toggleLeft_);
@@ -1379,6 +2028,44 @@ private:
                 &QPushButton::clicked, this, [this] { close(); });
 
         layout->addWidget(bar);
+        // Update banner (hidden until a newer release is found and
+        // not dismissed for that version).
+        updateBanner_ = new QWidget(central);
+        updateBanner_->setObjectName("updateBanner");
+        auto *bannerRow = new QHBoxLayout(updateBanner_);
+        bannerRow->setContentsMargins(12, 5, 8, 5);
+        bannerRow->setSpacing(8);
+        updateBannerLabel_ = new QLabel(updateBanner_);
+        bannerRow->addWidget(updateBannerLabel_, 1);
+        updateBannerDownload_ = new QPushButton("下载更新", updateBanner_);
+        updateBannerDownload_->setFocusPolicy(Qt::NoFocus);
+        connect(updateBannerDownload_, &QPushButton::clicked, this,
+                [this] { downloadUpdate(); });
+        bannerRow->addWidget(updateBannerDownload_);
+        auto *bannerNotes = new QPushButton("发行说明", updateBanner_);
+        bannerNotes->setFocusPolicy(Qt::NoFocus);
+        connect(bannerNotes, &QPushButton::clicked, this, [this] {
+            if (!update_.notesUrl.isEmpty())
+                QDesktopServices::openUrl(QUrl(update_.notesUrl));
+        });
+        bannerRow->addWidget(bannerNotes);
+        auto *bannerDismiss = new QPushButton("忽略此版本", updateBanner_);
+        bannerDismiss->setFocusPolicy(Qt::NoFocus);
+        connect(bannerDismiss, &QPushButton::clicked, this, [this] {
+            QSettings s;
+            s.setValue("update/dismissedVersion", update_.version);
+            s.sync();
+            updateBanner_->hide();
+        });
+        bannerRow->addWidget(bannerDismiss);
+        auto *bannerClose = new QPushButton("✕", updateBanner_);
+        bannerClose->setFocusPolicy(Qt::NoFocus);
+        bannerClose->setToolTip("本次隐藏（下次启动仍会提示）");
+        connect(bannerClose, &QPushButton::clicked, updateBanner_,
+                &QWidget::hide);
+        bannerRow->addWidget(bannerClose);
+        updateBanner_->hide();
+        layout->addWidget(updateBanner_);
         layout->addWidget(splitter, 1);
         setCentralWidget(central);
     }
@@ -2047,8 +2734,9 @@ private:
         auto *pages = new QStackedWidget(body);
         auto *navGroup = new QButtonGroup(nav);
         navGroup->setExclusive(true);
-        const QStringList categories = {"外观", "终端", "通知", "连接",
-                                        "Agents", "终端类型", "账户", "关于"};
+        QStringList categories = {"外观", "终端", "通知", "连接",
+                                  "Agents", "终端类型", "账户", "关于"};
+        if (updateAvailable_) categories[7] += " ●"; // update badge
         for (int i = 0; i < categories.size(); ++i) {
             auto *btn = new QPushButton(categories[i], nav);
             btn->setObjectName("settingsNavButton");
@@ -2393,8 +3081,66 @@ private:
         auto *aboutLayout = new QVBoxLayout(about);
         aboutLayout->setContentsMargins(20, 16, 20, 16);
         aboutLayout->addWidget(new QLabel(
-            QString("RunnerQt\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
+            QString("RunnerQt v%1\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
                 .arg(rq_core_version()).arg(rq_abi_version()), about));
+        // 更新：自动检查开关（即时保存）+ 手动检查 + 状态/下载。
+        auto *updateTitle = new QLabel("更新", about);
+        QFont updateFont = updateTitle->font();
+        updateFont.setBold(true);
+        updateTitle->setFont(updateFont);
+        aboutLayout->addWidget(updateTitle);
+        auto *autoCheck = new QCheckBox(
+            "启动时自动检查更新（每天最多一次）", about);
+        autoCheck->setChecked(
+            settings.value("update/autoCheck", true).toBool());
+        connect(autoCheck, &QCheckBox::toggled, this, [](bool on) {
+            QSettings s;
+            s.setValue("update/autoCheck", on);
+            s.sync();
+        });
+        aboutLayout->addWidget(autoCheck);
+        auto *updateRow = new QHBoxLayout;
+        settingsCheckBtn_ = new QPushButton("检查更新", about);
+        connect(settingsCheckBtn_, &QPushButton::clicked, this,
+                [this] { checkForUpdates(true); });
+        updateRow->addWidget(settingsCheckBtn_);
+        settingsDownloadBtn_ = new QPushButton(about);
+        connect(settingsDownloadBtn_, &QPushButton::clicked, this,
+                [this, &dialog] {
+            // Close Settings first (saving font edits via accept),
+            // then download with its own progress dialog.
+            settingsDownloadRequested_ = true;
+            dialog.accept();
+        });
+        updateRow->addWidget(settingsDownloadBtn_);
+        settingsNotesBtn_ = new QPushButton("发行说明", about);
+        connect(settingsNotesBtn_, &QPushButton::clicked, this, [this] {
+            if (!update_.notesUrl.isEmpty())
+                QDesktopServices::openUrl(QUrl(update_.notesUrl));
+        });
+        updateRow->addWidget(settingsNotesBtn_);
+        updateRow->addStretch();
+        aboutLayout->addLayout(updateRow);
+        settingsUpdateStatus_ = new QLabel(about);
+        settingsUpdateStatus_->setWordWrap(true);
+        qint64 lastCheck = settings.value("update/lastCheck", 0).toLongLong();
+        settingsUpdateStatus_->setText(
+            updateAvailable_
+                ? "发现新版本 v" + update_.version + "（当前 v" +
+                      currentVersion() + "）"
+                : lastCheck > 0
+                      ? "上次检查：" +
+                            QDateTime::fromSecsSinceEpoch(lastCheck)
+                                .toString("yyyy-MM-dd HH:mm")
+                      : "尚未检查过更新");
+        aboutLayout->addWidget(settingsUpdateStatus_);
+        auto *updateNote = new QLabel(
+            "下载经 ghfast 镜像（失败自动直连 GitHub），SHA-256 校验"
+            "通过后才询问是否重启更新，不会静默安装；旧版保留为 "
+            "runner-qt.exe.old-v<版本>，可手动改名回滚。", about);
+        updateNote->setWordWrap(true);
+        aboutLayout->addWidget(updateNote);
+        refreshUpdateUi();
         auto *shortcutTitle = new QLabel("快捷键", about);
         QFont shortcutFont = shortcutTitle->font();
         shortcutFont.setBold(true);
@@ -2468,6 +3214,10 @@ private:
         int dialogResult = dialog.exec();
         directTable_ = nullptr;
         directTableHosts_.clear();
+        settingsUpdateStatus_ = nullptr;
+        settingsCheckBtn_ = nullptr;
+        settingsDownloadBtn_ = nullptr;
+        settingsNotesBtn_ = nullptr;
         if (dialogResult != QDialog::Accepted) return;
 
         QFont uiFont(uiFamily->currentFont().family(), uiSize->value());
@@ -2504,6 +3254,10 @@ private:
         }
         saveCustomTerminals(terminals);
         if (SessionPane *pane = focusedPane()) pane->term->setFocus();
+        if (settingsDownloadRequested_) {
+            settingsDownloadRequested_ = false;
+            downloadUpdate();
+        }
     }
 
     void onNodes(const QJsonObject &ev) {
@@ -3507,6 +4261,15 @@ private:
             runnerIcon("message-square.svg"),
             "test notification 通知",
             [this] { sendTestNotification(); });
+        add(updateAvailable_ ? "下载更新 v" + update_.version
+                             : "检查更新",
+            "操作 · GitHub Releases", "",
+            runnerIcon("refresh-cw.svg"),
+            "update check download 更新 检查 下载",
+            [this] {
+                if (updateAvailable_) downloadUpdate();
+                else checkForUpdates(true);
+            });
         add("刷新节点列表", "操作", "", runnerIcon("refresh-cw.svg"),
             "refresh nodes 刷新节点", [this] {
                 sendCommand({{"cmd", "refreshNodes"}});

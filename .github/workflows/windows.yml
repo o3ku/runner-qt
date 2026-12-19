@@ -71,6 +71,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tabs-logic-test failed" }
           .\build\palette-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "palette-logic-test failed" }
+          .\build\update-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "update-logic-test failed" }
           .\build\changes-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "changes-logic-test failed" }
           .\build\url-detect-test.exe
@@ -98,8 +100,13 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\runner-qt.exe dist\
           Compress-Archive dist\* runner-qt-windows.zip
+          $hash = (Get-FileHash runner-qt-windows.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  runner-qt-windows.zip" | Set-Content -Encoding ascii runner-qt-windows.zip.sha256
+          Write-Host "SHA-256: $hash"
 
       - uses: actions/upload-artifact@v4
         with:
           name: runner-qt-windows
-          path: runner-qt-windows.zip
+          path: |
+            runner-qt-windows.zip
+            runner-qt-windows.zip.sha256

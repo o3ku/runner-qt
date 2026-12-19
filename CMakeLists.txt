@@ -73,6 +73,11 @@ add_executable(palette-logic-test tests/palette_logic_test.cpp)
 target_include_directories(palette-logic-test PRIVATE app)
 add_test(NAME palette-logic COMMAND palette-logic-test)
 
+# Pure-logic test for auto-update version/throttle/checksum parsing.
+add_executable(update-logic-test tests/update_logic_test.cpp)
+target_include_directories(update-logic-test PRIVATE app)
+add_test(NAME update-logic COMMAND update-logic-test)
+
 # Pure-logic test for notification transition detection (no Qt needed).
 add_executable(notify-logic-test tests/notify_logic_test.cpp)
 target_include_directories(notify-logic-test PRIVATE app)

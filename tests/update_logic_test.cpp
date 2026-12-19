@@ -1,0 +1,73 @@
+// Logic test for app/update_logic.h — version comparison,
+// once-a-day auto-check throttle, ghfast mirror URL, SHA-256
+// extraction from release notes / .sha256 files / asset digests.
+#include <cstdio>
+#include <string>
+
+#include "update_logic.h"
+
+using namespace update_logic;
+
+static int failures = 0;
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+int main() {
+    // Version comparison: numeric, not lexicographic (0.10 > 0.9).
+    CHECK(isNewer("v0.10.0", "0.9.0"));
+    CHECK(!isNewer("v0.9.0", "0.9.0"));
+    CHECK(!isNewer("v0.8.9", "0.9.0"));
+    CHECK(isNewer("1.0.0", "0.99.99"));
+    CHECK(compareVersions("0.10", "0.10.0") == 0);
+    CHECK(compareVersions("v2", "1.9.9") > 0);
+    CHECK(compareVersions("  v0.10.1 ", "0.10.0") > 0);
+    CHECK(compareVersions("0.10.0-beta.1", "0.9.0") > 0);
+    // Garbage never looks newer (no prompt on a weird tag).
+    CHECK(!isNewer("nightly", "0.9.0"));
+    CHECK(!isNewer("", "0.9.0"));
+    CHECK(!isNewer("v0.10.x", "0.9.0"));
+    CHECK(!isNewer("v0.10.", "0.9.0"));
+    CHECK(normalizeVersion("v0.10.0") == "0.10.0");
+    CHECK(normalizeVersion("0.10") == "0.10.0");
+    CHECK(normalizeVersion("nightly") == "nightly");
+
+    // Auto-check throttle: once a day, toggle wins, first run due.
+    const int64_t day = 24 * 3600;
+    CHECK(autoCheckDue(true, 0, 100000));
+    CHECK(!autoCheckDue(false, 0, 100000));
+    CHECK(!autoCheckDue(true, 100000, 100000 + day - 1));
+    CHECK(autoCheckDue(true, 100000, 100000 + day));
+    CHECK(!autoCheckDue(true, 100000 + day, 100000)); // clock went back
+
+    // Mirror URL is a plain prefix of the asset URL.
+    CHECK(mirrorUrl("https://github.com/syrr/runner-qt/releases/"
+                    "download/v0.10.0/runner-qt-windows.zip") ==
+          "https://ghfast.top/https://github.com/syrr/runner-qt/"
+          "releases/download/v0.10.0/runner-qt-windows.zip");
+
+    // SHA-256 extraction: notes line, sha256sum file, API digest.
+    const std::string hash =
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    CHECK(extractSha256("SHA-256: " + hash) == hash);
+    CHECK(extractSha256(hash + "  runner-qt-windows.zip\n") == hash);
+    CHECK(extractSha256("sha256:" + hash) == hash);
+    std::string upper = hash;
+    for (char &c : upper)
+        if (c >= 'a' && c <= 'f') c = char(c - 'a' + 'A');
+    CHECK(extractSha256(upper) == hash);
+    // Not a hash: too short, or part of a longer hex run.
+    CHECK(extractSha256("abc123").empty());
+    CHECK(extractSha256(hash + "ab").empty());
+    CHECK(extractSha256("no hash here").empty());
+    CHECK(sha256Matches(hash, upper));
+    CHECK(!sha256Matches(hash, std::string(64, '0')));
+    CHECK(!sha256Matches("", hash));
+
+    if (failures == 0) std::printf("update_logic_test: all ok\n");
+    return failures ? 1 : 0;
+}

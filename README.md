@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.9.0)
+## Status (prototype 0.10.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -129,6 +129,18 @@ Working (pending device verification on Windows):
   editable text field only palette/host/panels/settings fire,
   and a modal dialog disables the main-window shortcuts. The
   full list lives in Settings -> 关于
+- Auto-update via GitHub Releases (syrr/runner-qt): startup check
+  at most once a day (toggle in Settings -> 关于， default on;
+  offline/rate-limit fails silently) plus manual check there and
+  in the command palette. A newer release shows a banner (dismiss
+  per version) and a Settings badge; download goes through the
+  ghfast.top mirror with direct-GitHub fallback, progress +
+  cancel, and the zip must match the published SHA-256 (asset
+  digest / runner-qt-windows.zip.sha256 / release notes) or it is
+  discarded. Nothing installs silently: after download + verify
+  it asks, then replaces the exe (old kept as
+  runner-qt.exe.old-v<version> for manual rollback; any failure
+  before the new exe runs renames it back) and restarts
 - Windows notifications (tray toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status

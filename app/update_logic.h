@@ -1,0 +1,138 @@
+#pragma once
+
+// Pure logic for auto-update (GitHub Releases check), kept free of
+// Qt so it can be unit-tested (tests/update_logic_test.cpp). The
+// network / widget side lives in app/main.cpp.
+#include <cctype>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace update_logic {
+
+// Parse "v0.10.0" / "0.10" / "1.2.3-beta.1" into numeric parts.
+// A leading v/V and any -prerelease / +build suffix are ignored
+// (releases here are plain x.y.z; a prerelease tag would compare
+// equal to its release, which is fine because /releases/latest
+// never returns prereleases). Returns empty on garbage.
+inline std::vector<long> parseVersion(const std::string &s) {
+    std::vector<long> parts;
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])))
+        ++i;
+    if (i < s.size() && (s[i] == 'v' || s[i] == 'V')) ++i;
+    if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+        return {};
+    while (i < s.size()) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) break;
+        long value = 0;
+        while (i < s.size() &&
+               std::isdigit(static_cast<unsigned char>(s[i]))) {
+            value = value * 10 + (s[i] - '0');
+            ++i;
+        }
+        parts.push_back(value);
+        if (i < s.size() && s[i] == '.') {
+            ++i;
+            if (i >= s.size() ||
+                !std::isdigit(static_cast<unsigned char>(s[i])))
+                return {}; // trailing dot / empty component
+            continue;
+        }
+        break;
+    }
+    // Anything left must be a -prerelease / +build suffix or
+    // trailing whitespace.
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])))
+        ++i;
+    if (i < s.size() && s[i] != '-' && s[i] != '+') return {};
+    return parts;
+}
+
+// -1 / 0 / +1; missing components count as 0 (0.10 == 0.10.0).
+// Unparseable versions compare equal to everything, so a garbage
+// tag never triggers an update prompt.
+inline int compareVersions(const std::string &a, const std::string &b) {
+    std::vector<long> pa = parseVersion(a), pb = parseVersion(b);
+    if (pa.empty() || pb.empty()) return 0;
+    size_t n = pa.size() > pb.size() ? pa.size() : pb.size();
+    for (size_t i = 0; i < n; ++i) {
+        long va = i < pa.size() ? pa[i] : 0;
+        long vb = i < pb.size() ? pb[i] : 0;
+        if (va != vb) return va < vb ? -1 : 1;
+    }
+    return 0;
+}
+
+inline bool isNewer(const std::string &candidate,
+                    const std::string &current) {
+    return compareVersions(candidate, current) > 0;
+}
+
+// Normalized display form: "v0.10.0" -> "0.10.0"; unparseable input
+// is returned trimmed as-is.
+inline std::string normalizeVersion(const std::string &s) {
+    std::vector<long> parts = parseVersion(s);
+    if (parts.empty()) return s;
+    while (parts.size() < 3) parts.push_back(0);
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += '.';
+        out += std::to_string(parts[i]);
+    }
+    return out;
+}
+
+// Startup auto-check throttle: at most once per day. A last-check
+// timestamp in the future (clock moved back) counts as due only
+// after a day past it, i.e. not due — avoids a check loop.
+inline bool autoCheckDue(bool enabled, int64_t lastCheckEpoch,
+                         int64_t nowEpoch) {
+    if (!enabled) return false;
+    if (lastCheckEpoch <= 0) return true;
+    return nowEpoch - lastCheckEpoch >= 24 * 3600;
+}
+
+// ghfast mirror for a GitHub release-asset URL (boss's network
+// reaches GitHub releases unreliably; direct is the fallback).
+inline std::string mirrorUrl(const std::string &assetUrl) {
+    return "https://ghfast.top/" + assetUrl;
+}
+
+inline bool isHexDigit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+// First standalone 64-hex-digit SHA-256 in `text`, lowercased.
+// Handles "SHA-256: <hash>", "<hash>  runner-qt-windows.zip"
+// (sha256sum format) and GitHub's "sha256:<hash>" asset digest.
+// A longer hex run is not a hash and is skipped.
+inline std::string extractSha256(const std::string &text) {
+    for (size_t i = 0; i < text.size();) {
+        if (!isHexDigit(text[i])) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < text.size() && isHexDigit(text[j])) ++j;
+        if (j - i == 64) {
+            std::string hash = text.substr(i, 64);
+            for (char &c : hash)
+                c = static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(c)));
+            return hash;
+        }
+        i = j;
+    }
+    return {};
+}
+
+inline bool sha256Matches(const std::string &expected,
+                          const std::string &actual) {
+    std::string e = extractSha256(expected);
+    std::string a = extractSha256(actual);
+    return !e.empty() && e == a;
+}
+
+} // namespace update_logic
