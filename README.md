@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.7.0)
+## Status (prototype 0.8.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -86,6 +86,25 @@ Working (pending device verification on Windows):
   drift after the 10000-line scrollback trims, at most 32 kept).
   Sixel is not supported by libghostty-vt 1.0.2 and is not drawn
 - Resume stopped sessions; markViewed on open
+- Session tabs + split view: clicking a session in the sidebar
+  opens/focuses its tab (one pane per session window-wide); tabs
+  show session name + status-colored icon, close via × /
+  middle-click / Ctrl+W (detach only, the session keeps running),
+  drag to reorder, Ctrl+Tab / Ctrl+Shift+Tab cycle. Each tab can
+  split into two panes side by side or stacked (tab-bar corner
+  buttons, tab/sidebar context menu, Ctrl+Shift+\ / Ctrl+Shift+-
+  with a session chooser; a session open in another tab moves
+  into the split, splitting an already-split tab replaces the
+  unfocused pane). Split panes have a header strip (status dot,
+  title, close-pane ×), the focused pane gets an accent top
+  border, Ctrl+Shift+W closes the focused pane, Ctrl+Shift+[ / ]
+  switch pane focus, tab context menu can unsplit / close others.
+  All panes stay attached, so background tabs keep receiving
+  output; the right Files/Changes panel and title follow the
+  focused pane. Open tabs, split arrangement/sizes, active tab
+  and focused pane persist in QSettings and restore on restart —
+  panes whose session no longer exists are pruned when their
+  host's overview arrives, offline hosts keep their tabs waiting
 - Windows notifications (tray toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status
@@ -96,8 +115,7 @@ Working (pending device verification on Windows):
 
 Stubbed / missing:
 - Remote-node Files lists folders only and Changes has no diff (protocol limits above, #1778); local diff is read-only (no stage/commit/discard); no markdown preview
-- Kitty graphics images are not rendered (placements ignored)
-- Mission/crew sessions are not listed (tabs only)
+- Mission/crew sessions are not listed
 - This machine itself （本机） shows no chats: the client never
   serves as a host, same as the iOS client
 
@@ -145,9 +163,13 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 Light theme after upstream Runner Light. Shortcuts: `Ctrl+B` toggles
 the left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
-custom agents/terminals,
-persisted). Panel visibility,
-splitter widths and window geometry persist across restarts.
+custom agents/terminals, persisted); `Ctrl+Tab` /
+`Ctrl+Shift+Tab` cycle session tabs, `Ctrl+W` closes the tab,
+`Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
+`Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
+`Ctrl+Shift+]` switch pane focus. Panel visibility, splitter
+widths, window geometry and the tab/split layout persist across
+restarts.
 
 ## Attribution
 

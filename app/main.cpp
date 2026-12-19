@@ -56,6 +56,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QSyntaxHighlighter>
 #include <QSysInfo>
 #include <QSystemTrayIcon>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTextCursor>
 #include <QTableWidget>
@@ -75,6 +76,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "changes_logic.h"
 #include "notify_logic.h"
 #include "panel_layout.h"
+#include "tabs_logic.h"
 #include "terminal.h"
 #include "sidebar.h"
 
@@ -132,6 +134,15 @@ QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius:
                padding: 6px 14px; }
 QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
                border-bottom: 2px solid #00a66a; }
+#sessionTabs::pane { border: none; border-top: 1px solid #d9dbe1;
+               background: #f2f3f5; }
+#sessionTabs QTabBar::tab { padding: 5px 10px 5px 12px; }
+#paneHeader { background: #eceef2; border-bottom: 1px solid #d9dbe1; }
+#paneHeader QLabel { color: #5f616b; }
+#paneCloseButton { background: transparent; border: none; border-radius: 0;
+               color: #5f616b; padding: 0 6px; font-size: 13px; }
+#paneCloseButton:hover { background: #e81123; color: #ffffff; }
+#emptyCenter { background: #f2f3f5; color: #8a8d99; }
 QPushButton { background: #ffffff; border: 1px solid #c6c9d1; border-radius: 0;
               padding: 5px 14px; color: #1c1d22; }
 QPushButton:hover { background: #ecedf1; }
@@ -421,6 +432,93 @@ static void runGit(const QString &cwd, const QStringList &args,
     timeout->start(15000);
 }
 
+// One open session in the center area: a terminal plus, when its
+// tab is split, a header strip (status dot + title + close-pane
+// button). Every pane stays attached to its host session, including
+// in background tabs, so output keeps flowing; closing a pane/tab
+// only detaches, it never kills the session. A session has at most
+// one pane in the whole window (opening it again focuses/moves it).
+struct SessionPane : QWidget {
+    QString host, session, title, status = "idle";
+    bool unread = false, isShell = false;
+    bool attached = false;  // attach sent to the host
+    TerminalWidget *term = nullptr;
+    QWidget *header = nullptr;
+    QLabel *headerLabel = nullptr;
+
+    SessionPane(const QString &host_, const QString &session_,
+                const QString &title_, QWidget *parent)
+        : QWidget(parent), host(host_), session(session_), title(title_) {
+        setObjectName("sessionPane");
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        header = new QWidget(this);
+        header->setObjectName("paneHeader");
+        header->setFixedHeight(26);
+        auto *row = new QHBoxLayout(header);
+        row->setContentsMargins(10, 0, 2, 0);
+        row->setSpacing(4);
+        headerLabel = new QLabel(header);
+        headerLabel->setTextFormat(Qt::RichText);
+        row->addWidget(headerLabel, 1);
+        auto *closeBtn = new QToolButton(header);
+        closeBtn->setObjectName("paneCloseButton");
+        closeBtn->setText(QStringLiteral("×"));
+        closeBtn->setToolTip("关闭此分屏（不结束会话）");
+        closeBtn->setFocusPolicy(Qt::NoFocus);
+        closeBtn->setFixedSize(26, 24);
+        row->addWidget(closeBtn);
+        header->hide(); // shown only while the tab is split
+        layout->addWidget(header);
+        term = new TerminalWidget(this);
+        layout->addWidget(term, 1);
+        setMinimumWidth(160);
+        setMinimumHeight(100);
+        // The close button is wired by MainWindow (it owns layout).
+        closeButton = closeBtn;
+        refreshHeader(true);
+    }
+    QToolButton *closeButton = nullptr;
+
+    void refreshHeader(bool flashOn) {
+        QColor color = statusColor(status, unread, flashOn);
+        headerLabel->setText(
+            QStringLiteral("<span style=\"color:%1\">●</span> %2")
+                .arg(color.name(), title.toHtmlEscaped()));
+    }
+    // Focus indication in split view: accent top border + darker
+    // header on the focused pane. Single-pane tabs show neither.
+    void setVisualState(bool split, bool focused) {
+        header->setVisible(split);
+        setStyleSheet(split && focused
+                          ? "#sessionPane { border-top: 2px solid #00a66a; }"
+                          : "#sessionPane { border-top: 2px solid transparent; }");
+        header->setStyleSheet(
+            focused ? "#paneHeader { background: #d6d9e0; "
+                      "border-bottom: 1px solid #c6c9d1; }"
+                      "#paneHeader QLabel { color: #1c1d22; font-weight: 600; }"
+                    : "");
+    }
+    // Dim note fed into the (blank) terminal while the session is
+    // not attached; the attach snapshot resets it away.
+    void showPlaceholder(const QString &note) {
+        term->resetTerminal();
+        term->feed(("\r\n  " + title + "\r\n  " + note + "\r\n").toUtf8());
+    }
+};
+
+// One center tab: one pane, or two panes in a splitter (side by
+// side or stacked). `page` is the QTabWidget page; its layout holds
+// either the single pane or `splitter`.
+struct TabPage {
+    QWidget *page = nullptr;
+    QSplitter *splitter = nullptr;
+    QVector<SessionPane *> panes;
+    int focused = 0;
+    Qt::Orientation orientation = Qt::Horizontal;
+};
+
 class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
@@ -467,25 +565,75 @@ public:
                         tree_->expand(sidebarModel_->index(r, 0));
                 });
 
-        terminal_ = new TerminalWidget(splitter_);
-        connect(terminal_, &TerminalWidget::inputBytes, this, [this](const QByteArray &data) {
-            if (currentHost_.isEmpty() || currentSession_.isEmpty()) return;
-            sendCommand({{"cmd", "input"}, {"host", currentHost_},
-                         {"session", currentSession_},
-                         {"data", QString::fromLatin1(data.toBase64())}});
-        });
-        connect(terminal_, &TerminalWidget::gridSizeChanged, this, [this](int cols, int rows) {
-            if (currentHost_.isEmpty() || currentSession_.isEmpty()) return;
-            sendCommand({{"cmd", "resize"}, {"host", currentHost_},
-                         {"session", currentSession_}, {"cols", cols}, {"rows", rows}});
-        });
+        // Center: session tabs (each tab one pane, or two split
+        // panes) over an empty state. Terminal font/auto-copy are
+        // window-level settings applied to every pane as created.
+        termFont_ = QFont("Cascadia Mono", 11);
+        autoCopy_ = QSettings().value("terminal/autoCopy", false).toBool();
+        centerStack_ = new QStackedWidget(splitter_);
+        auto *empty = new QLabel(
+            "未打开会话\n\n从左侧选择会话打开标签；右键会话可分屏打开。\n"
+            "Ctrl+Tab / Ctrl+Shift+Tab 切换标签，Ctrl+W 关闭标签，\n"
+            "Ctrl+Shift+\\ 向右分屏，Ctrl+Shift+- 向下分屏，"
+            "Ctrl+Shift+W 关闭分屏。",
+            centerStack_);
+        empty->setObjectName("emptyCenter");
+        empty->setAlignment(Qt::AlignCenter);
+        centerStack_->addWidget(empty);
+        tabs_ = new QTabWidget(centerStack_);
+        tabs_->setObjectName("sessionTabs");
+        tabs_->setDocumentMode(true);
+        tabs_->setTabsClosable(true);
+        tabs_->setMovable(true); // drag to reorder
+        tabs_->tabBar()->setExpanding(false);
+        tabs_->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+        tabs_->tabBar()->installEventFilter(this); // middle-click close
+        connect(tabs_, &QTabWidget::currentChanged, this,
+                [this](int index) { onTabChanged(index); });
+        connect(tabs_, &QTabWidget::tabCloseRequested, this,
+                [this](int index) { closeTab(index); });
+        connect(tabs_->tabBar(), &QTabBar::tabMoved, this,
+                [this](int from, int to) {
+                    if (from >= 0 && from < tabPages_.size() &&
+                        to >= 0 && to < tabPages_.size())
+                        tabPages_.move(from, to);
+                    saveLayout();
+                });
+        connect(tabs_->tabBar(), &QWidget::customContextMenuRequested,
+                this, [this](const QPoint &pos) { onTabContextMenu(pos); });
+        // Split buttons at the tab bar's right end.
+        auto *corner = new QWidget(tabs_);
+        auto *cornerRow = new QHBoxLayout(corner);
+        cornerRow->setContentsMargins(2, 0, 4, 0);
+        cornerRow->setSpacing(0);
+        auto addCorner = [this, corner, cornerRow](const char *icon,
+                                                   const QString &tip,
+                                                   Qt::Orientation orient) {
+            auto *btn = new QToolButton(corner);
+            btn->setObjectName("panelToolButton");
+            btn->setIcon(runnerIcon(icon));
+            btn->setIconSize(QSize(16, 16));
+            btn->setToolTip(tip);
+            btn->setFocusPolicy(Qt::NoFocus);
+            connect(btn, &QToolButton::clicked, this,
+                    [this, orient] { splitCurrentWithChooser(orient); });
+            cornerRow->addWidget(btn);
+        };
+        addCorner("split-right.svg", "向右分屏 (Ctrl+Shift+\\)",
+                  Qt::Horizontal);
+        addCorner("split-down.svg", "向下分屏 (Ctrl+Shift+-)",
+                  Qt::Vertical);
+        tabs_->setCornerWidget(corner, Qt::TopRightCorner);
+        centerStack_->addWidget(tabs_);
+        centerStack_->setCurrentIndex(0);
+        buildTabActions();
 
         rightPanel_ = buildRightPanel(splitter_);
         splitter_->setCollapsible(0, false);
         splitter_->setCollapsible(1, false);
         splitter_->setCollapsible(2, false);
         tree_->setMinimumWidth(180);
-        terminal_->setMinimumWidth(200);
+        centerStack_->setMinimumWidth(200);
         rightPanel_->setMinimumWidth(200);
         connect(splitter_, &QSplitter::splitterMoved, this, [this](int, int) {
             QList<int> sizes = splitter_->sizes();
@@ -501,6 +649,12 @@ public:
         resize(1340, 840);
         restoreLayout();
         buildTitleBar(splitter_);
+        // Restore open tabs/splits; panes attach (or get pruned)
+        // when each host's overview arrives. Must run after
+        // restoreLayout and before any saveLayout can overwrite
+        // the persisted layout (guarded by layoutRestored_).
+        restoreTabs();
+        layoutRestored_ = true;
 
         toast_ = new QLabel(this);
         toast_->setObjectName("toast");
@@ -513,12 +667,25 @@ public:
         connect(flash, &QTimer::timeout, this, [this] {
             flashOn_ = !flashOn_;
             sidebarModel_->setFlash(flashOn_);
+            // "starting" panes flash their tab icon/header dot too.
+            for (int i = 0; i < tabPages_.size(); ++i)
+                for (auto *pane : tabPages_[i]->panes)
+                    if (pane->status == "starting") {
+                        pane->refreshHeader(flashOn_);
+                        refreshTab(i);
+                        break;
+                    }
         });
         flash->start(600);
         buildTray();
     }
 
-    void applyTerminalFont(const QFont &font) { terminal_->setTerminalFont(font); }
+    void applyTerminalFont(const QFont &font) {
+        termFont_ = font;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                pane->term->setTerminalFont(font);
+    }
 
     void showToast(const QString &text) {
         toast_->setText(text);
@@ -574,16 +741,15 @@ public:
             syncSidebar();
             updateTitleContext();
             refreshDirectTable();
-            // Reconnected (route switch / drop): re-attach the
-            // session being viewed so its terminal resumes.
-            if (ev["state"].toString() == "connected" &&
-                host == currentHost_ && !currentSession_.isEmpty()) {
-                const ChatInfo *chat = findChat(host, currentSession_);
-                if (!chat || chat->status != "stopped")
-                    sendCommand({{"cmd", "openSession"}, {"host", host},
-                                 {"session", currentSession_},
-                                 {"cols", terminal_->cols()},
-                                 {"rows", terminal_->rows()}});
+            // Reconnected (route switch / drop): re-attach every
+            // open pane of this host so all tabs resume. Overview
+            // follows and prunes panes whose session is gone.
+            if (ev["state"].toString() == "connected") {
+                for (auto *tab : tabPages_)
+                    for (auto *pane : tab->panes)
+                        if (pane->host == host &&
+                            findChat(host, pane->session))
+                            attachPane(pane);
             }
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
                 pendingPinHost_.clear();
@@ -602,27 +768,47 @@ public:
             }
             presentNotifications(pending);
             syncSidebar();
+            if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+                pane->status = ev["status"].toString();
+                pane->unread = ev["unread"].toBool();
+                pane->refreshHeader(flashOn_);
+                refreshTab(tabIndexOfPane(pane));
+                // A resumed session attaches again.
+                if (pane->status != "stopped" && !pane->attached &&
+                    hostStates_.value(host) == "connected")
+                    attachPane(pane);
+            }
             if (host == currentHost_ && ev["session"].toString() == currentSession_) {
                 updateRightPanel();
                 updateTitleContext();
             }
         } else if (type == "snapshot") {
-            if (host == currentHost_ && ev["session"].toString() == currentSession_) {
+            if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 QByteArray data = QByteArray::fromBase64(ev["data"].toString().toLatin1());
                 int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
-                terminal_->resetTerminal();
-                terminal_->feed(data.left(data.size() - unfinished));
-                terminal_->setPrecedingChar(ev["precedingChar"].toString());
-                if (unfinished > 0) terminal_->feed(data.right(unfinished));
-                terminal_->setFocus();
-                maybeSendPendingShellCommand();
+                pane->term->resetTerminal();
+                pane->term->feed(data.left(data.size() - unfinished));
+                pane->term->setPrecedingChar(ev["precedingChar"].toString());
+                if (unfinished > 0) pane->term->feed(data.right(unfinished));
+                pane->attached = true;
+                // Only the focused pane grabs keyboard focus; a
+                // background tab attaching must not steal typing.
+                if (pane == focusedPane() && isVisible() && isActiveWindow())
+                    pane->term->setFocus();
+                maybeSendPendingShellCommand(pane);
             }
         } else if (type == "output") {
-            if (host == currentHost_ && ev["session"].toString() == currentSession_)
-                terminal_->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
+            if (SessionPane *pane = paneFor(host, ev["session"].toString()))
+                pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
         } else if (type == "closed") {
-            if (host == currentHost_ && ev["session"].toString() == currentSession_)
-                showToast("会话已停止（" + ev["reason"].toString() + "）");
+            if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+                pane->attached = false;
+                pane->status = "stopped";
+                pane->refreshHeader(flashOn_);
+                refreshTab(tabIndexOfPane(pane));
+                if (tabIndexOfPane(pane) == tabs_->currentIndex())
+                    showToast("会话已停止（" + ev["reason"].toString() + "）");
+            }
         } else if (type == "result") {
             QString tag = ev["tag"].toString();
             QJsonObject result = ev["result"].toObject();
@@ -636,7 +822,7 @@ public:
                 if (host == pendingRoleHost_ && !pendingRoleHandle_.isEmpty()) {
                     sendCommand({{"cmd", "createChat"}, {"host", host},
                                  {"role", pendingRoleHandle_},
-                                 {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                                 {"cols", newSessionCols()}, {"rows", newSessionRows()}});
                     pendingRoleHost_.clear(); pendingRoleHandle_.clear();
                 }
             } else if (tag == "folders") {
@@ -649,7 +835,7 @@ public:
                 !pendingRoleHandle_.isEmpty()) {
                 sendCommand({{"cmd", "createChat"}, {"host", host},
                              {"role", pendingRoleHandle_},
-                             {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                             {"cols", newSessionCols()}, {"rows", newSessionRows()}});
                 pendingRoleHost_.clear(); pendingRoleHandle_.clear();
                 return;
             }
@@ -691,13 +877,45 @@ protected:
             toast_->move((width() - toast_->width()) / 2,
                          height() - toast_->height() - 16);
     }
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        // Middle-click a session tab closes it (detach only).
+        if (tabs_ && watched == tabs_->tabBar() &&
+            event->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::MiddleButton) {
+                int index = tabs_->tabBar()->tabAt(me->pos());
+                if (index >= 0) {
+                    closeTab(index);
+                    return true;
+                }
+            }
+        }
+        // Clicking/tabbing into a split pane makes it the focused
+        // pane (right panel, title, sidebar selection follow).
+        if (event->type() == QEvent::FocusIn) {
+            if (SessionPane *pane = paneForTerminal(watched)) {
+                if (pane != focusedPane() ||
+                    tabIndexOfPane(pane) != tabs_->currentIndex())
+                    focusPane(pane, false);
+            }
+        }
+        return QMainWindow::eventFilter(watched, event);
+    }
 
 private:
     QSplitter *splitter_;
     QWidget *rightPanel_;
     QTreeView *tree_;
     SidebarModel *sidebarModel_;
-    TerminalWidget *terminal_;
+    // Center session tabs/splits. tabPages_ parallels tabs_ order
+    // (kept in sync on drag-reorder via QTabBar::tabMoved).
+    QStackedWidget *centerStack_ = nullptr;
+    QTabWidget *tabs_ = nullptr;
+    QVector<TabPage *> tabPages_;
+    QFont termFont_;
+    bool autoCopy_ = false;
+    bool layoutRestored_ = false; // saveLayout guard during startup
+    bool switchingTabs_ = false;  // reentrancy guard
     QWidget *titleBar_ = nullptr;
     QLabel *nodeContext_ = nullptr;
     QPushButton *maxButton_ = nullptr;
@@ -824,9 +1042,11 @@ private:
         // Currently open in the active window: no notification
         // (iOS clears unread on open). Minimized/background still
         // notifies, including for the open session.
-        bool viewing = chat.host == currentHost_ &&
-                       chat.session == currentSession_ && isVisible() &&
-                       isActiveWindow() && !isMinimized();
+        // Visible = its pane is in the active tab (either split
+        // half counts) of the active window.
+        SessionPane *pane = paneFor(chat.host, chat.session);
+        bool viewing = pane && tabIndexOfPane(pane) == tabs_->currentIndex() &&
+                       isVisible() && isActiveWindow() && !isMinimized();
         notify_logic::Kind kind = notifyTracker_.observe(
             chat.host.toStdString(), chat.session.toStdString(),
             {chat.status.toStdString(), chat.unread}, viewing);
@@ -1205,8 +1425,8 @@ private:
         connect(resumeButton_, &QPushButton::clicked, this, [this] {
             sendCommand({{"cmd", "resumeSession"}, {"host", currentHost_},
                          {"session", currentSession_},
-                         {"cols", terminal_->cols()},
-                         {"rows", terminal_->rows()}});
+                         {"cols", newSessionCols()},
+                         {"rows", newSessionRows()}});
         });
         changesLayout->addWidget(resumeButton_);
         rightTabs_->addTab(changesPage, runnerIcon("git-compare.svg"),
@@ -1631,7 +1851,9 @@ private:
     }
 
     void saveLayout() {
+        if (!layoutRestored_) return; // startup: don't clobber tabs
         QSettings settings;
+        settings.setValue("tabs/layout", tabsLayoutJson());
         settings.setValue("window/geometry", saveGeometry());
         settings.setValue("window/leftVisible", !tree_->isHidden());
         settings.setValue("window/rightVisible", !rightPanel_->isHidden());
@@ -1732,24 +1954,27 @@ private:
         tForm->setContentsMargins(20, 16, 20, 16);
         auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
-        termFamily->setCurrentFont(QFont(settings.value("font/termFamily", terminal_->terminalFont().family()).toString()));
+        termFamily->setCurrentFont(QFont(settings.value("font/termFamily", termFont_.family()).toString()));
         auto *termSize = new QSpinBox(termPage);
         termSize->setRange(8, 28);
-        termSize->setValue(settings.value("font/termSize", terminal_->terminalFont().pointSize()).toInt());
+        termSize->setValue(settings.value("font/termSize", termFont_.pointSize()).toInt());
         tForm->addRow("终端字体", termFamily);
         tForm->addRow("终端字号", termSize);
         // Auto-copy on selection release (instant save).
         auto *autoCopyCheck = new QCheckBox(
             "选中文本后自动复制", termPage);
-        autoCopyCheck->setChecked(terminal_->autoCopy());
+        autoCopyCheck->setChecked(autoCopy_);
         connect(autoCopyCheck, &QCheckBox::toggled, this, [this](bool on) {
-            terminal_->setAutoCopy(on);
+            autoCopy_ = on;
+            for (auto *tab : tabPages_)
+                for (auto *pane : tab->panes)
+                    pane->term->setAutoCopy(on);
             QSettings s;
             s.setValue("terminal/autoCopy", on);
             s.sync();
         });
         tForm->addRow(autoCopyCheck);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。", termPage);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。标签：Ctrl+Tab/Ctrl+Shift+Tab 切换，Ctrl+W 关闭；分屏：Ctrl+Shift+\\ 向右、Ctrl+Shift+- 向下、Ctrl+Shift+W 关闭分屏、Ctrl+Shift+[/] 切换分屏焦点。", termPage);
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);
@@ -2072,7 +2297,7 @@ private:
         settings.setValue("font/termFamily", termFont.family());
         settings.setValue("font/termSize", termFont.pointSize());
         QApplication::setFont(uiFont);
-        terminal_->setTerminalFont(termFont);
+        applyTerminalFont(termFont);
 
         auto cell = [](QTableWidget *t, int r, int c) {
             auto *item = t->item(r, c);
@@ -2098,7 +2323,7 @@ private:
                               cell(termTable, r, 2)});
         }
         saveCustomTerminals(terminals);
-        terminal_->setFocus();
+        if (SessionPane *pane = focusedPane()) pane->term->setFocus();
     }
 
     void onNodes(const QJsonObject &ev) {
@@ -2175,6 +2400,9 @@ private:
         notifyTracker_.retainOnly(host.toStdString(), present);
         chatsByHost_[host] = chats;
         presentNotifications(pending);
+        // Update/prune/attach this host's panes (restored tabs
+        // validate here; archived sessions lose their pane).
+        syncPanesWithOverview(host, chats);
         syncSidebar();
         if (host == currentHost_) { updateRightPanel(); updateTitleContext(); }
         if (host == pendingOpenHost_) {
@@ -2305,7 +2533,7 @@ private:
         if (!ensureConnected(host)) return;
         QJsonObject cmd{{"cmd", "createChat"}, {"host", host},
                         {"runtime", runtime},
-                        {"cols", terminal_->cols()}, {"rows", terminal_->rows()}};
+                        {"cols", newSessionCols()}, {"rows", newSessionRows()}};
         for (auto it = extra.begin(); it != extra.end(); ++it) cmd[it.key()] = it.value();
         sendCommand(cmd);
     }
@@ -2342,20 +2570,21 @@ private:
         pendingShellCommand_ = command;
         pendingShellSession_.clear();
         sendCommand({{"cmd", "createShell"}, {"host", host},
-                     {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                     {"cols", newSessionCols()}, {"rows", newSessionRows()}});
     }
 
-    void maybeSendPendingShellCommand() {
-        if (pendingShellCommand_.isEmpty()) return;
+    void maybeSendPendingShellCommand(SessionPane *pane) {
+        if (pendingShellCommand_.isEmpty() || !pane) return;
         if (!pendingShellSession_.isEmpty() &&
-            pendingShellSession_ != currentSession_) return;
+            pendingShellSession_ != pane->session) return;
         QString command = pendingShellCommand_;
         pendingShellCommand_.clear();
         pendingShellSession_.clear();
-        QTimer::singleShot(300, this, [this, command] {
+        QString host = pane->host, session = pane->session;
+        QTimer::singleShot(300, this, [host, session, command] {
             QByteArray data = (command + "\r").toUtf8();
-            sendCommand({{"cmd", "input"}, {"host", currentHost_},
-                         {"session", currentSession_},
+            sendCommand({{"cmd", "input"}, {"host", host},
+                         {"session", session},
                          {"data", QString::fromLatin1(data.toBase64())}});
         });
     }
@@ -2380,25 +2609,617 @@ private:
         if (chat) openChat(*chat);
     }
 
-    void openChat(const ChatInfo &chat) {
-        if (!currentHost_.isEmpty() && currentSession_ != chat.session)
-            sendCommand({{"cmd", "closeSession"}, {"host", currentHost_},
-                         {"session", currentSession_}});
-        currentHost_ = chat.host;
-        currentSession_ = chat.session;
-        if (!pendingShellCommand_.isEmpty())
-            pendingShellSession_ = chat.session;
-        terminal_->resetTerminal();
+    // ---- session tabs & split view ----
+    // Each tab holds one pane, or two in a splitter. All panes stay
+    // attached (background tabs keep receiving output); closing a
+    // tab/pane only detaches. Layout persists in QSettings
+    // (tabs/layout) and restores on startup; panes whose session
+    // vanished are pruned when their host's overview arrives.
+    // Shortcuts: Ctrl+Tab/Ctrl+Shift+Tab cycle, Ctrl+W close tab,
+    // Ctrl+Shift+\ split right, Ctrl+Shift+- split down (both open
+    // a session chooser), Ctrl+Shift+W close focused pane,
+    // Ctrl+Shift+[ / ] focus previous/next pane.
+    void buildTabActions() {
+        auto add = [this](const char *seq, const QString &tip,
+                          std::function<void()> fn) {
+            auto *action = new QAction(tip, this);
+            action->setShortcut(QKeySequence(QLatin1String(seq)));
+            connect(action, &QAction::triggered, this, fn);
+            addAction(action);
+        };
+        add("Ctrl+Tab", "下一个标签", [this] { cycleTab(1); });
+        add("Ctrl+Shift+Tab", "上一个标签", [this] { cycleTab(-1); });
+        add("Ctrl+W", "关闭标签", [this] {
+            if (tabs_->currentIndex() >= 0) closeTab(tabs_->currentIndex());
+        });
+        add("Ctrl+Shift+\\", "向右分屏",
+            [this] { splitCurrentWithChooser(Qt::Horizontal); });
+        add("Ctrl+Shift+-", "向下分屏",
+            [this] { splitCurrentWithChooser(Qt::Vertical); });
+        add("Ctrl+Shift+W", "关闭分屏", [this] {
+            if (SessionPane *pane = focusedPane()) closePane(pane);
+        });
+        add("Ctrl+Shift+[", "上一个分屏", [this] { cyclePane(-1); });
+        add("Ctrl+Shift+]", "下一个分屏", [this] { cyclePane(1); });
+    }
+
+    SessionPane *paneFor(const QString &host, const QString &session) {
+        if (host.isEmpty() || session.isEmpty()) return nullptr;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->host == host && pane->session == session)
+                    return pane;
+        return nullptr;
+    }
+    SessionPane *paneForTerminal(QObject *obj) {
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->term == obj) return pane;
+        return nullptr;
+    }
+    int tabIndexOfPane(SessionPane *pane) {
+        for (int i = 0; i < tabPages_.size(); ++i)
+            if (tabPages_[i]->panes.contains(pane)) return i;
+        return -1;
+    }
+    TabPage *activeTab() {
+        int i = tabs_ ? tabs_->currentIndex() : -1;
+        return i >= 0 && i < tabPages_.size() ? tabPages_[i] : nullptr;
+    }
+    SessionPane *focusedPane() {
+        TabPage *tab = activeTab();
+        if (!tab || tab->panes.isEmpty()) return nullptr;
+        return tab->panes.value(qBound(0, tab->focused,
+                                       int(tab->panes.size()) - 1));
+    }
+    int newSessionCols() {
+        SessionPane *pane = focusedPane();
+        return pane ? pane->term->cols() : 80;
+    }
+    int newSessionRows() {
+        SessionPane *pane = focusedPane();
+        return pane ? pane->term->rows() : 24;
+    }
+
+    SessionPane *makePane(const QString &host, const QString &session,
+                          const QString &title) {
+        auto *pane = new SessionPane(host, session, title, this);
+        pane->term->setTerminalFont(termFont_);
+        pane->term->setAutoCopy(autoCopy_);
+        pane->term->installEventFilter(this);
+        connect(pane->closeButton, &QToolButton::clicked, this,
+                [this, pane] { closePane(pane); });
+        connect(pane->term, &TerminalWidget::inputBytes, this,
+                [pane](const QByteArray &data) {
+                    sendCommand({{"cmd", "input"}, {"host", pane->host},
+                                 {"session", pane->session},
+                                 {"data", QString::fromLatin1(data.toBase64())}});
+                });
+        connect(pane->term, &TerminalWidget::gridSizeChanged, this,
+                [this, pane](int cols, int rows) {
+                    // Hidden tabs report stale/tiny grids; the
+                    // viewport is re-sent when the tab activates.
+                    if (!pane->attached ||
+                        tabIndexOfPane(pane) != tabs_->currentIndex())
+                        return;
+                    sendCommand({{"cmd", "resize"}, {"host", pane->host},
+                                 {"session", pane->session},
+                                 {"cols", cols}, {"rows", rows}});
+                });
+        return pane;
+    }
+
+    void attachPane(SessionPane *pane) {
+        const ChatInfo *chat = findChat(pane->host, pane->session);
+        if (chat) {
+            pane->status = chat->status;
+            pane->unread = chat->unread;
+            pane->isShell = chat->isShell();
+            pane->title = chat->title;
+        }
+        if (pane->status == "stopped") {
+            pane->attached = false;
+            return;
+        }
+        // Even if the host channel is not up yet, the hostState
+        // "connected" handler re-attaches; send now for the common
+        // already-connected case.
+        sendCommand({{"cmd", "openSession"}, {"host", pane->host},
+                     {"session", pane->session},
+                     {"cols", pane->term->cols()},
+                     {"rows", pane->term->rows()}});
+        pane->attached = true;
+    }
+    void detachPane(SessionPane *pane) {
+        if (!pane->attached) return;
+        pane->attached = false;
+        sendCommand({{"cmd", "closeSession"}, {"host", pane->host},
+                     {"session", pane->session}});
+    }
+
+    // (Re)build a tab page's layout from its panes: single pane
+    // directly, two panes in a splitter. Pane widgets are
+    // reparented, terminal state survives split/unsplit/move.
+    void rebuildTabPage(TabPage *tab, const QList<int> &sizes = {}) {
+        auto *layout = static_cast<QVBoxLayout *>(tab->page->layout());
+        if (!layout) {
+            layout = new QVBoxLayout(tab->page);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setSpacing(0);
+        }
+        for (auto *pane : tab->panes) {
+            pane->setParent(tab->page);
+            pane->show();
+        }
+        if (tab->splitter) {
+            tab->splitter->hide();
+            tab->splitter->deleteLater();
+            tab->splitter = nullptr;
+        }
+        while (layout->count() > 0) layout->takeAt(0);
+        if (tab->panes.size() == 2) {
+            tab->splitter = new QSplitter(tab->orientation, tab->page);
+            tab->splitter->setHandleWidth(1);
+            tab->splitter->setChildrenCollapsible(false);
+            for (auto *pane : tab->panes) tab->splitter->addWidget(pane);
+            tab->splitter->setStretchFactor(0, 1);
+            tab->splitter->setStretchFactor(1, 1);
+            if (sizes.size() == 2 && sizes[0] > 0 && sizes[1] > 0)
+                tab->splitter->setSizes(sizes);
+            connect(tab->splitter, &QSplitter::splitterMoved, this,
+                    [this](int, int) { saveLayout(); });
+            layout->addWidget(tab->splitter);
+        } else if (!tab->panes.isEmpty()) {
+            layout->addWidget(tab->panes.first());
+        }
+        refreshTab(tabPages_.indexOf(tab));
+    }
+
+    void refreshTab(int index) {
+        if (index < 0 || index >= tabPages_.size()) return;
+        TabPage *tab = tabPages_[index];
+        if (tab->panes.isEmpty()) return;
+        QStringList titles;
+        QStringList tips;
+        SessionPane *worst = tab->panes.first();
+        for (auto *pane : tab->panes) {
+            titles.append(pane->title);
+            QString hostName = hostNames_.value(pane->host);
+            tips.append((hostName.isEmpty() ? QString() : hostName + " · ") +
+                        pane->title + "（" + pane->status + "）");
+            if (tabs_logic::statusPriority(pane->status.toStdString(),
+                                           pane->unread) >
+                tabs_logic::statusPriority(worst->status.toStdString(),
+                                           worst->unread))
+                worst = pane;
+            pane->refreshHeader(flashOn_);
+            pane->setVisualState(tab->panes.size() == 2,
+                                 tab->panes.indexOf(pane) == tab->focused);
+        }
+        tabs_->setTabText(index, titles.join(" | "));
+        tabs_->setTabToolTip(index, tips.join("\n"));
+        tabs_->setTabIcon(index,
+            QIcon(tintedPixmap(worst->isShell ? "terminal.svg" : "bot.svg",
+                               statusColor(worst->status, worst->unread,
+                                           flashOn_))));
+    }
+    void refreshAllTabs() {
+        for (int i = 0; i < tabPages_.size(); ++i) refreshTab(i);
+    }
+
+    TabPage *addTab(SessionPane *pane) {
+        auto *tab = new TabPage;
+        tab->page = new QWidget(tabs_);
+        tab->panes.append(pane);
+        tabPages_.append(tab);
+        rebuildTabPage(tab);
+        tabs_->addTab(tab->page, pane->title);
+        refreshTab(int(tabPages_.size()) - 1);
+        centerStack_->setCurrentWidget(tabs_);
+        return tab;
+    }
+
+    // Make `pane` the focused pane of its tab (activating the tab),
+    // and sync current session / right panel / title / sidebar.
+    void focusPane(SessionPane *pane, bool grabFocus) {
+        int index = tabIndexOfPane(pane);
+        if (index < 0) return;
+        TabPage *tab = tabPages_[index];
+        tab->focused = int(tab->panes.indexOf(pane));
+        if (tabs_->currentIndex() != index) {
+            switchingTabs_ = true;
+            tabs_->setCurrentIndex(index);
+            switchingTabs_ = false;
+        }
+        centerStack_->setCurrentWidget(tabs_);
+        currentHost_ = pane->host;
+        currentSession_ = pane->session;
+        refreshTab(index);
         updateRightPanel();
         updateTitleContext();
+        QModelIndex idx = sidebarModel_->indexForSession(pane->host,
+                                                         pane->session);
+        if (idx.isValid() && tree_->currentIndex() != idx)
+            tree_->setCurrentIndex(idx);
+        // Visible panes may have resized while hidden: re-send
+        // their viewports once layout settles.
+        QTimer::singleShot(0, this, [this, index] {
+            if (index != tabs_->currentIndex() ||
+                index >= tabPages_.size())
+                return;
+            for (auto *p : tabPages_[index]->panes)
+                if (p->attached)
+                    sendCommand({{"cmd", "resize"}, {"host", p->host},
+                                 {"session", p->session},
+                                 {"cols", p->term->cols()},
+                                 {"rows", p->term->rows()}});
+        });
+        if (grabFocus) pane->term->setFocus();
+        saveLayout();
+    }
+
+    void onTabChanged(int index) {
+        if (switchingTabs_ || index < 0 || index >= tabPages_.size())
+            return;
+        TabPage *tab = tabPages_[index];
+        if (!tab->panes.isEmpty())
+            focusPane(tab->panes.value(
+                          qBound(0, tab->focused,
+                                 int(tab->panes.size()) - 1)),
+                      true);
+    }
+
+    void cycleTab(int direction) {
+        int next = tabs_logic::cycleIndex(tabs_->currentIndex(),
+                                          int(tabPages_.size()), direction);
+        if (next >= 0) tabs_->setCurrentIndex(next);
+    }
+    void cyclePane(int direction) {
+        TabPage *tab = activeTab();
+        if (!tab || tab->panes.size() < 2) return;
+        int next = tabs_logic::cycleIndex(tab->focused,
+                                          int(tab->panes.size()), direction);
+        focusPane(tab->panes[next], true);
+    }
+
+    // Sidebar / tray / notification entry: open a tab for the
+    // session, or focus its existing pane.
+    void openChat(const ChatInfo &chat) {
+        if (!pendingShellCommand_.isEmpty())
+            pendingShellSession_ = chat.session;
+        if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+            pane->title = chat.title;
+            pane->status = chat.status;
+            if (!pane->attached && chat.status != "stopped")
+                attachPane(pane);
+            focusPane(pane, true);
+            if (chat.status == "stopped")
+                showToast("会话已停止，可在右侧 Changes 恢复");
+            return;
+        }
+        if (int(tabPages_.size()) >= tabs_logic::kMaxTabs) {
+            showToast(QString("标签已达上限 %1，先关闭一些标签")
+                          .arg(tabs_logic::kMaxTabs));
+            return;
+        }
+        SessionPane *pane = makePane(chat.host, chat.session, chat.title);
+        pane->status = chat.status;
+        pane->unread = chat.unread;
+        pane->isShell = chat.isShell();
+        addTab(pane);
         if (chat.status == "stopped") {
+            pane->showPlaceholder("会话已停止，可在右侧 Changes 恢复。");
+            focusPane(pane, true);
             showToast("会话已停止，可在右侧 Changes 恢复");
             return;
         }
-        sendCommand({{"cmd", "openSession"}, {"host", chat.host},
-                     {"session", chat.session},
-                     {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
-        terminal_->setFocus();
+        attachPane(pane);
+        focusPane(pane, true);
+    }
+
+    // Open `chat` as the second pane of the active tab (or move its
+    // existing pane there). Already-split tab: the unfocused pane
+    // is detached and replaced (its session keeps running).
+    void openInSplit(const ChatInfo &chat, Qt::Orientation orientation) {
+        TabPage *tab = activeTab();
+        if (!tab) { openChat(chat); return; }
+        if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+            if (tabIndexOfPane(pane) == tabs_->currentIndex()) {
+                focusPane(pane, true);
+                return;
+            }
+            // Move the pane out of its old tab into this split.
+            removePaneFromTab(pane, false);
+            insertPaneIntoSplit(tab, pane, orientation);
+            focusPane(pane, true);
+            return;
+        }
+        SessionPane *pane = makePane(chat.host, chat.session, chat.title);
+        pane->status = chat.status;
+        pane->unread = chat.unread;
+        pane->isShell = chat.isShell();
+        insertPaneIntoSplit(tab, pane, orientation);
+        if (chat.status == "stopped")
+            pane->showPlaceholder("会话已停止，可在右侧 Changes 恢复。");
+        else
+            attachPane(pane);
+        focusPane(pane, true);
+    }
+
+    void insertPaneIntoSplit(TabPage *tab, SessionPane *pane,
+                             Qt::Orientation orientation) {
+        if (tab->panes.size() >= 2) {
+            SessionPane *victim = tab->panes[1 - tab->focused];
+            detachPane(victim);
+            tab->panes.removeOne(victim);
+            victim->deleteLater();
+            showToast("已替换未聚焦分屏（原会话仍在运行，可从侧栏重开）");
+        }
+        tab->orientation = orientation;
+        tab->panes.append(pane);
+        tab->focused = int(tab->panes.size()) - 1;
+        rebuildTabPage(tab);
+    }
+
+    // Detach `pane` from its tab without deleting it (move), or
+    // with detach+delete handled by closePane. Empty tabs vanish;
+    // a split left with one pane unsplits.
+    void removePaneFromTab(SessionPane *pane, bool deletePane) {
+        int index = tabIndexOfPane(pane);
+        if (index < 0) return;
+        TabPage *tab = tabPages_[index];
+        bool wasActive = index == tabs_->currentIndex();
+        // Keyboard focus follows to the surviving pane only if it
+        // was inside the removed one (Ctrl+W must not strand it,
+        // background pruning must not steal it).
+        QWidget *focus = QApplication::focusWidget();
+        bool hadFocus = focus && pane->isAncestorOf(focus);
+        tab->panes.removeOne(pane);
+        if (deletePane) pane->deleteLater();
+        if (tab->panes.isEmpty()) {
+            int neighbor = tabs_logic::neighborAfterClose(
+                index, int(tabPages_.size()));
+            tabPages_.removeAt(index);
+            tabs_->removeTab(index);
+            tab->page->deleteLater();
+            delete tab;
+            if (tabPages_.isEmpty()) {
+                currentHost_.clear();
+                currentSession_.clear();
+                centerStack_->setCurrentIndex(0);
+                updateRightPanel();
+                updateTitleContext();
+            } else if (wasActive && neighbor >= 0) {
+                // removeTab may already have switched; focusPane
+                // re-syncs current session either way.
+                TabPage *next = tabPages_[qMin(neighbor,
+                                               int(tabPages_.size()) - 1)];
+                focusPane(next->panes.value(
+                              qBound(0, next->focused,
+                                     int(next->panes.size()) - 1)),
+                          hadFocus);
+            }
+        } else {
+            tab->focused = qBound(0, tab->focused,
+                                  int(tab->panes.size()) - 1);
+            rebuildTabPage(tab);
+            if (wasActive)
+                focusPane(tab->panes[tab->focused], hadFocus);
+        }
+        saveLayout();
+    }
+
+    void closePane(SessionPane *pane) {
+        if (!pane) return;
+        detachPane(pane); // detach only; session keeps running
+        removePaneFromTab(pane, true);
+    }
+
+    void closeTab(int index) {
+        if (index < 0 || index >= tabPages_.size()) return;
+        // Copy: closePane mutates tabPages_ and may delete the tab.
+        QVector<SessionPane *> panes = tabPages_[index]->panes;
+        for (auto *pane : panes) closePane(pane);
+    }
+
+    void unsplitTab(int index) {
+        if (index < 0 || index >= tabPages_.size()) return;
+        TabPage *tab = tabPages_[index];
+        if (tab->panes.size() < 2) return;
+        closePane(tab->panes[1 - tab->focused]);
+    }
+
+    // Session chooser for split buttons/shortcuts: every known
+    // session except those already in the active tab; sessions open
+    // in other tabs are moved into the split.
+    void splitCurrentWithChooser(Qt::Orientation orientation) {
+        if (!activeTab()) {
+            showToast("先从左侧打开一个会话，再分屏");
+            return;
+        }
+        QMenu menu(this);
+        bool any = false;
+        for (auto it = chatsByHost_.begin(); it != chatsByHost_.end(); ++it) {
+            QVector<ChatInfo> chats = it.value();
+            std::stable_partition(chats.begin(), chats.end(),
+                                  [](const ChatInfo &c) { return !c.isShell(); });
+            bool headerAdded = false;
+            for (const auto &chat : chats) {
+                SessionPane *existing = paneFor(chat.host, chat.session);
+                if (existing &&
+                    tabIndexOfPane(existing) == tabs_->currentIndex())
+                    continue;
+                if (!headerAdded) {
+                    QAction *header = menu.addAction(
+                        hostNames_.value(chat.host));
+                    header->setEnabled(false);
+                    headerAdded = true;
+                }
+                QString label = chat.title +
+                    (existing ? "（移入分屏）" : "") +
+                    (chat.status == "stopped" ? "（已停止）" : "");
+                menu.addAction(
+                    QIcon(tintedPixmap(chat.isShell() ? "terminal.svg"
+                                                      : "bot.svg",
+                                       statusColor(chat.status, chat.unread,
+                                                   flashOn_))),
+                    label, this, [this, chat, orientation] {
+                        openInSplit(chat, orientation);
+                    });
+                any = true;
+            }
+        }
+        if (!any) {
+            QAction *none = menu.addAction("无其他会话（先在侧栏新建）");
+            none->setEnabled(false);
+        }
+        QPoint pos = tabs_->tabBar()->mapToGlobal(
+            QPoint(qMax(0, tabs_->tabBar()->width() - 220),
+                   tabs_->tabBar()->height()));
+        menu.exec(pos);
+    }
+
+    void onTabContextMenu(const QPoint &pos) {
+        int index = tabs_->tabBar()->tabAt(pos);
+        if (index < 0 || index >= tabPages_.size()) return;
+        tabs_->setCurrentIndex(index);
+        QMenu menu(this);
+        menu.addAction("向右分屏…", this,
+                       [this] { splitCurrentWithChooser(Qt::Horizontal); });
+        menu.addAction("向下分屏…", this,
+                       [this] { splitCurrentWithChooser(Qt::Vertical); });
+        if (tabPages_[index]->panes.size() == 2)
+            menu.addAction("取消分屏（保留聚焦分屏）", this,
+                           [this, index] { unsplitTab(index); });
+        menu.addSeparator();
+        menu.addAction("关闭标签 (Ctrl+W)", this,
+                       [this, index] { closeTab(index); });
+        if (tabPages_.size() > 1)
+            menu.addAction("关闭其他标签", this, [this, index] {
+                for (int i = int(tabPages_.size()) - 1; i >= 0; --i)
+                    if (i != index) closeTab(i);
+            });
+        menu.exec(tabs_->tabBar()->mapToGlobal(pos));
+    }
+
+    // Overview is authoritative for a host: update its panes'
+    // title/status, attach resumed/unattached ones, and prune
+    // panes whose session no longer exists (archived elsewhere, or
+    // a restored tab for a deleted session).
+    void syncPanesWithOverview(const QString &host,
+                               const QVector<ChatInfo> &chats) {
+        QVector<SessionPane *> mine;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->host == host) mine.append(pane);
+        for (auto *pane : mine) {
+            const ChatInfo *chat = nullptr;
+            for (const auto &c : chats)
+                if (c.session == pane->session) { chat = &c; break; }
+            if (!chat) {
+                closePane(pane);
+                continue;
+            }
+            pane->title = chat->title;
+            pane->status = chat->status;
+            pane->unread = chat->unread;
+            pane->isShell = chat->isShell();
+            if (chat->status != "stopped" && !pane->attached)
+                attachPane(pane);
+            if (chat->status == "stopped") pane->attached = false;
+        }
+        refreshAllTabs();
+    }
+
+    QString tabsLayoutJson() {
+        QJsonArray tabs;
+        for (auto *tab : tabPages_) {
+            QJsonArray panes;
+            for (auto *pane : tab->panes)
+                panes.append(QJsonObject{{"host", pane->host},
+                                         {"session", pane->session},
+                                         {"title", pane->title}});
+            QJsonObject entry{{"vertical",
+                               tab->orientation == Qt::Vertical},
+                              {"focused", tab->focused},
+                              {"panes", panes}};
+            if (tab->splitter) {
+                QJsonArray sizes;
+                for (int s : tab->splitter->sizes()) sizes.append(s);
+                entry["sizes"] = sizes;
+            }
+            tabs.append(entry);
+        }
+        QJsonObject root{{"version", 1},
+                         {"active", tabs_ ? tabs_->currentIndex() : -1},
+                         {"tabs", tabs}};
+        return QString::fromUtf8(
+            QJsonDocument(root).toJson(QJsonDocument::Compact));
+    }
+
+    void restoreTabs() {
+        QJsonObject root = QJsonDocument::fromJson(
+            QSettings().value("tabs/layout").toString().toUtf8()).object();
+        std::vector<tabs_logic::TabLayout> wanted;
+        QVector<QList<int>> wantedSizes;
+        for (const auto &v : root["tabs"].toArray()) {
+            QJsonObject entry = v.toObject();
+            tabs_logic::TabLayout layout;
+            layout.vertical = entry["vertical"].toBool();
+            layout.focused = entry["focused"].toInt();
+            for (const auto &p : entry["panes"].toArray()) {
+                QJsonObject pane = p.toObject();
+                layout.panes.push_back(
+                    {pane["host"].toString().toStdString(),
+                     pane["session"].toString().toStdString()});
+            }
+            wanted.push_back(layout);
+            QList<int> sizes;
+            for (const auto &s : entry["sizes"].toArray())
+                sizes.append(s.toInt());
+            wantedSizes.append(sizes);
+        }
+        // Titles are cosmetic until the overview lands; keep the
+        // persisted ones by (host, session).
+        QMap<QString, QString> titles;
+        for (const auto &v : root["tabs"].toArray())
+            for (const auto &p : v.toObject()["panes"].toArray()) {
+                QJsonObject pane = p.toObject();
+                titles[pane["host"].toString() + "|" +
+                       pane["session"].toString()] =
+                    pane["title"].toString();
+            }
+        auto clean = tabs_logic::sanitize(wanted);
+        for (int i = 0; i < int(clean.size()); ++i) {
+            TabPage *tab = nullptr;
+            for (const auto &ref : clean[i].panes) {
+                QString host = QString::fromStdString(ref.host);
+                QString session = QString::fromStdString(ref.session);
+                QString title = titles.value(host + "|" + session);
+                if (title.isEmpty()) title = session.left(8);
+                SessionPane *pane = makePane(host, session, title);
+                pane->showPlaceholder("正在恢复会话…（节点离线时保持等待）");
+                if (!tab) {
+                    tab = addTab(pane);
+                } else {
+                    tab->panes.append(pane);
+                }
+            }
+            if (!tab) continue;
+            tab->orientation = clean[i].vertical ? Qt::Vertical
+                                                 : Qt::Horizontal;
+            tab->focused = clean[i].focused;
+            rebuildTabPage(tab, wantedSizes.value(i));
+        }
+        if (tabPages_.isEmpty()) return;
+        int active = tabs_logic::clampIndex(root["active"].toInt(),
+                                            int(tabPages_.size()));
+        TabPage *tab = tabPages_[active];
+        // layoutRestored_ is still false: focusPane's saveLayout
+        // is a no-op here, so restore never rewrites itself.
+        focusPane(tab->panes.value(qBound(0, tab->focused,
+                                          int(tab->panes.size()) - 1)),
+                  false);
     }
 
     void promptPin(const QString &host, const QString &message) {
@@ -2431,11 +3252,19 @@ private:
             if (!found) return;
             ChatInfo chat = *found;
             menu.addAction("打开", this, [this, chat] { openChat(chat); });
+            menu.addAction(runnerIcon("split-right.svg"),
+                           "在右侧分屏打开", this, [this, chat] {
+                               openInSplit(chat, Qt::Horizontal);
+                           });
+            menu.addAction(runnerIcon("split-down.svg"),
+                           "在下方分屏打开", this, [this, chat] {
+                               openInSplit(chat, Qt::Vertical);
+                           });
             if (chat.status == "stopped")
                 menu.addAction(runnerIcon("play.svg"), "恢复会话", this, [this, chat] {
                     sendCommand({{"cmd", "resumeSession"}, {"host", chat.host},
                                  {"session", chat.session},
-                                 {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                                 {"cols", newSessionCols()}, {"rows", newSessionRows()}});
                 });
             menu.addAction(runnerIcon("pencil.svg"), "重命名…", this, [this, chat] {
                 bool ok = false;

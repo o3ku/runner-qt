@@ -6,6 +6,8 @@
     <file alias="panel-left-hidden.svg">icons/panel-left-hidden.svg</file>
     <file alias="panel-right-open.svg">icons/panel-right-open.svg</file>
     <file alias="panel-right-hidden.svg">icons/panel-right-hidden.svg</file>
+    <file alias="split-right.svg">icons/split-right.svg</file>
+    <file alias="split-down.svg">icons/split-down.svg</file>
     <file alias="settings.svg">icons/settings.svg</file>
     <file alias="refresh-cw.svg">icons/refresh-cw.svg</file>
     <file alias="plus.svg">icons/plus.svg</file>

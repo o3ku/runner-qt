@@ -63,6 +63,11 @@ add_executable(panel-layout-test tests/panel_layout_test.cpp)
 target_include_directories(panel-layout-test PRIVATE app)
 add_test(NAME panel-layout COMMAND panel-layout-test)
 
+# Pure-logic test for tab/split layout math (no Qt needed).
+add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
+target_include_directories(tabs-logic-test PRIVATE app)
+add_test(NAME tabs-logic COMMAND tabs-logic-test)
+
 # Pure-logic test for notification transition detection (no Qt needed).
 add_executable(notify-logic-test tests/notify_logic_test.cpp)
 target_include_directories(notify-logic-test PRIVATE app)

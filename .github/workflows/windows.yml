@@ -67,6 +67,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
+          .\build\tabs-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "tabs-logic-test failed" }
           .\build\changes-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "changes-logic-test failed" }
           .\build\url-detect-test.exe
