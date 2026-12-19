@@ -3,12 +3,17 @@
 // exchanges JSON with it. Frameless chrome via FramelessWin.h.
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileInfo>
+#include <QFileSystemModel>
 #include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
+#include <QHostAddress>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -21,18 +26,26 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QNetworkInterface>
 #include <QPainter>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QSyntaxHighlighter>
+#include <QSysInfo>
 #include <QSystemTrayIcon>
 #include <QTabWidget>
+#include <QTextCursor>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QTimer>
@@ -47,6 +60,7 @@
 
 #include "FramelessWin.h"
 #include "runner_qt_core.h"
+#include "changes_logic.h"
 #include "notify_logic.h"
 #include "panel_layout.h"
 #include "terminal.h"
@@ -85,6 +99,20 @@ QTreeView#sidebar::branch { background: #e2e4e9; }
 #filesTree { border: none; outline: none; }
 #filesTree::item { padding: 3px 4px; }
 #filesTree::item:selected { background: #d6d9e0; color: #1c1d22; }
+QTreeView#localFilesTree { background: #f8f8fa; border: none; outline: none;
+              selection-background-color: #d6d9e0; selection-color: #1c1d22; }
+QTreeView#localFilesTree::branch:closed:has-children {
+              image: url(:/icons/chevron-right.svg); }
+QTreeView#localFilesTree::branch:open:has-children {
+              image: url(:/icons/chevron-down.svg); }
+#changesList { background: #f8f8fa; border: none; outline: none; }
+#changesList::item { padding: 3px 4px; }
+#changesList::item:selected { background: #d6d9e0; color: #1c1d22; }
+#diffView { background: #ffffff; border: none; border-top: 1px solid #d9dbe1;
+            selection-background-color: #d6d9e0; selection-color: #1c1d22; }
+#panelToolButton { background: transparent; border: none; border-radius: 0;
+                   padding: 3px 6px; color: #5f616b; }
+#panelToolButton:hover { background: #ecedf1; color: #1c1d22; }
 QSplitter::handle { background: #d9dbe1; }
 QSplitter::handle:horizontal { width: 1px; }
 QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
@@ -262,6 +290,123 @@ static QString slugify(const QString &name) {
     while (out.endsWith('-')) out.chop(1);
     if (out.isEmpty() || out[0].isDigit()) out = "qt-" + out;
     return out.left(32);
+}
+
+// Local Files tree proxy over QFileSystemModel: hides the .git
+// directory (noise, and watching it churns), sorts folders first,
+// and gives the two visible columns Chinese headers.
+class LocalFilesProxy : public QSortFilterProxyModel {
+public:
+    explicit LocalFilesProxy(QObject *parent = nullptr)
+        : QSortFilterProxyModel(parent) {}
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex &parent) const override {
+        auto *model = static_cast<QFileSystemModel *>(sourceModel());
+        QModelIndex idx = model->index(row, 0, parent);
+        if (model->isDir(idx) && model->fileName(idx) == ".git")
+            return false;
+        return true;
+    }
+    bool lessThan(const QModelIndex &left,
+                  const QModelIndex &right) const override {
+        auto *model = static_cast<QFileSystemModel *>(sourceModel());
+        bool leftDir = model->isDir(left), rightDir = model->isDir(right);
+        if (leftDir != rightDir) return leftDir;
+        return QString::localeAwareCompare(model->fileName(left),
+                                           model->fileName(right)) < 0;
+    }
+    bool hasChildren(const QModelIndex &parent) const override {
+        // QFileSystemModel fetches lazily; without this the proxy
+        // reports no children and directories get no expand arrow.
+        if (!parent.isValid())
+            return QSortFilterProxyModel::hasChildren(parent);
+        auto *model = static_cast<QFileSystemModel *>(sourceModel());
+        return model->isDir(mapToSource(parent));
+    }
+    QVariant data(const QModelIndex &index, int role) const override {
+        // Guaranteed folder/file icons in the app's icon style;
+        // QFileSystemModel's shell icons are platform-dependent.
+        if (role == Qt::DecorationRole && index.column() == 0) {
+            auto *model = static_cast<QFileSystemModel *>(sourceModel());
+            return runnerIcon(model->isDir(mapToSource(index))
+                                  ? "folder.svg" : "file.svg");
+        }
+        return QSortFilterProxyModel::data(index, role);
+    }
+    QVariant headerData(int section, Qt::Orientation orientation,
+                        int role) const override {
+        if (orientation == Qt::Horizontal && role == Qt::DisplayRole) {
+            if (section == 0) return QStringLiteral("名称");
+            if (section == 1) return QStringLiteral("大小");
+        }
+        return QSortFilterProxyModel::headerData(section, orientation, role);
+    }
+};
+
+// Read-only unified-diff coloring (line kinds from changes_logic).
+class DiffHighlighter : public QSyntaxHighlighter {
+public:
+    explicit DiffHighlighter(QTextDocument *parent)
+        : QSyntaxHighlighter(parent) {}
+protected:
+    void highlightBlock(const QString &text) override {
+        QTextCharFormat format;
+        switch (changes_logic::diffLineKind(text.toStdString())) {
+        case changes_logic::DiffLine::Add:
+            format.setForeground(QColor(0x0a, 0x7d, 0x42));
+            format.setBackground(QColor(0xe6, 0xf4, 0xea));
+            break;
+        case changes_logic::DiffLine::Remove:
+            format.setForeground(QColor(0xb3, 0x26, 0x1e));
+            format.setBackground(QColor(0xfd, 0xec, 0xea));
+            break;
+        case changes_logic::DiffLine::Hunk:
+            format.setForeground(QColor(0x1a, 0x56, 0xdb));
+            format.setBackground(QColor(0xe8, 0xef, 0xfd));
+            break;
+        case changes_logic::DiffLine::Header:
+            format.setForeground(QColor(0x5f, 0x61, 0x6b));
+            format.setFontWeight(QFont::Bold);
+            break;
+        case changes_logic::DiffLine::Context:
+            return;
+        }
+        setFormat(0, text.length(), format);
+    }
+};
+
+// Run git in `cwd` asynchronously; callback(exitCode, stdout, stderr)
+// on the UI thread. GIT_OPTIONAL_LOCKS=0 keeps read-only status/diff
+// from contending for the index lock with the agent's own git work.
+// A missing git binary reports exitCode -1 with empty output.
+static void runGit(const QString &cwd, const QStringList &args,
+                   std::function<void(int, const QByteArray &,
+                                      const QByteArray &)> callback) {
+    auto *process = new QProcess;
+    process->setWorkingDirectory(cwd);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("GIT_OPTIONAL_LOCKS", "0");
+    process->setProcessEnvironment(env);
+    auto *timeout = new QTimer(process);
+    timeout->setSingleShot(true);
+    QObject::connect(timeout, &QTimer::timeout, process, [process] {
+        process->kill();
+    });
+    QObject::connect(process,
+        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+        process, [process, callback](int exitCode, QProcess::ExitStatus) {
+            callback(exitCode, process->readAllStandardOutput(),
+                     process->readAllStandardError());
+            process->deleteLater();
+        });
+    QObject::connect(process, &QProcess::errorOccurred, process,
+        [process, callback](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart) return;
+            callback(-1, {}, {});
+            process->deleteLater();
+        });
+    process->start("git", args);
+    timeout->start(15000);
 }
 
 class MainWindow : public QMainWindow {
@@ -549,13 +694,38 @@ private:
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
     QTabWidget *rightTabs_ = nullptr;
+    // Files tab: local tree (same-machine node, direct fs read) and
+    // remote folder browser (companion Folders action) in a stack.
+    QStackedWidget *filesStack_ = nullptr;
+    QTreeView *localFilesTree_ = nullptr;
+    QFileSystemModel *localFilesModel_ = nullptr;
+    LocalFilesProxy *localFilesProxy_ = nullptr;
     QListView *filesTree_ = nullptr;
     QStandardItemModel *filesModel_ = nullptr;
     QPushButton *filesUpButton_ = nullptr;
+    QPushButton *filesRefreshButton_ = nullptr;
     QLabel *filesPath_ = nullptr;
+    QLabel *filesNote_ = nullptr;
+    // Changes tab: local git status list + diff, or an empty state
+    // (remote node / non-git cwd / no session) in a stack.
+    QLabel *changesBranch_ = nullptr;
+    QPushButton *changesRefreshButton_ = nullptr;
+    QStackedWidget *changesStack_ = nullptr;
+    QListView *changesList_ = nullptr;
+    QStandardItemModel *changesModel_ = nullptr;
+    QPlainTextEdit *diffView_ = nullptr;
     QLabel *changesLabel_ = nullptr;
     QLabel *infoLabel_ = nullptr;
     QPushButton *resumeButton_ = nullptr;
+    // Right-panel state: which session/cwd it currently shows, so
+    // overview/status ticks do not reset expansion/selection/scroll.
+    QString panelKey_, panelCwd_, panelCommit_, panelStatus_;
+    bool panelLocal_ = false;
+    QSet<QString> localConfirmed_; // host|session|cwd probed local
+    QMap<QString, QString> localProbedCommit_; // key -> commit probed
+    int gitGen_ = 0;  // drops stale status results
+    int diffGen_ = 0; // drops stale diff results
+    QVector<changes_logic::Change> panelChanges_;
     frameless::Dialog *enrollDialog_ = nullptr;
     QLabel *enrollStatus_ = nullptr;
     QPushButton *enrollStart_ = nullptr;
@@ -857,6 +1027,13 @@ private:
             nodeContext_->clear();
     }
     // Right sidebar: Files / Changes tabs like upstream.
+    // The companion protocol has no file-list/diff request
+    // (yicheng47/runner#1778), so:
+    // - same-machine node: read the local filesystem/git directly
+    //   (real file tree, real git status + diff, read-only);
+    // - remote node: Files keeps the Folders-action directory
+    //   browse, Changes shows branch/commit + an honest empty
+    //   state. No hub request beyond the desktop/iOS scope.
     QWidget *buildRightPanel(QSplitter *splitter) {
         auto *panel = new QWidget(splitter);
         auto *layout = new QVBoxLayout(panel);
@@ -865,27 +1042,73 @@ private:
         rightTabs_ = new QTabWidget(panel);
         rightTabs_->setDocumentMode(true);
 
-        // Files tab. Companion protocol has no file listing; the
-        // Folders action returns subfolder names only, so this is a
-        // folder browser rooted at the session cwd, honestly noted.
+        // ---- Files tab ----
         auto *filesPage = new QWidget(rightTabs_);
         auto *filesLayout = new QVBoxLayout(filesPage);
         filesLayout->setContentsMargins(8, 8, 8, 8);
+        filesLayout->setSpacing(6);
         auto *pathRow = new QHBoxLayout;
-        auto *upButton = new QPushButton("↑ 上级", filesPage);
-        filesUpButton_ = upButton;
-        upButton->setEnabled(false);
-        connect(upButton, &QPushButton::clicked, this, [this] {
+        pathRow->setSpacing(2);
+        filesUpButton_ = new QPushButton("↑ 上级", filesPage);
+        filesUpButton_->setObjectName("panelToolButton");
+        filesUpButton_->setEnabled(false);
+        filesUpButton_->hide(); // remote mode only
+        connect(filesUpButton_, &QPushButton::clicked, this, [this] {
             if (!filesParent_.isEmpty() && !filesHost_.isEmpty())
                 requestFolders(filesHost_, filesParent_);
         });
-        pathRow->addWidget(upButton);
+        pathRow->addWidget(filesUpButton_);
         filesPath_ = new QLabel("未选择会话", filesPage);
         filesPath_->setWordWrap(true);
+        filesPath_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         pathRow->addWidget(filesPath_, 1);
+        filesRefreshButton_ = new QPushButton(
+            runnerIcon("refresh-cw.svg"), "", filesPage);
+        filesRefreshButton_->setObjectName("panelToolButton");
+        filesRefreshButton_->setToolTip("刷新目录");
+        filesRefreshButton_->hide(); // remote mode only; local auto-watches
+        connect(filesRefreshButton_, &QPushButton::clicked, this, [this] {
+            if (!filesHost_.isEmpty())
+                requestFolders(filesHost_, filesPathValue_);
+        });
+        pathRow->addWidget(filesRefreshButton_);
         filesLayout->addLayout(pathRow);
+
+        filesStack_ = new QStackedWidget(filesPage);
+        // Page 0: local file tree (QFileSystemModel, lazy + watched).
+        localFilesModel_ = new QFileSystemModel(filesPage);
+        localFilesModel_->setReadOnly(true);
+        localFilesModel_->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot |
+                                    QDir::Hidden);
+        localFilesProxy_ = new LocalFilesProxy(filesPage);
+        localFilesProxy_->setDynamicSortFilter(true);
+        localFilesProxy_->setSourceModel(localFilesModel_);
+        localFilesTree_ = new QTreeView(filesStack_);
+        localFilesTree_->setObjectName("localFilesTree");
+        localFilesTree_->setModel(localFilesProxy_);
+        localFilesTree_->setSortingEnabled(true);
+        localFilesTree_->sortByColumn(0, Qt::AscendingOrder);
+        localFilesTree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        localFilesTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+        localFilesTree_->header()->setStretchLastSection(false);
+        localFilesTree_->header()->setSectionResizeMode(
+            0, QHeaderView::Stretch);
+        localFilesTree_->header()->setSectionResizeMode(
+            1, QHeaderView::ResizeToContents);
+        localFilesTree_->hideColumn(2); // type
+        localFilesTree_->hideColumn(3); // date modified
+        connect(localFilesTree_, &QTreeView::doubleClicked, this,
+                [this](const QModelIndex &idx) {
+                    QString path = localFilePath(idx);
+                    if (!path.isEmpty() && QFileInfo(path).isFile())
+                        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                });
+        connect(localFilesTree_, &QTreeView::customContextMenuRequested,
+                this, [this](const QPoint &pos) { onLocalFileMenu(pos); });
+        filesStack_->addWidget(localFilesTree_);
+        // Page 1: remote folder browser (Folders action).
         filesModel_ = new QStandardItemModel(filesPage);
-        filesTree_ = new QListView(filesPage);
+        filesTree_ = new QListView(filesStack_);
         filesTree_->setObjectName("filesTree");
         filesTree_->setModel(filesModel_);
         filesTree_->setIconSize(QSize(16, 16));
@@ -896,38 +1119,118 @@ private:
                     if (!path.isEmpty() && !filesHost_.isEmpty())
                         requestFolders(filesHost_, path);
                 });
-        filesLayout->addWidget(filesTree_, 1);
-        auto *filesNote = new QLabel(
-            "协议仅提供目录名（Folders），无文件列表；双击进入子目录。", filesPage);
-        filesNote->setWordWrap(true);
-        filesLayout->addWidget(filesNote);
+        filesStack_->addWidget(filesTree_);
+        filesStack_->setCurrentIndex(1);
+        filesLayout->addWidget(filesStack_, 1);
+        filesNote_ = new QLabel("选择左侧会话后，这里显示其工作目录。",
+                                filesPage);
+        filesNote_->setWordWrap(true);
+        filesLayout->addWidget(filesNote_);
         rightTabs_->addTab(filesPage, runnerIcon("files.svg"), "Files");
 
-        // Changes tab. No diff/changes request in companion protocol;
-        // show checkout (branch/commit) from overview + empty state.
+        // ---- Changes tab ----
         auto *changesPage = new QWidget(rightTabs_);
         auto *changesLayout = new QVBoxLayout(changesPage);
-        changesLayout->setContentsMargins(10, 10, 10, 10);
-        changesLabel_ = new QLabel("未选择会话", changesPage);
+        changesLayout->setContentsMargins(8, 8, 8, 8);
+        changesLayout->setSpacing(6);
+        auto *branchRow = new QHBoxLayout;
+        branchRow->setSpacing(2);
+        changesBranch_ = new QLabel("未选择会话", changesPage);
+        changesBranch_->setWordWrap(true);
+        branchRow->addWidget(changesBranch_, 1);
+        changesRefreshButton_ = new QPushButton(
+            runnerIcon("refresh-cw.svg"), "", changesPage);
+        changesRefreshButton_->setObjectName("panelToolButton");
+        changesRefreshButton_->setToolTip("刷新 git 状态");
+        changesRefreshButton_->hide(); // local git mode only
+        connect(changesRefreshButton_, &QPushButton::clicked, this,
+                [this] { refreshLocalChanges(); });
+        branchRow->addWidget(changesRefreshButton_);
+        changesLayout->addLayout(branchRow);
+
+        changesStack_ = new QStackedWidget(changesPage);
+        // Page 0: changed-file list over read-only diff.
+        auto *changesSplitter = new QSplitter(Qt::Vertical, changesStack_);
+        changesSplitter->setHandleWidth(1);
+        changesModel_ = new QStandardItemModel(changesPage);
+        changesList_ = new QListView(changesSplitter);
+        changesList_->setObjectName("changesList");
+        changesList_->setModel(changesModel_);
+        changesList_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        connect(changesList_->selectionModel(),
+                &QItemSelectionModel::currentChanged, this,
+                [this](const QModelIndex &idx) { onChangeSelected(idx); });
+        changesSplitter->addWidget(changesList_);
+        diffView_ = new QPlainTextEdit(changesSplitter);
+        diffView_->setObjectName("diffView");
+        diffView_->setReadOnly(true);
+        diffView_->setLineWrapMode(QPlainTextEdit::NoWrap);
+        diffView_->setPlaceholderText("选择上方文件查看 diff（只读）");
+        QFont diffFont("Cascadia Mono", 10);
+        diffFont.setStyleHint(QFont::Monospace);
+        diffView_->setFont(diffFont);
+        new DiffHighlighter(diffView_->document());
+        changesSplitter->addWidget(diffView_);
+        changesSplitter->setStretchFactor(0, 1);
+        changesSplitter->setStretchFactor(1, 2);
+        changesStack_->addWidget(changesSplitter);
+        // Page 1: empty state (remote / non-git / no session).
+        changesLabel_ = new QLabel("未选择会话", changesStack_);
         changesLabel_->setWordWrap(true);
         changesLabel_->setAlignment(Qt::AlignTop);
-        changesLayout->addWidget(changesLabel_);
+        changesLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        changesStack_->addWidget(changesLabel_);
+        changesStack_->setCurrentIndex(1);
+        changesLayout->addWidget(changesStack_, 1);
+
         infoLabel_ = new QLabel("", changesPage);
         infoLabel_->setWordWrap(true);
+        infoLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         changesLayout->addWidget(infoLabel_);
-        resumeButton_ = new QPushButton(runnerIcon("play.svg"), "恢复会话", changesPage);
+        resumeButton_ = new QPushButton(runnerIcon("play.svg"), "恢复会话",
+                                        changesPage);
         resumeButton_->hide();
         connect(resumeButton_, &QPushButton::clicked, this, [this] {
             sendCommand({{"cmd", "resumeSession"}, {"host", currentHost_},
                          {"session", currentSession_},
-                         {"cols", terminal_->cols()}, {"rows", terminal_->rows()}});
+                         {"cols", terminal_->cols()},
+                         {"rows", terminal_->rows()}});
         });
         changesLayout->addWidget(resumeButton_);
-        changesLayout->addStretch();
-        rightTabs_->addTab(changesPage, runnerIcon("git-compare.svg"), "Changes");
+        rightTabs_->addTab(changesPage, runnerIcon("git-compare.svg"),
+                           "Changes");
 
         layout->addWidget(rightTabs_);
         return panel;
+    }
+
+    QString localFilePath(const QModelIndex &proxyIndex) const {
+        if (!proxyIndex.isValid()) return QString();
+        return localFilesModel_->filePath(
+            localFilesProxy_->mapToSource(proxyIndex));
+    }
+
+    void onLocalFileMenu(const QPoint &pos) {
+        QModelIndex idx = localFilesTree_->indexAt(pos);
+        QString path = localFilePath(idx);
+        if (path.isEmpty()) return;
+        bool isDir = QFileInfo(path).isDir();
+        QMenu menu(this);
+        menu.addAction(isDir ? "打开文件夹" : "打开", this, [path] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+        });
+#ifdef Q_OS_WIN
+        menu.addAction("在资源管理器中显示", this, [path] {
+            QProcess::startDetached(
+                "explorer.exe",
+                {"/select," + QDir::toNativeSeparators(path)});
+        });
+#endif
+        menu.addAction("复制路径", this, [path] {
+            QApplication::clipboard()->setText(
+                QDir::toNativeSeparators(path));
+        });
+        menu.exec(localFilesTree_->viewport()->mapToGlobal(pos));
     }
 
     void requestFolders(const QString &host, const QString &path) {
@@ -939,7 +1242,7 @@ private:
     }
 
     void onFolders(const QString &host, const QJsonObject &result) {
-        if (host != filesHost_) return;
+        if (host != filesHost_ || panelLocal_) return;
         filesPathValue_ = result["path"].toString();
         filesParent_ = result["parent"].toString();
         filesPath_->setText(filesPathValue_);
@@ -967,34 +1270,313 @@ private:
         }
     }
 
+    // Is this session's host this very machine? Signals, strongest
+    // first: node name == hostname, direct endpoint is one of this
+    // machine's addresses, or the cwd exists locally and its git
+    // HEAD matches the overview commit (async probe, cached). The
+    // cwd must exist locally in every case — otherwise there is
+    // nothing truthful to read and the remote view is shown.
+    bool isLocalSession(const ChatInfo &chat) {
+        if (chat.cwd.isEmpty() || !QDir(chat.cwd).exists()) return false;
+        if (changes_logic::sameMachineName(
+                hostNames_.value(chat.host).toStdString(),
+                QSysInfo::machineHostName().toStdString()))
+            return true;
+        QString endpoint = hostRouteEndpoints_.value(chat.host);
+        if (!endpoint.isEmpty()) {
+            // display form: "ip:port", "[v6]:port" or "host:port"
+            // (manual MagicDNS name).
+            QString address = endpoint;
+            if (address.startsWith('[')) {
+                int close = address.indexOf(']');
+                if (close > 0) address = address.mid(1, close - 1);
+            } else {
+                int colon = address.lastIndexOf(':');
+                if (colon > 0) address = address.left(colon);
+            }
+            if (changes_logic::sameMachineName(
+                    address.toStdString(),
+                    QSysInfo::machineHostName().toStdString()))
+                return true;
+            for (const QHostAddress &addr : QNetworkInterface::allAddresses())
+                if (addr.toString() == address) return true;
+        }
+        QString key = chat.host + "|" + chat.session + "|" + chat.cwd;
+        if (localConfirmed_.contains(key)) return true;
+        if (chat.commit.isEmpty() ||
+            localProbedCommit_.value(key) == chat.commit)
+            return false;
+        // Probe once per overview commit; until it answers the
+        // remote view shows, then updateRightPanel re-runs and
+        // switches if it matched.
+        localProbedCommit_[key] = chat.commit;
+        QString commit = chat.commit;
+        runGit(chat.cwd, {"rev-parse", "HEAD"},
+               [this, key, commit](int exitCode, const QByteArray &out,
+                                   const QByteArray &) {
+                   bool match = exitCode == 0 &&
+                       changes_logic::commitMatches(
+                           commit.toStdString(),
+                           QString::fromUtf8(out).trimmed().toStdString());
+                   if (match) {
+                       localConfirmed_.insert(key);
+                       updateRightPanel();
+                   }
+               });
+        return false;
+    }
+
     void updateRightPanel() {
-        const ChatInfo *chat = findChat(currentHost_, currentSession_);
-        if (!chat) {
-            changesLabel_->setText("未选择会话");
+        const ChatInfo *found = findChat(currentHost_, currentSession_);
+        if (!found) {
+            panelKey_.clear();
+            panelLocal_ = false;
+            filesPath_->setText("未选择会话");
+            filesStack_->setCurrentIndex(1);
+            filesModel_->clear();
+            filesUpButton_->hide();
+            filesRefreshButton_->hide();
+            filesNote_->setText("选择左侧会话后，这里显示其工作目录。");
+            changesBranch_->setText("未选择会话");
+            changesRefreshButton_->hide();
+            changesStack_->setCurrentIndex(1);
+            changesLabel_->setText("选择左侧会话后，这里显示其 git 变更。");
             infoLabel_->clear();
             resumeButton_->hide();
             return;
         }
-        if (chat->branch.isEmpty() && chat->checkoutTop.isEmpty()) {
-            changesLabel_->setText("非 git 工作目录，或主机未提供 checkout 信息。\n\n"
-                "companion 协议暂无 changes/diff 请求，无法列出文件变更。");
-        } else {
-            changesLabel_->setText(QString("⎇ %1%2\n%3\n\n"
-                "companion 协议暂无 changes/diff 请求，无法列出文件变更。")
-                .arg(chat->branch.isEmpty() ? "(detached)" : chat->branch,
-                     chat->commit.isEmpty() ? "" : " @ " + chat->commit.left(8),
-                     chat->checkoutTop));
+        ChatInfo chat = *found;
+        infoLabel_->setText(
+            QString("标题：%1\n节点：%2\n状态：%3\n类型：%4 %5\n项目：%6\n目录：%7")
+                .arg(chat.title, hostNames_.value(chat.host), chat.status,
+                     chat.kind, chat.runtime, chat.project, chat.cwd));
+        resumeButton_->setVisible(chat.status == "stopped");
+
+        QString key = chat.host + "|" + chat.session;
+        bool local = isLocalSession(chat);
+        bool samePanel = key == panelKey_ && chat.cwd == panelCwd_ &&
+                         local == panelLocal_;
+        if (samePanel) {
+            // Overview/status tick for the session already shown:
+            // keep expansion/selection/scroll. Only a new commit
+            // (agent committed) or a finished turn refreshes git.
+            if (local && chat.commit != panelCommit_) {
+                panelCommit_ = chat.commit;
+                refreshLocalChanges();
+            } else if (local && chat.status != panelStatus_ &&
+                       (chat.status == "idle" || chat.status == "needsYou" ||
+                        chat.status == "error")) {
+                refreshLocalChanges();
+            }
+            panelStatus_ = chat.status;
+            return;
         }
-        infoLabel_->setText(QString("标题：%1\n节点：%2\n状态：%3\n类型：%4 %5\n项目：%6\n目录：%7")
-            .arg(chat->title, hostNames_.value(chat->host), chat->status,
-                 chat->kind, chat->runtime, chat->project, chat->cwd));
-        resumeButton_->setVisible(chat->status == "stopped");
-        // Root Files at the session cwd (only when it changes).
-        if (filesHost_ != chat->host || filesPathValue_ != chat->cwd) {
+        panelKey_ = key;
+        panelCwd_ = chat.cwd;
+        panelCommit_ = chat.commit;
+        panelStatus_ = chat.status;
+        panelLocal_ = local;
+        ++gitGen_;
+        ++diffGen_;
+
+        if (local) {
+            // Files: real tree rooted at the session cwd.
+            filesStack_->setCurrentIndex(0);
+            filesUpButton_->hide();
+            filesRefreshButton_->hide();
+            filesPath_->setText(chat.cwd);
+            filesNote_->setText(
+                "本机节点：直读本地文件系统（自动刷新）；双击打开文件，"
+                "右键可在资源管理器中显示。");
+            localFilesModel_->setRootPath(chat.cwd);
+            localFilesTree_->setRootIndex(localFilesProxy_->mapFromSource(
+                localFilesModel_->index(chat.cwd)));
+            // Changes: real git status + diff.
+            changesRefreshButton_->show();
+            changesBranch_->setText("⎇ 读取 git 状态…");
+            refreshLocalChanges();
+        } else {
+            // Remote node: Folders browse + honest Changes empty state.
+            filesStack_->setCurrentIndex(1);
+            filesUpButton_->show();
+            filesRefreshButton_->show();
+            filesNote_->setText(
+                "远程节点：companion 协议仅提供目录名（Folders），无文件"
+                "列表；双击进入子目录。已向上游请求文件/变更接口"
+                "（yicheng47/runner#1778）。");
             filesModel_->clear();
             filesUpButton_->setEnabled(false);
-            requestFolders(chat->host, chat->cwd);
+            requestFolders(chat.host, chat.cwd);
+            changesRefreshButton_->hide();
+            if (chat.branch.isEmpty() && chat.checkoutTop.isEmpty()) {
+                changesBranch_->setText("远程节点");
+                changesLabel_->setText(
+                    "非 git 工作目录，或主机未提供 checkout 信息。\n\n"
+                    "companion 协议暂无 changes/diff 请求，远程节点无法"
+                    "列出文件变更（已请求：yicheng47/runner#1778）。"
+                    "同机节点的会话可直读本地 git。");
+            } else {
+                changesBranch_->setText(
+                    QString("⎇ %1%2")
+                        .arg(chat.branch.isEmpty() ? "(detached)" : chat.branch,
+                             chat.commit.isEmpty()
+                                 ? ""
+                                 : " @ " + chat.commit.left(8)));
+                changesLabel_->setText(
+                    QString("%1\n\ncompanion 协议暂无 changes/diff 请求，"
+                            "远程节点无法列出文件变更（已请求："
+                            "yicheng47/runner#1778）。同机节点的会话可"
+                            "直读本地 git。")
+                        .arg(chat.checkoutTop));
+            }
+            changesStack_->setCurrentIndex(1);
         }
+    }
+
+    // One git spawn per refresh (porcelain v2 carries branch, oid,
+    // upstream ahead/behind and every change). Async; a generation
+    // counter drops results for a session no longer shown.
+    void refreshLocalChanges() {
+        if (!panelLocal_ || panelCwd_.isEmpty()) return;
+        int gen = ++gitGen_;
+        QString cwd = panelCwd_;
+        runGit(cwd,
+               {"-c", "core.quotepath=false", "status", "--porcelain=v2",
+                "--branch", "-z", "--untracked-files=all"},
+               [this, gen, cwd](int exitCode, const QByteArray &out,
+                                const QByteArray &err) {
+                   if (gen != gitGen_ || !panelLocal_ || cwd != panelCwd_)
+                       return;
+                   if (exitCode != 0) {
+                       changesStack_->setCurrentIndex(1);
+                       if (exitCode == -1) {
+                           changesBranch_->setText("本机节点");
+                           changesLabel_->setText(
+                               "未找到 git：请安装 Git for Windows 并确认 "
+                               "git 在 PATH 中，然后点右上角刷新。");
+                       } else if (QString::fromUtf8(err).contains(
+                                      "not a git repository")) {
+                           changesBranch_->setText("本机节点");
+                           changesLabel_->setText(
+                               QString("%1\n\n非 git 工作目录，无变更可列。")
+                                   .arg(cwd));
+                       } else {
+                           changesBranch_->setText("本机节点");
+                           changesLabel_->setText(
+                               "git status 失败：\n" +
+                               QString::fromUtf8(err).trimmed());
+                       }
+                       return;
+                   }
+                   showLocalChanges(changes_logic::parseStatus(
+                       std::string(out.constData(), out.size())));
+               });
+    }
+
+    void showLocalChanges(const changes_logic::Status &status) {
+        panelChanges_ =
+            QVector<changes_logic::Change>(status.changes.begin(),
+                                           status.changes.end());
+        QString branch = status.branch.empty()
+                             ? QStringLiteral("(detached)")
+                             : QString::fromStdString(status.branch);
+        QString text = "⎇ " + branch;
+        if (!status.oid.empty())
+            text += " @ " + QString::fromStdString(status.oid).left(8);
+        if (!status.upstream.empty() &&
+            (status.ahead > 0 || status.behind > 0))
+            text += QString("（↑%1 ↓%2）").arg(status.ahead).arg(status.behind);
+        text += QString(" · %1 个变更").arg(panelChanges_.size());
+        changesBranch_->setText(text);
+
+        // Preserve the selected file across refreshes when possible.
+        QString selectedPath;
+        QModelIndex current = changesList_->currentIndex();
+        if (current.isValid())
+            selectedPath = current.data(Qt::UserRole).toString();
+        {
+            QSignalBlocker blocker(changesList_->selectionModel());
+            changesModel_->clear();
+            for (const auto &change : panelChanges_) {
+                QString badge =
+                    QString::fromStdString(changes_logic::badge(change));
+                QString path = QString::fromStdString(change.path);
+                auto *item = new QStandardItem(badge + "  " + path);
+                item->setData(path, Qt::UserRole);
+                item->setToolTip(
+                    QString::fromStdString(changes_logic::label(change)) +
+                    (change.origPath.empty()
+                         ? QString()
+                         : "\n原路径：" +
+                               QString::fromStdString(change.origPath)));
+                QColor color = change.untracked()   ? QColor(0x8a, 0x8d, 0x99)
+                               : change.conflicted() ? QColor(0xd3, 0x2f, 0x2f)
+                               : change.index != '.' && change.worktree == '.'
+                                   ? QColor(0x0a, 0x7d, 0x42)
+                                   : QColor(0xe0, 0x7b, 0x00);
+                item->setForeground(color);
+                changesModel_->appendRow(item);
+            }
+            if (changesModel_->rowCount() == 0) {
+                auto *item = new QStandardItem("工作区干净，无变更");
+                item->setEnabled(false);
+                changesModel_->appendRow(item);
+            }
+        }
+        changesStack_->setCurrentIndex(0);
+        int row = -1;
+        for (int i = 0; i < panelChanges_.size(); ++i)
+            if (QString::fromStdString(panelChanges_[i].path) == selectedPath)
+                row = i;
+        if (row < 0 && !panelChanges_.isEmpty()) row = 0;
+        if (row >= 0)
+            changesList_->setCurrentIndex(changesModel_->index(row, 0));
+        else
+            diffView_->clear();
+    }
+
+    void onChangeSelected(const QModelIndex &idx) {
+        if (!idx.isValid() || idx.row() >= panelChanges_.size()) return;
+        const changes_logic::Change change = panelChanges_[idx.row()];
+        int gen = ++diffGen_;
+        QString cwd = panelCwd_;
+        QString path = QString::fromStdString(change.path);
+        diffView_->setPlainText("加载 diff…");
+        QStringList args;
+        if (change.untracked()) {
+            // No index entry to diff against: compare with /dev/null
+            // (git special-cases it on Windows too). Exit code 1
+            // simply means "differences found".
+            args = {"-c", "core.quotepath=false", "diff", "--no-index",
+                    "--", "/dev/null", path};
+        } else {
+            args = {"-c", "core.quotepath=false", "diff", "HEAD", "--",
+                    path};
+            if (!change.origPath.empty())
+                args.append(QString::fromStdString(change.origPath));
+        }
+        runGit(cwd, args,
+               [this, gen](int exitCode, const QByteArray &out,
+                           const QByteArray &err) {
+                   if (gen != diffGen_) return;
+                   if (exitCode != 0 && exitCode != 1) {
+                       diffView_->setPlainText(
+                           exitCode == -1
+                               ? "未找到 git。"
+                               : "git diff 失败：\n" +
+                                     QString::fromUtf8(err).trimmed());
+                       return;
+                   }
+                   const int kCap = 512 * 1024;
+                   QByteArray text = out.left(kCap);
+                   QString shown = QString::fromUtf8(text);
+                   if (out.size() > kCap)
+                       shown += "\n…（diff 过大，已截断显示前 512 KB）";
+                   if (shown.trimmed().isEmpty())
+                       shown = "（无 diff：文件内容与 HEAD 一致，或仅模式变更）";
+                   diffView_->setPlainText(shown);
+                   diffView_->moveCursor(QTextCursor::Start);
+               });
     }
 
     void applyPanelSizes() {

@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.5.0)
+## Status (prototype 0.6.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -36,10 +36,21 @@ Working (pending device verification on Windows):
   (StartShell) / delete (archive) / rename via titlebar and
   context menu
 - Right sidebar Files/Changes tabs. Protocol limits: companion has
-  no file-listing or changes/diff request. Files is a folder
-  browser over the Folders action (subfolder names only, rooted at
-  the session cwd); Changes shows checkout branch/commit from
-  overview plus an honest empty state
+  no file-listing or changes/diff request (requested upstream:
+  yicheng47/runner#1778). For a session on a same-machine node
+  (detected by node name == hostname, direct endpoint being a local
+  address, or the cwd's git HEAD matching the overview commit) the
+  client reads the local filesystem/git directly: Files is a real
+  file tree rooted at the session cwd (sizes/icons, double-click
+  opens, right-click reveal in Explorer / copy path, .git hidden,
+  auto-watched), Changes is a real `git status` list (branch,
+  commit, ahead/behind, staged/unstaged/untracked badges) with a
+  read-only diff view, refreshed on open, on turn completion, on
+  commit change, and manually; non-git cwd and missing git get
+  clear empty states. For remote nodes Files stays a folder browser
+  over the Folders action (subfolder names only, rooted at the
+  session cwd) and Changes shows checkout branch/commit from the
+  overview plus an honest empty state pointing at #1778
 - Center terminal: **libghostty-vt 1.0.2** (static, Zig-built in CI
   from the official tarball + deps, sha256-verified; headers vendored
   under `vendor/libghostty-vt/`, search/selection/input_encode
@@ -69,7 +80,7 @@ Working (pending device verification on Windows):
   Settings -> 通知 (default on, instant save)
 
 Stubbed / missing:
-- Files tab lists folders only and Changes has no diff (protocol limits above); no markdown preview
+- Remote-node Files lists folders only and Changes has no diff (protocol limits above, #1778); local diff is read-only (no stage/commit/discard); no markdown preview
 - Kitty graphics images are not rendered (placements ignored)
 - Mission/crew sessions are not listed (tabs only)
 - This machine itself （本机） shows no chats: the client never

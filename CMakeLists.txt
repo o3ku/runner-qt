@@ -78,3 +78,8 @@ add_executable(url-detect-test tests/url_detect_test.cpp)
 target_include_directories(url-detect-test PRIVATE app)
 target_link_libraries(url-detect-test PRIVATE Qt6::Core)
 add_test(NAME url-detect COMMAND url-detect-test)
+
+# Pure-logic test for git status parsing / same-machine heuristics.
+add_executable(changes-logic-test tests/changes_logic_test.cpp)
+target_include_directories(changes-logic-test PRIVATE app)
+add_test(NAME changes-logic COMMAND changes-logic-test)

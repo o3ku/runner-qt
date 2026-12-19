@@ -11,6 +11,7 @@
     <file alias="plus.svg">icons/plus.svg</file>
     <file alias="chevron-up.svg">icons/chevron-up.svg</file>
     <file alias="chevron-down.svg">icons/chevron-down.svg</file>
+    <file alias="chevron-right.svg">icons/chevron-right.svg</file>
     <file alias="terminal.svg">icons/terminal.svg</file>
     <file alias="bot.svg">icons/bot.svg</file>
     <file alias="message-square.svg">icons/message-square.svg</file>

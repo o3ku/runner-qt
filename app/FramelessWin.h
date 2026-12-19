@@ -88,16 +88,14 @@ namespace frameless
 // any window that keeps WS_CAPTION (fully visible on focus loss), which
 // NCCALCSIZE=0 cannot suppress. Win8+ DWM doesn't, and needs the 1px glass
 // trick for the drop shadow instead.
+#ifdef _WIN32
 inline bool needsWin7FrameWorkaround()
 {
-#ifdef _WIN32
     static const bool win7 = QOperatingSystemVersion::current()
         <= QOperatingSystemVersion::Windows7;
     return win7;
-#else
-    return false;
-#endif
 }
+#endif
 }
 
 #ifdef _WIN32
