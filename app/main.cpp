@@ -1082,7 +1082,18 @@ private:
         termSize->setValue(settings.value("font/termSize", terminal_->terminalFont().pointSize()).toInt());
         tForm->addRow("终端字体", termFamily);
         tForm->addRow("终端字号", termSize);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。", termPage);
+        // Auto-copy on selection release (instant save).
+        auto *autoCopyCheck = new QCheckBox(
+            "选中文本后自动复制", termPage);
+        autoCopyCheck->setChecked(terminal_->autoCopy());
+        connect(autoCopyCheck, &QCheckBox::toggled, this, [this](bool on) {
+            terminal_->setAutoCopy(on);
+            QSettings s;
+            s.setValue("terminal/autoCopy", on);
+            s.sync();
+        });
+        tForm->addRow(autoCopyCheck);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。", termPage);
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);

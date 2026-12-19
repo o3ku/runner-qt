@@ -1,25 +1,226 @@
+// Terminal widget backed by libghostty-vt 1.0.2 (see terminal.h).
 #include "terminal.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QContextMenuEvent>
+#include <QDateTime>
+#include <QDesktopServices>
 #include <QFontMetrics>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QInputMethod>
 #include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QSettings>
+#include <QTimer>
+#include <QToolButton>
+#include <QUrl>
 #include <QWheelEvent>
 
-// Light terminal palette: upstream Runner Light pairs with the
-// Rosé Pine Dawn terminal palette (runner-terminal palette.rs).
+#include "url_detect.h"
+
+#ifndef GHOSTTY_STATIC
+#define GHOSTTY_STATIC
+#endif
+#include <ghostty/vt.h>
+
+// Rosé Pine Dawn (upstream Runner Light terminal palette).
 static const QColor kBg(0xf5, 0xf1, 0xeb);
 static const QColor kFg(0x57, 0x52, 0x79);
 static const QColor kCursor(0x57, 0x52, 0x79);
+static const QColor kSelection(0xdf, 0xda, 0xd9);
+static const QColor kSearchHit(0xf6, 0xc1, 0x77);     // gold, translucent use
+static const QColor kSearchCurrent(0xea, 0x9d, 0x34); // gold
+static const GhosttyColorRgb kAnsi[16] = {
+    {0xf2, 0xe9, 0xe1}, {0xb4, 0x63, 0x7a}, {0x28, 0x69, 0x83},
+    {0xea, 0x9d, 0x34}, {0x56, 0x94, 0x9f}, {0x90, 0x7a, 0xa9},
+    {0xd7, 0x82, 0x7e}, {0x57, 0x52, 0x79}, {0x98, 0x93, 0xa5},
+    {0xb4, 0x63, 0x7a}, {0x28, 0x69, 0x83}, {0xea, 0x9d, 0x34},
+    {0x56, 0x94, 0x9f}, {0x90, 0x7a, 0xa9}, {0xd7, 0x82, 0x7e},
+    {0x57, 0x52, 0x79}};
+
+static QColor toQColor(GhosttyColorRgb c) { return QColor(c.r, c.g, c.b); }
+
+static GhosttyMods toMods(Qt::KeyboardModifiers mods) {
+    GhosttyMods out = 0;
+    if (mods & Qt::ShiftModifier) out |= GHOSTTY_MODS_SHIFT;
+    if (mods & Qt::ControlModifier) out |= GHOSTTY_MODS_CTRL;
+    if (mods & Qt::AltModifier) out |= GHOSTTY_MODS_ALT;
+    if (mods & Qt::MetaModifier) out |= GHOSTTY_MODS_SUPER;
+    return out;
+}
+
+// --- libghostty-vt effect callbacks (userdata = TerminalWidget*) ---
+static void onWritePty(GhosttyTerminal, void *userdata, const uint8_t *data,
+                       size_t len) {
+    auto *self = static_cast<TerminalWidget *>(userdata);
+    // Replies to device queries (DA, CPR, OSC color queries, ...) go
+    // back to the program through the same input channel as typing.
+    emit self->inputBytes(
+        QByteArray(reinterpret_cast<const char *>(data), int(len)));
+}
+static bool onColorScheme(GhosttyTerminal, void *, GhosttyColorScheme *out) {
+    *out = GHOSTTY_COLOR_SCHEME_LIGHT;
+    return true;
+}
+static bool onSize(GhosttyTerminal, void *userdata, GhosttySizeReportSize *out) {
+    auto *self = static_cast<TerminalWidget *>(userdata);
+    out->rows = uint16_t(self->rows());
+    out->columns = uint16_t(self->cols());
+    out->cell_width = uint32_t(self->cellWidthPx());
+    out->cell_height = uint32_t(self->cellHeightPx());
+    return true;
+}
+static void onBell(GhosttyTerminal, void *) { QApplication::beep(); }
+static void onClipboardWrite(GhosttyTerminal, void *,
+                             const GhosttyClipboardWrite *write) {
+    // OSC 52: programs may set the clipboard (copy from tmux/vim).
+    for (size_t i = 0; i < write->contents_len; ++i) {
+        const GhosttyClipboardContent &c = write->contents[i];
+        QString mime = QString::fromUtf8(
+            reinterpret_cast<const char *>(c.mime.ptr), int(c.mime.len));
+        if (mime.startsWith(QStringLiteral("text/plain")) ||
+            mime == QStringLiteral("text")) {
+            QGuiApplication::clipboard()->setText(QString::fromUtf8(
+                reinterpret_cast<const char *>(c.data.ptr), int(c.data.len)));
+            break;
+        }
+    }
+    if (write->reply) {
+        GhosttyClipboardWriteReply reply{};
+        reply.size = sizeof(reply);
+        reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+        reply.remember = false;
+        write->reply(write, &reply);
+    }
+}
 
 TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled, true);
+    setMouseTracking(true);
     font_ = QFont("Cascadia Mono", 11);
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
+    autoCopy_ = QSettings().value("terminal/autoCopy", false).toBool();
     updateCellSize();
-    ensureScreen();
+    createTerminal();
+    buildFindBar();
+    autoscrollTimer_ = new QTimer(this);
+    autoscrollTimer_->setInterval(50);
+    connect(autoscrollTimer_, &QTimer::timeout, this, [this] {
+        // Selection drag autoscroll: one row per tick while the
+        // gesture asks for it, then continue the drag at the edge.
+        if (!selecting_ || !gesture_) { autoscrollTimer_->stop(); return; }
+        GhosttySelectionGestureAutoscroll dir =
+            GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+        ghostty_selection_gesture_get(
+            gesture_, term_, GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL, &dir);
+        if (dir == GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE) {
+            autoscrollTimer_->stop();
+            return;
+        }
+        GhosttySelectionGestureEvent tick = nullptr;
+        if (ghostty_selection_gesture_event_new(
+                nullptr, &tick,
+                GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_AUTOSCROLL_TICK) !=
+            GHOSTTY_SUCCESS)
+            return;
+        GhosttyPointCoordinate vp{uint16_t(qMax(0, cols_ / 2)),
+                                  uint32_t(dir ==
+                                                   GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_UP
+                                               ? 0
+                                               : qMax(0, rows_ - 1))};
+        GhosttySelectionGestureGeometry geo{uint32_t(cols_), uint32_t(cellW_),
+                                            0, uint32_t(height())};
+        ghostty_selection_gesture_event_set(
+            tick, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT, &vp);
+        ghostty_selection_gesture_event_set(
+            tick, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo);
+        GhosttySelection sel{};
+        if (ghostty_selection_gesture_event(gesture_, term_, tick, &sel) ==
+            GHOSTTY_SUCCESS)
+            ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+        ghostty_selection_gesture_event_free(tick);
+        update();
+    });
+}
+
+TerminalWidget::~TerminalWidget() {
+    if (search_) ghostty_search_free(search_);
+    if (gesture_) ghostty_selection_gesture_free(gesture_, term_);
+    if (mouseEvent_) ghostty_mouse_event_free(mouseEvent_);
+    if (mouseEnc_) ghostty_mouse_encoder_free(mouseEnc_);
+    if (keyEvent_) ghostty_key_event_free(keyEvent_);
+    if (keyEnc_) ghostty_key_encoder_free(keyEnc_);
+    if (rowCells_) ghostty_render_state_row_cells_free(rowCells_);
+    if (rowIter_) ghostty_render_state_row_iterator_free(rowIter_);
+    if (render_) ghostty_render_state_free(render_);
+    if (term_) ghostty_terminal_free(term_);
+}
+
+void TerminalWidget::createTerminal() {
+    ghostty_terminal_new(nullptr, &term_, uint16_t(cols_), uint16_t(rows_));
+    ghostty_render_state_new(nullptr, &render_);
+    ghostty_render_state_row_iterator_new(nullptr, &rowIter_);
+    ghostty_render_state_row_cells_new(nullptr, &rowCells_);
+    ghostty_key_encoder_new(nullptr, &keyEnc_);
+    ghostty_key_event_new(nullptr, &keyEvent_);
+    ghostty_mouse_encoder_new(nullptr, &mouseEnc_);
+    ghostty_mouse_event_new(nullptr, &mouseEvent_);
+    ghostty_selection_gesture_new(nullptr, &gesture_);
+
+    void *self = this;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_USERDATA, self);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                         reinterpret_cast<const void *>(&onWritePty));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_BELL,
+                         reinterpret_cast<const void *>(&onBell));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                         reinterpret_cast<const void *>(&onColorScheme));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SIZE,
+                         reinterpret_cast<const void *>(&onSize));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                         reinterpret_cast<const void *>(&onClipboardWrite));
+    // Scrollback: 10000 lines (byte cap lifted so the line count governs).
+    size_t bytes = SIZE_MAX;
+    size_t lines = 10000;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                         &bytes);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                         &lines);
+    bool blink = false;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                         &blink);
+    applyTheme();
+    ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                            uint32_t(cellW_), uint32_t(cellH_));
+}
+
+void TerminalWidget::applyTheme() {
+    GhosttyColorRgb fg{0x57, 0x52, 0x79};
+    GhosttyColorRgb bg{0xf5, 0xf1, 0xeb};
+    GhosttyColorRgb cursor{0x57, 0x52, 0x79};
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &fg);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor);
+    GhosttyColorRgb palette[256];
+    for (int i = 0; i < 16; ++i) palette[i] = kAnsi[i];
+    for (int i = 0; i < 216; ++i) {
+        auto ch = [](int v) { return uint8_t(v == 0 ? 0 : 55 + 40 * v); };
+        palette[16 + i] = {ch(i / 36), ch((i / 6) % 6), ch(i % 6)};
+    }
+    for (int i = 0; i < 24; ++i) {
+        uint8_t v = uint8_t(8 + 10 * i);
+        palette[232 + i] = {v, v, v};
+    }
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette);
 }
 
 void TerminalWidget::updateCellSize() {
@@ -28,37 +229,15 @@ void TerminalWidget::updateCellSize() {
     cellH_ = qMax(1, fm.height());
 }
 
-TerminalWidget::Line TerminalWidget::blankLine() const {
-    Line line(cols_);
-    for (auto &c : line) { c.bg = pen_.bg; }
-    return line;
-}
-
-void TerminalWidget::ensureScreen() {
-    while (screen_.size() < rows_) screen_.append(blankLine());
-    screen_.resize(rows_);
-    for (auto &line : screen_) line.resize(cols_);
-    scrollBottom_ = qMin(scrollBottom_, rows_ - 1);
-}
-
 void TerminalWidget::resetTerminal() {
-    pen_ = Cell();
-    inverse_ = false;
-    altActive_ = false;
-    mouseReporting_ = mouseSgr_ = appCursorKeys_ = false;
-    wheelAccum_ = 0;
-    altScreen_.clear();
-    scrollback_.clear();
-    screen_.clear();
-    cx_ = cy_ = 0;
-    scrollTop_ = 0;
-    scrollBottom_ = rows_ - 1;
-    wrapPending_ = false;
-    scrollOffset_ = 0;
+    ghostty_terminal_reset(term_);
+    applyTheme(); // reset may restore library default colors
+    ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                            uint32_t(cellW_), uint32_t(cellH_));
+    if (gesture_) ghostty_selection_gesture_reset(gesture_, term_);
     preceding_.clear();
-    parse_ = Parse::Ground;
-    pendingUtf8_.clear();
-    ensureScreen();
+    preedit_.clear();
+    hoverLink_ = LinkSpan();
     update();
 }
 
@@ -66,347 +245,319 @@ void TerminalWidget::setGridSize(int cols, int rows) {
     cols = qBound(20, cols, 512);
     rows = qBound(8, rows, 256);
     if (cols == cols_ && rows == rows_) return;
-    cols_ = cols; rows_ = rows;
-    ensureScreen();
-    cx_ = qMin(cx_, cols_ - 1);
-    cy_ = qMin(cy_, rows_ - 1);
-    scrollTop_ = 0; scrollBottom_ = rows_ - 1;
+    cols_ = cols;
+    rows_ = rows;
+    ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                            uint32_t(cellW_), uint32_t(cellH_));
     update();
 }
 
-void TerminalWidget::resizeEvent(QResizeEvent *) {
+void TerminalWidget::syncGridToWidget() {
     int cols = qMax(20, width() / cellW_);
     int rows = qMax(8, height() / cellH_);
     if (cols != cols_ || rows != rows_) {
         setGridSize(cols, rows);
         emit gridSizeChanged(cols_, rows_);
     }
-}
-
-int TerminalWidget::charWidth(const QString &ch) {
-    if (ch.isEmpty()) return 0;
-    uint cp = ch.unicode()->unicode();
-    if (ch.size() > 1) cp = ch.toUcs4().value(0);
-    // East Asian Wide / Fullwidth ranges (approximation).
-    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
-        (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0x1F300 && cp <= 0x1F9FF) || (cp >= 0x20000 && cp <= 0x3FFFD))
-        return 2;
-    return 1;
-}
-
-void TerminalWidget::scrollUp(int n, bool toScrollback) {
-    for (int i = 0; i < n; ++i) {
-        if (toScrollback && scrollTop_ == 0 && !altActive_) {
-            scrollback_.append(screen_[scrollTop_]);
-            if (scrollback_.size() > 3000) scrollback_.removeFirst();
-        }
-        screen_.remove(scrollTop_);
-        screen_.insert(scrollBottom_, blankLine());
+    if (findBar_ && findOpen_) {
+        findBar_->adjustSize();
+        findBar_->move(qMax(0, width() - findBar_->width() - 12), 8);
+        findBar_->raise();
     }
 }
 
-void TerminalWidget::scrollDown(int n) {
-    for (int i = 0; i < n; ++i) {
-        screen_.remove(scrollBottom_);
-        screen_.insert(scrollTop_, blankLine());
-    }
-}
+void TerminalWidget::resizeEvent(QResizeEvent *) { syncGridToWidget(); }
 
-void TerminalWidget::lineFeed() {
-    wrapPending_ = false;
-    if (cy_ == scrollBottom_) scrollUp(1, true);
-    else if (cy_ < rows_ - 1) cy_++;
-}
-
-void TerminalWidget::putChar(const QString &ch) {
-    int w = charWidth(ch);
-    if (w == 0) return;
-    if (wrapPending_) { cx_ = 0; lineFeed(); }
-    if (cx_ + w > cols_) { cx_ = 0; lineFeed(); }
-    Cell cell = pen_;
-    cell.text = ch;
-    cell.wide = (w == 2);
-    if (inverse_) std::swap(cell.fg, cell.bg);
-    screen_[cy_][cx_] = cell;
-    if (w == 2 && cx_ + 1 < cols_) {
-        Cell spacer = cell;
-        spacer.text = "";
-        spacer.spacer = true;
-        screen_[cy_][cx_ + 1] = spacer;
-    }
-    preceding_ = ch;
-    cx_ += w;
-    if (cx_ >= cols_) { cx_ = cols_ - 1; wrapPending_ = true; }
-    scrollOffset_ = 0;
-}
-
-QColor TerminalWidget::color256(int n) const {
-    static const QColor base[16] = {
-        {0xf2,0xe9,0xe1},{0xb4,0x63,0x7a},{0x28,0x69,0x83},{0xea,0x9d,0x34},
-        {0x56,0x94,0x9f},{0x90,0x7a,0xa9},{0xd7,0x82,0x7e},{0x57,0x52,0x79},
-        {0x98,0x93,0xa5},{0xb4,0x63,0x7a},{0x28,0x69,0x83},{0xea,0x9d,0x34},
-        {0x56,0x94,0x9f},{0x90,0x7a,0xa9},{0xd7,0x82,0x7e},{0x57,0x52,0x79}};
-    if (n < 16) return base[n];
-    if (n >= 232) { int v = 8 + (n - 232) * 10; return QColor(v, v, v); }
-    n -= 16;
-    auto c = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
-    return QColor(c(n / 36), c((n / 6) % 6), c(n % 6));
-}
-
-void TerminalWidget::applySgr(const QVector<int> &params) {
-    QVector<int> p = params.isEmpty() ? QVector<int>{0} : params;
-    for (int i = 0; i < p.size(); ++i) {
-        int v = p[i];
-        if (v == 0) { pen_ = Cell(); inverse_ = false; }
-        else if (v == 1) pen_.bold = true;
-        else if (v == 7) inverse_ = true;
-        else if (v == 22) pen_.bold = false;
-        else if (v == 27) inverse_ = false;
-        else if (v >= 30 && v <= 37) pen_.fg = color256(v - 30);
-        else if (v == 39) pen_.fg = kFg;
-        else if (v >= 40 && v <= 47) pen_.bg = color256(v - 40);
-        else if (v == 49) pen_.bg = kBg;
-        else if (v >= 90 && v <= 97) pen_.fg = color256(v - 90 + 8);
-        else if (v >= 100 && v <= 107) pen_.bg = color256(v - 100 + 8);
-        else if ((v == 38 || v == 48) && i + 1 < p.size()) {
-            QColor color;
-            if (p[i + 1] == 5 && i + 2 < p.size()) { color = color256(p[i + 2]); i += 2; }
-            else if (p[i + 1] == 2 && i + 4 < p.size()) {
-                color = QColor(p[i + 2], p[i + 3], p[i + 4]); i += 4;
-            } else continue;
-            if (v == 38) pen_.fg = color; else pen_.bg = color;
-        }
-    }
-}
-
-void TerminalWidget::handleCsi(char finalByte) {
-    QVector<int> params;
-    for (const auto &part : QString::fromLatin1(csiParams_).split(';'))
-        params.append(part.isEmpty() ? -1 : part.toInt());
-    auto param = [&](int idx, int def) {
-        return idx < params.size() && params[idx] > 0 ? params[idx] : def;
-    };
-    if (csiPrivate_) {
-        bool set = finalByte == 'h';
-        for (int v : params) {
-            if (v == 1049 || v == 47 || v == 1047) {
-                if (set && !altActive_) {
-                    altScreen_ = screen_;
-                    screen_.clear(); ensureScreen();
-                    altActive_ = true;
-                } else if (!set && altActive_) {
-                    screen_ = altScreen_;
-                    altScreen_.clear();
-                    altActive_ = false;
-                    ensureScreen();
-                }
-            } else if (v == 25) cursorVisible_ = set;
-            else if (v == 1) appCursorKeys_ = set;
-            else if (v == 1000 || v == 1002 || v == 1003) mouseReporting_ = set;
-            else if (v == 1006) mouseSgr_ = set;
-        }
-        return;
-    }
-    switch (finalByte) {
-    case 'A': cy_ = qMax(0, cy_ - param(0, 1)); wrapPending_ = false; break;
-    case 'B': cy_ = qMin(rows_ - 1, cy_ + param(0, 1)); wrapPending_ = false; break;
-    case 'C': cx_ = qMin(cols_ - 1, cx_ + param(0, 1)); wrapPending_ = false; break;
-    case 'D': cx_ = qMax(0, cx_ - param(0, 1)); wrapPending_ = false; break;
-    case 'E': cy_ = qMin(rows_ - 1, cy_ + param(0, 1)); cx_ = 0; break;
-    case 'F': cy_ = qMax(0, cy_ - param(0, 1)); cx_ = 0; break;
-    case 'G': cx_ = qBound(0, param(0, 1) - 1, cols_ - 1); break;
-    case 'd': cy_ = qBound(0, param(0, 1) - 1, rows_ - 1); break;
-    case 'H': case 'f':
-        cy_ = qBound(0, param(0, 1) - 1, rows_ - 1);
-        cx_ = qBound(0, param(1, 1) - 1, cols_ - 1);
-        wrapPending_ = false;
-        break;
-    case 'J': {
-        int mode = params.value(0, 0); if (mode < 0) mode = 0;
-        if (mode == 0) {
-            for (int x = cx_; x < cols_; ++x) screen_[cy_][x] = Cell();
-            for (int y = cy_ + 1; y < rows_; ++y) screen_[y] = blankLine();
-        } else if (mode == 1) {
-            for (int y = 0; y < cy_; ++y) screen_[y] = blankLine();
-            for (int x = 0; x <= cx_; ++x) screen_[cy_][x] = Cell();
-        } else {
-            for (int y = 0; y < rows_; ++y) screen_[y] = blankLine();
-            if (mode == 3) scrollback_.clear();
-        }
-        break;
-    }
-    case 'K': {
-        int mode = params.value(0, 0); if (mode < 0) mode = 0;
-        int from = mode == 1 ? 0 : (mode == 2 ? 0 : cx_);
-        int to = mode == 1 ? cx_ : cols_ - 1;
-        for (int x = from; x <= to; ++x) { screen_[cy_][x] = Cell(); screen_[cy_][x].bg = pen_.bg; }
-        break;
-    }
-    case 'L': // insert lines
-        if (cy_ >= scrollTop_ && cy_ <= scrollBottom_) {
-            int saveTop = scrollTop_; scrollTop_ = cy_;
-            scrollDown(param(0, 1)); scrollTop_ = saveTop;
-        }
-        break;
-    case 'M': // delete lines
-        if (cy_ >= scrollTop_ && cy_ <= scrollBottom_) {
-            int saveTop = scrollTop_; scrollTop_ = cy_;
-            scrollUp(param(0, 1), false); scrollTop_ = saveTop;
-        }
-        break;
-    case 'P': { // delete chars
-        int n = param(0, 1);
-        auto &line = screen_[cy_];
-        for (int x = cx_; x < cols_; ++x)
-            line[x] = x + n < cols_ ? line[x + n] : Cell();
-        break;
-    }
-    case '@': { // insert blank chars
-        int n = param(0, 1);
-        auto &line = screen_[cy_];
-        for (int x = cols_ - 1; x >= cx_; --x)
-            line[x] = x - n >= cx_ ? line[x - n] : Cell();
-        break;
-    }
-    case 'X':
-        for (int x = cx_; x < qMin(cols_, cx_ + param(0, 1)); ++x) screen_[cy_][x] = Cell();
-        break;
-    case 'S': scrollUp(param(0, 1), true); break;
-    case 'T': scrollDown(param(0, 1)); break;
-    case 'r':
-        scrollTop_ = qBound(0, param(0, 1) - 1, rows_ - 1);
-        scrollBottom_ = qBound(scrollTop_, param(1, rows_) - 1, rows_ - 1);
-        cx_ = cy_ = 0;
-        break;
-    case 's': savedX_ = cx_; savedY_ = cy_; break;
-    case 'u': cx_ = savedX_; cy_ = savedY_; break;
-    case 'm': {
-        QVector<int> clean;
-        for (int v : params) clean.append(v < 0 ? 0 : v);
-        applySgr(clean);
-        break;
-    }
-    case 'b': // REP: repeat preceding graphic char
-        if (!preceding_.isEmpty()) {
-            int n = qMin(param(0, 1), 100000);
-            QString ch = preceding_;
-            for (int i = 0; i < n; ++i) putChar(ch);
-        }
-        break;
-    default: break;
-    }
+void TerminalWidget::setTerminalFont(const QFont &font) {
+    font_ = font;
+    font_.setStyleHint(QFont::Monospace);
+    font_.setFixedPitch(true);
+    updateCellSize();
+    // Cell pixel size changed even if the grid did not.
+    ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                            uint32_t(cellW_), uint32_t(cellH_));
+    syncGridToWidget();
+    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    update();
 }
 
 void TerminalWidget::feed(const QByteArray &data) {
-    QByteArray buf = pendingUtf8_ + data;
-    pendingUtf8_.clear();
-    int i = 0;
-    while (i < buf.size()) {
-        unsigned char byte = buf[i];
-        switch (parse_) {
-        case Parse::Ground:
-            if (byte == 0x1B) { parse_ = Parse::Esc; i++; }
-            else if (byte == '\r') { cx_ = 0; wrapPending_ = false; i++; }
-            else if (byte == '\n' || byte == 0x0B || byte == 0x0C) { lineFeed(); i++; }
-            else if (byte == '\b') { cx_ = qMax(0, cx_ - 1); wrapPending_ = false; i++; }
-            else if (byte == '\t') { cx_ = qMin(cols_ - 1, (cx_ / 8 + 1) * 8); i++; }
-            else if (byte < 0x20 || byte == 0x7F) { i++; }
-            else {
-                int len = byte < 0x80 ? 1 : byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 0;
-                if (len == 0) { i++; continue; }
-                if (i + len > buf.size()) { pendingUtf8_ = buf.mid(i); i = buf.size(); break; }
-                putChar(QString::fromUtf8(buf.mid(i, len)));
-                i += len;
-            }
-            break;
-        case Parse::Esc:
-            if (byte == '[') { parse_ = Parse::Csi; csiParams_.clear(); csiPrivate_ = false; i++; }
-            else if (byte == ']' || byte == 'P' || byte == 'X' || byte == '^' || byte == '_') {
-                parse_ = Parse::Osc; i++;
-            } else if (byte == '(' || byte == ')' || byte == '*' || byte == '+' || byte == '#') {
-                parse_ = Parse::Charset; i++;
-            } else if (byte == '7') { savedX_ = cx_; savedY_ = cy_; parse_ = Parse::Ground; i++; }
-            else if (byte == '8') { cx_ = savedX_; cy_ = savedY_; parse_ = Parse::Ground; i++; }
-            else if (byte == 'M') { // reverse index
-                if (cy_ == scrollTop_) scrollDown(1); else cy_ = qMax(0, cy_ - 1);
-                parse_ = Parse::Ground; i++;
-            } else if (byte == 'D') { lineFeed(); parse_ = Parse::Ground; i++; }
-            else if (byte == 'E') { cx_ = 0; lineFeed(); parse_ = Parse::Ground; i++; }
-            else if (byte == 'c') { resetTerminal(); i++; }
-            else { parse_ = Parse::Ground; i++; }
-            break;
-        case Parse::Charset:
-            parse_ = Parse::Ground; i++;
-            break;
-        case Parse::Osc:
-            if (byte == 0x07) { parse_ = Parse::Ground; i++; }
-            else if (byte == 0x1B && i + 1 < buf.size() && buf[i + 1] == '\\') {
-                parse_ = Parse::Ground; i += 2;
-            } else if (byte == 0x1B && i + 1 >= buf.size()) {
-                pendingUtf8_ = buf.mid(i); i = buf.size();
-            } else i++;
-            break;
-        case Parse::Csi:
-            if (byte >= 0x40 && byte <= 0x7E) {
-                handleCsi(char(byte));
-                parse_ = Parse::Ground;
-                i++;
-            } else {
-                if (byte == '?') csiPrivate_ = true;
-                else if (byte >= 0x30 && byte <= 0x3F) csiParams_.append(char(byte));
-                i++;
-            }
-            break;
-        }
-    }
+    if (data.isEmpty()) return;
+    ghostty_terminal_vt_write(
+        term_, reinterpret_cast<const uint8_t *>(data.constData()),
+        size_t(data.size()));
+    if (findOpen_) refreshSearchMatches();
     update();
     if (hasFocus())
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
 }
 
+bool TerminalWidget::viewportPinned() const {
+    bool pinned = true;
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE,
+                         &pinned);
+    return pinned;
+}
+
+bool TerminalWidget::mouseTracking() const {
+    bool on = false;
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &on);
+    return on;
+}
+
+bool TerminalWidget::altScreen() const {
+    GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+    return screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+}
+
+bool TerminalWidget::modeEnabled(int mode) const {
+    GhosttyTerminalModeConfig cfg{ghostty_mode_new(uint16_t(mode), false),
+                                  false};
+    return ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_MODE, &cfg) ==
+               GHOSTTY_SUCCESS &&
+           cfg.value;
+}
+
+void TerminalWidget::scrollToBottom() {
+    GhosttyTerminalScrollViewport v{};
+    v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+    ghostty_terminal_scroll_viewport(term_, v);
+}
+
+// --- Rendering -------------------------------------------------------
+// One render-state snapshot per paint: rows/cells with resolved
+// fg/bg colors and styles. Selection comes from the row selection
+// range; search highlights and the hover link are overlaid after.
 void TerminalWidget::paintEvent(QPaintEvent *) {
     QPainter painter(this);
-    painter.fillRect(rect(), kBg);
-    painter.setFont(font_);
+    ghostty_render_state_update(render_, term_);
+
+    GhosttyRenderStateColors colors{};
+    colors.size = sizeof(colors);
+    QColor bg = kBg, fg = kFg;
+    if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_COLORS,
+                                 &colors) == GHOSTTY_SUCCESS) {
+        bg = toQColor(colors.background);
+        fg = toQColor(colors.foreground);
+    }
+    painter.fillRect(rect(), bg);
+
+    GhosttyRenderStateCursor cursor{};
+    cursor.size = sizeof(cursor);
+    ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                             &cursor);
+    cursorInViewport_ = cursor.viewport_has_value;
+    if (cursor.viewport_has_value) {
+        cursorCol_ = cursor.viewport_x;
+        cursorRow_ = cursor.viewport_y;
+    }
+
     QFont boldFont = font_;
     boldFont.setBold(true);
-    int total = scrollback_.size() + rows_;
-    int startLine = total - rows_ - scrollOffset_;
+    QFont italicFont = font_;
+    italicFont.setItalic(true);
+    QFont boldItalicFont = boldFont;
+    boldItalicFont.setItalic(true);
     QFontMetrics fm(font_);
     int baseline = fm.ascent();
-    for (int row = 0; row < rows_; ++row) {
-        int idx = startLine + row;
-        const Line *line = nullptr;
-        if (idx >= 0 && idx < scrollback_.size()) line = &scrollback_[idx];
-        else if (idx >= scrollback_.size() && idx < total) line = &screen_[idx - scrollback_.size()];
-        if (!line) continue;
-        for (int x = 0; x < qMin(cols_, line->size()); ++x) {
-            const Cell &cell = (*line)[x];
-            QRect rect(x * cellW_, row * cellH_, cellW_ * (cell.wide ? 2 : 1), cellH_);
-            if (cell.bg != kBg) painter.fillRect(rect, cell.bg);
-            if (!cell.spacer && !cell.text.trimmed().isEmpty()) {
-                painter.setFont(cell.bold ? boldFont : font_);
-                painter.setPen(cell.fg);
-                painter.drawText(rect.x(), rect.y() + baseline, cell.text);
+
+    ghostty_render_state_get(render_,
+                             GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                             &rowIter_);
+    QVector<uint32_t> graphemeBuf;
+    while (ghostty_render_state_row_iterator_next(rowIter_)) {
+        int32_t viewportY = 0;
+        ghostty_render_state_row_get(
+            rowIter_, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &viewportY);
+        if (viewportY < 0 || viewportY >= rows_) continue;
+        GhosttyRenderStateRowSelection rowSel{};
+        rowSel.size = sizeof(rowSel);
+        bool hasSel = ghostty_render_state_row_get(
+                          rowIter_, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
+                          &rowSel) == GHOSTTY_SUCCESS;
+        ghostty_render_state_row_get(rowIter_,
+                                     GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                     &rowCells_);
+        int x = 0;
+        while (ghostty_render_state_row_cells_next(rowCells_)) {
+            GhosttyCell rawCell = 0;
+            GhosttyStyle style{};
+            uint32_t graphemesLen = 0;
+            ghostty_render_state_row_cells_get(
+                rowCells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &rawCell);
+            ghostty_render_state_row_cells_get(
+                rowCells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
+            ghostty_render_state_row_cells_get(
+                rowCells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
+                &graphemesLen);
+            GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+            ghostty_cell_get(rawCell, GHOSTTY_CELL_DATA_WIDE, &wide);
+            int cellCols = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1;
+            QRect cellRect(x * cellW_, viewportY * cellH_, cellW_ * cellCols,
+                           cellH_);
+
+            GhosttyColorRgb cellBg{}, cellFg{};
+            bool hasBg = ghostty_render_state_row_cells_get(
+                             rowCells_,
+                             GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                             &cellBg) == GHOSTTY_SUCCESS;
+            bool hasFg = ghostty_render_state_row_cells_get(
+                             rowCells_,
+                             GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                             &cellFg) == GHOSTTY_SUCCESS;
+            QColor drawBg = hasBg ? toQColor(cellBg) : bg;
+            QColor drawFg = hasFg ? toQColor(cellFg) : fg;
+            if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE)
+                std::swap(drawBg, drawFg);
+            bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
+            if (selected) drawBg = kSelection;
+            if (drawBg != bg) painter.fillRect(cellRect, drawBg);
+
+            if (graphemesLen > 0 &&
+                wide != GHOSTTY_CELL_WIDE_SPACER_TAIL &&
+                wide != GHOSTTY_CELL_WIDE_SPACER_HEAD &&
+                !(style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) {
+                if (graphemeBuf.size() < int(graphemesLen))
+                    graphemeBuf.resize(int(graphemesLen));
+                GhosttyCodepointBuffer buf{graphemeBuf.data(),
+                                           size_t(graphemeBuf.size()), 0};
+                if (ghostty_render_state_row_cells_get(
+                        rowCells_,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                        &buf) == GHOSTTY_OUT_OF_SPACE) {
+                    graphemeBuf.resize(int(buf.len));
+                    buf = {graphemeBuf.data(), size_t(graphemeBuf.size()), 0};
+                    ghostty_render_state_row_cells_get(
+                        rowCells_,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                        &buf);
+                }
+                QString text;
+                for (size_t i = 0; i < buf.len && i < size_t(graphemeBuf.size());
+                     ++i)
+                    text += QString::fromUcs4(reinterpret_cast<const char32_t *>(&graphemeBuf[int(i)]), 1);
+                if (!text.trimmed().isEmpty()) {
+                    bool bold = style.flags & GHOSTTY_STYLE_FLAG_BOLD;
+                    bool italic = style.flags & GHOSTTY_STYLE_FLAG_ITALIC;
+                    painter.setFont(bold && italic ? boldItalicFont
+                                    : bold         ? boldFont
+                                    : italic       ? italicFont
+                                                   : font_);
+                    QColor textFg = drawFg;
+                    if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
+                        textFg = QColor::fromRgbF(
+                            textFg.redF() * 0.58 + drawBg.redF() * 0.42,
+                            textFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
+                            textFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
+                    painter.setPen(textFg);
+                    painter.drawText(cellRect.x(), cellRect.y() + baseline,
+                                     text);
+                }
             }
+            // Underline (single/double/curly/dotted/dashed all drawn
+            // as a line; curly approximated) and strikethrough.
+            int underline = GHOSTTY_STYLE_UNDERLINE(style);
+            if (underline != 0) {
+                QColor uc = drawFg;
+                if (style.underline_color.tag == GHOSTTY_STYLE_COLOR_RGB)
+                    uc = toQColor(style.underline_color.value.rgb);
+                else if (style.underline_color.tag ==
+                         GHOSTTY_STYLE_COLOR_PALETTE)
+                    uc = toQColor(colors.palette[style.underline_color.value
+                                                     .palette]);
+                painter.setPen(uc);
+                int uy = cellRect.y() + baseline + 2;
+                painter.drawLine(cellRect.x(), uy,
+                                 cellRect.x() + cellRect.width() - 1, uy);
+                if (underline == 2) // double
+                    painter.drawLine(cellRect.x(), uy + 2,
+                                     cellRect.x() + cellRect.width() - 1,
+                                     uy + 2);
+            }
+            if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) {
+                painter.setPen(drawFg);
+                int sy = cellRect.y() + cellH_ / 2;
+                painter.drawLine(cellRect.x(), sy,
+                                 cellRect.x() + cellRect.width() - 1, sy);
+            }
+            // The iterator yields every cell, spacer tails included;
+            // a wide glyph is drawn across its two cells.
+            x += 1;
         }
     }
-    if (cursorVisible_ && scrollOffset_ == 0 && hasFocus()) {
-        QRect rect(cx_ * cellW_, cy_ * cellH_, cellW_, cellH_);
-        painter.fillRect(rect, kCursor);
-        if (cy_ < screen_.size() && cx_ < screen_[cy_].size()) {
-            painter.setPen(kBg);
-            painter.setFont(font_);
-            painter.drawText(rect.x(), rect.y() + baseline, screen_[cy_][cx_].text);
+
+    // Search highlights.
+    if (findOpen_) {
+        QRect selectedRect;
+        bool hasSelected = false;
+        for (const QRect &r : searchHighlightRects(&hasSelected, &selectedRect)) {
+            QColor c = kSearchHit;
+            c.setAlpha(110);
+            painter.fillRect(r, c);
+        }
+        if (hasSelected) {
+            QColor c = kSearchCurrent;
+            c.setAlpha(160);
+            painter.fillRect(selectedRect, c);
         }
     }
-    if (!preedit_.isEmpty() && scrollOffset_ == 0) {
+
+    // Hover link underline (Ctrl held: pointer cursor set in move).
+    if (hoverLink_.row >= 0 && ctrlHeld_) {
+        painter.setPen(kFg);
+        int y = (hoverLink_.row + 1) * cellH_ - 2;
+        painter.drawLine(hoverLink_.startCol * cellW_, y,
+                         hoverLink_.endCol * cellW_ - 1, y);
+    }
+
+    // Cursor (block/bar/underline/hollow per DECSCUSR), only when the
+    // viewport is pinned to the active area and we have focus.
+    if (cursor.visible && cursor.viewport_has_value && hasFocus()) {
+        int cx = cursor.viewport_x, cy = cursor.viewport_y;
+        QRect cellRect(cx * cellW_, cy * cellH_, cellW_, cellH_);
+        QColor cursorColor = colors.cursor_has_value
+                                 ? toQColor(colors.cursor)
+                                 : kCursor;
+        switch (cursor.visual_style) {
+        case GHOSTTY_CURSOR_STYLE_BAR:
+            painter.fillRect(QRect(cellRect.x(), cellRect.y(), 2, cellH_),
+                             cursorColor);
+            break;
+        case GHOSTTY_CURSOR_STYLE_UNDERLINE:
+            painter.fillRect(
+                QRect(cellRect.x(), cellRect.bottom() - 1, cellW_, 2),
+                cursorColor);
+            break;
+        case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW:
+            painter.setPen(cursorColor);
+            painter.drawRect(cellRect.adjusted(0, 0, -1, -1));
+            break;
+        default: { // block: redraw the cell glyph in bg color
+            painter.fillRect(cellRect, cursorColor);
+            QVector<int> colOfChar;
+            QString row = rowText(cy, &colOfChar);
+            QString text;
+            for (int i = 0; i < colOfChar.size(); ++i)
+                if (colOfChar[i] == cx) { text = row.mid(i, 1); break; }
+            if (!text.trimmed().isEmpty()) {
+                painter.setFont(font_);
+                painter.setPen(bg);
+                painter.drawText(cellRect.x(), cellRect.y() + baseline, text);
+            }
+            break;
+        }
+        }
+    }
+
+    // IME preedit overlay at the cursor.
+    if (!preedit_.isEmpty() && cursorInViewport_) {
         int w = 0;
-        for (const QChar &ch : preedit_) w += charWidth(QString(ch));
-        QRect rect(cx_ * cellW_, cy_ * cellH_, qMax(cellW_, w * cellW_), cellH_);
-        painter.fillRect(rect, QColor(0xdf, 0xda, 0xd9)); // selection
+        for (uint cp : preedit_.toUcs4())
+            w += ghostty_unicode_codepoint_width(cp);
+        QRect rect(cursorCol_ * cellW_, cursorRow_ * cellH_,
+                   qMax(cellW_, w * cellW_), cellH_);
+        painter.fillRect(rect, kSelection);
         painter.setPen(kFg);
         QFont underline = font_;
         underline.setUnderline(true);
@@ -415,58 +566,168 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     }
 }
 
-void TerminalWidget::wheelEvent(QWheelEvent *event) {
-    // One notch (120) = 3 lines; carry sub-notch deltas (trackpads).
-    int delta = event->angleDelta().y();
-    if (delta == 0) delta = event->pixelDelta().y() * 2;
-    if (delta == 0) { event->ignore(); return; }
-    wheelAccum_ += delta;
-    int lines = wheelAccum_ / 40;
-    if (lines == 0) { event->accept(); return; }
-    wheelAccum_ -= lines * 40;
-    lines = qBound(-30, lines, 30);
-    bool up = lines > 0;
-    int count = qAbs(lines);
-    bool shift = event->modifiers() & Qt::ShiftModifier;
-    if (!shift && mouseReporting_) {
-        // Agent TUIs (pi/Codex/Claude) enable mouse reporting and
-        // scroll themselves: forward SGR wheel (64=up, 65=down)
-        // at the pointer cell; X10 encoding if SGR not enabled.
-        int col = qBound(1, int(event->position().x()) / cellW_ + 1, cols_);
-        int row = qBound(1, int(event->position().y()) / cellH_ + 1, rows_);
-        QByteArray out;
-        for (int i = 0; i < count; ++i) {
-            if (mouseSgr_) {
-                out += QStringLiteral("\x1b[<%1;%2;%3M")
-                           .arg(up ? 64 : 65).arg(col).arg(row).toLatin1();
-            } else {
-                out += "\x1b[M";
-                out += char((up ? 64 : 65) + 32);
-                out += char(qMin(col, 223) + 32);
-                out += char(qMin(row, 223) + 32);
-            }
-        }
-        scrollOffset_ = 0;
-        emit inputBytes(out);
-    } else if (!shift && altActive_) {
-        // Alt-screen without mouse mode: arrow keys, like the
-        // iOS client (DECCKM-aware).
-        QByteArray key = appCursorKeys_ ? (up ? "\x1bOA" : "\x1bOB")
-                                        : (up ? "\x1b[A" : "\x1b[B");
-        QByteArray out;
-        for (int i = 0; i < count; ++i) out += key;
-        scrollOffset_ = 0;
-        emit inputBytes(out);
-    } else {
-        // Normal screen (or Shift override): local scrollback.
-        scrollOffset_ = qBound(0, scrollOffset_ + lines,
-                               int(scrollback_.size()));
-        update();
+// --- Keyboard --------------------------------------------------------
+// Keys go through the library encoder (legacy + Kitty protocols,
+// DECCKM/keypad modes synced from the terminal). Plain text input
+// without Ctrl/Alt is sent as UTF-8 directly, which is also how IME
+// commits arrive. Ctrl+C stays SIGINT (0x03 via the encoder);
+// copy/paste/find are intercepted before encoding.
+static GhosttyKey toGhosttyKey(int qtKey) {
+    if (qtKey >= Qt::Key_A && qtKey <= Qt::Key_Z)
+        return GhosttyKey(GHOSTTY_KEY_A + (qtKey - Qt::Key_A));
+    if (qtKey >= Qt::Key_0 && qtKey <= Qt::Key_9)
+        return GhosttyKey(GHOSTTY_KEY_DIGIT_0 + (qtKey - Qt::Key_0));
+    if (qtKey >= Qt::Key_F1 && qtKey <= Qt::Key_F25)
+        return GhosttyKey(GHOSTTY_KEY_F1 + (qtKey - Qt::Key_F1));
+    switch (qtKey) {
+    case Qt::Key_Return: case Qt::Key_Enter: return GHOSTTY_KEY_ENTER;
+    case Qt::Key_Backspace: return GHOSTTY_KEY_BACKSPACE;
+    case Qt::Key_Tab: case Qt::Key_Backtab: return GHOSTTY_KEY_TAB;
+    case Qt::Key_Escape: return GHOSTTY_KEY_ESCAPE;
+    case Qt::Key_Space: return GHOSTTY_KEY_SPACE;
+    case Qt::Key_Up: return GHOSTTY_KEY_ARROW_UP;
+    case Qt::Key_Down: return GHOSTTY_KEY_ARROW_DOWN;
+    case Qt::Key_Left: return GHOSTTY_KEY_ARROW_LEFT;
+    case Qt::Key_Right: return GHOSTTY_KEY_ARROW_RIGHT;
+    case Qt::Key_Home: return GHOSTTY_KEY_HOME;
+    case Qt::Key_End: return GHOSTTY_KEY_END;
+    case Qt::Key_PageUp: return GHOSTTY_KEY_PAGE_UP;
+    case Qt::Key_PageDown: return GHOSTTY_KEY_PAGE_DOWN;
+    case Qt::Key_Delete: return GHOSTTY_KEY_DELETE;
+    case Qt::Key_Insert: return GHOSTTY_KEY_INSERT;
+    case Qt::Key_Minus: return GHOSTTY_KEY_MINUS;
+    case Qt::Key_Equal: return GHOSTTY_KEY_EQUAL;
+    case Qt::Key_BracketLeft: return GHOSTTY_KEY_BRACKET_LEFT;
+    case Qt::Key_BracketRight: return GHOSTTY_KEY_BRACKET_RIGHT;
+    case Qt::Key_Backslash: return GHOSTTY_KEY_BACKSLASH;
+    case Qt::Key_Semicolon: return GHOSTTY_KEY_SEMICOLON;
+    case Qt::Key_Apostrophe: return GHOSTTY_KEY_QUOTE;
+    case Qt::Key_Comma: return GHOSTTY_KEY_COMMA;
+    case Qt::Key_Period: return GHOSTTY_KEY_PERIOD;
+    case Qt::Key_Slash: return GHOSTTY_KEY_SLASH;
+    case Qt::Key_QuoteLeft: return GHOSTTY_KEY_BACKQUOTE;
+    default: return GHOSTTY_KEY_UNIDENTIFIED;
     }
-    event->accept();
 }
 
-void TerminalWidget::mousePressEvent(QMouseEvent *) { setFocus(); }
+bool TerminalWidget::encodeKey(QKeyEvent *event, bool release,
+                               QByteArray *out) {
+    GhosttyKey key = toGhosttyKey(event->key());
+    bool ctrl = event->modifiers() & Qt::ControlModifier;
+    bool alt = event->modifiers() & Qt::AltModifier;
+    QString text = event->text();
+    // Plain printable input (no Ctrl/Alt): send UTF-8 as-is. The
+    // encoder would do the same, but this preserves layout text
+    // (dead keys, AltGr characters) exactly as Qt composed it.
+    if (!release && !ctrl && !alt && key == GHOSTTY_KEY_UNIDENTIFIED &&
+        !text.isEmpty() && text[0] >= QChar(0x20)) {
+        *out = text.toUtf8();
+        return true;
+    }
+    if (key == GHOSTTY_KEY_UNIDENTIFIED) return false;
+    ghostty_key_encoder_set_from_terminal(keyEnc_, term_);
+    bool altEsc = true;
+    ghostty_key_encoder_set(keyEnc_, GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX,
+                            &altEsc);
+    ghostty_key_event_set_action(
+        keyEvent_, release ? GHOSTTY_KEY_ACTION_RELEASE
+                           : (event->isAutoRepeat()
+                                  ? GHOSTTY_KEY_ACTION_REPEAT
+                                  : GHOSTTY_KEY_ACTION_PRESS));
+    ghostty_key_event_set_key(keyEvent_, key);
+    GhosttyMods mods = toMods(event->modifiers());
+    if (event->key() == Qt::Key_Backtab) mods |= GHOSTTY_MODS_SHIFT;
+    ghostty_key_event_set_mods(keyEvent_, mods);
+    ghostty_key_event_set_consumed_mods(
+        keyEvent_, (mods & GHOSTTY_MODS_SHIFT) && !text.isEmpty() &&
+                           !ctrl && !alt
+                       ? GHOSTTY_MODS_SHIFT
+                       : GhosttyMods(0));
+    QByteArray utf8 = (ctrl || alt) ? QByteArray() : text.toUtf8();
+    GhosttyString utf8Str{reinterpret_cast<const uint8_t *>(utf8.constData()),
+                          size_t(utf8.size())};
+    ghostty_key_event_set_utf8(keyEvent_, utf8Str);
+    uint32_t unshifted = 0;
+    if (event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z)
+        unshifted = uint32_t('a' + (event->key() - Qt::Key_A));
+    else if (event->key() >= Qt::Key_0 && event->key() <= Qt::Key_9)
+        unshifted = uint32_t('0' + (event->key() - Qt::Key_0));
+    ghostty_key_event_set_unshifted_codepoint(keyEvent_, unshifted);
+    uint8_t buf[128];
+    size_t written = 0;
+    GhosttyResult rc = ghostty_key_encoder_encode(keyEnc_, keyEvent_, buf,
+                                                  sizeof(buf), &written);
+    GhosttyString empty{nullptr, 0};
+    ghostty_key_event_set_utf8(keyEvent_, empty);
+    if (rc != GHOSTTY_SUCCESS || written == 0) return false;
+    *out = QByteArray(reinterpret_cast<const char *>(buf), int(written));
+    return true;
+}
+
+void TerminalWidget::keyPressEvent(QKeyEvent *event) {
+    bool ctrl = event->modifiers() & Qt::ControlModifier;
+    bool shift = event->modifiers() & Qt::ShiftModifier;
+    if (ctrl && shift && event->key() == Qt::Key_C) { copySelection(); return; }
+    if (ctrl && shift && event->key() == Qt::Key_V) { pasteClipboard(); return; }
+    if (ctrl && !shift && event->key() == Qt::Key_F) { openFind(); return; }
+    if (ctrl && shift && event->key() == Qt::Key_A) {
+        GhosttySelection sel{};
+        if (ghostty_terminal_select_all(term_, &sel) == GHOSTTY_SUCCESS) {
+            ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+            update();
+        }
+        return;
+    }
+    // Shift+PageUp/PageDown scrolls local scrollback (xterm style);
+    // plain PageUp/PageDown goes to the program.
+    if (shift && (event->key() == Qt::Key_PageUp ||
+                  event->key() == Qt::Key_PageDown)) {
+        GhosttyTerminalScrollViewport v{};
+        v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+        v.value.delta = event->key() == Qt::Key_PageUp ? -rows_ : rows_;
+        ghostty_terminal_scroll_viewport(term_, v);
+        update();
+        return;
+    }
+    QByteArray out;
+    if (encodeKey(event, false, &out)) {
+        scrollToBottom();
+        clearSelection();
+        emit inputBytes(out);
+    }
+}
+
+void TerminalWidget::keyReleaseEvent(QKeyEvent *event) {
+    // Only meaningful under the Kitty keyboard protocol (report
+    // events); the encoder emits nothing in legacy mode.
+    QByteArray out;
+    if (encodeKey(event, true, &out)) emit inputBytes(out);
+}
+
+void TerminalWidget::sendFocus(bool gained) {
+    if (!modeEnabled(1004)) return; // focus reporting (DECSET 1004)
+    uint8_t buf[16];
+    size_t written = 0;
+    if (ghostty_focus_encode(gained ? GHOSTTY_FOCUS_GAINED
+                                    : GHOSTTY_FOCUS_LOST,
+                             buf, sizeof(buf), &written) == GHOSTTY_SUCCESS &&
+        written > 0)
+        emit inputBytes(
+            QByteArray(reinterpret_cast<const char *>(buf), int(written)));
+}
+
+void TerminalWidget::focusInEvent(QFocusEvent *event) {
+    QWidget::focusInEvent(event);
+    sendFocus(true);
+    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    update();
+}
+
+void TerminalWidget::focusOutEvent(QFocusEvent *event) {
+    QWidget::focusOutEvent(event);
+    sendFocus(false);
+    update();
+}
 
 bool TerminalWidget::event(QEvent *e) {
     if (e->type() == QEvent::InputMethod) {
@@ -474,6 +735,7 @@ bool TerminalWidget::event(QEvent *e) {
         preedit_ = ime->preeditString();
         if (!ime->commitString().isEmpty()) {
             preedit_.clear();
+            scrollToBottom();
             emit inputBytes(ime->commitString().toUtf8());
         }
         update();
@@ -489,7 +751,8 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     case Qt::ImEnabled:
         return true;
     case Qt::ImCursorRectangle:
-        return QRect(cx_ * cellW_, cy_ * cellH_, cellW_, cellH_);
+        return QRect(cursorCol_ * cellW_, cursorRow_ * cellH_, cellW_,
+                     cellH_);
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:
@@ -503,70 +766,694 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     }
 }
 
-void TerminalWidget::focusInEvent(QFocusEvent *event) {
-    QWidget::focusInEvent(event);
-    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+// --- Mouse, selection, clipboard, paste ------------------------------
+QPoint TerminalWidget::cellAt(const QPoint &pos) const {
+    return QPoint(qBound(0, pos.x() / cellW_, cols_ - 1),
+                  qBound(0, pos.y() / cellH_, rows_ - 1));
+}
+
+bool TerminalWidget::gridRefAt(const QPoint &pos, void *outRef) const {
+    QPoint cell = cellAt(pos);
+    GhosttyPoint point{};
+    point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+    point.value.coordinate.x = uint16_t(cell.x());
+    point.value.coordinate.y = uint32_t(cell.y());
+    return ghostty_terminal_grid_ref(
+               term_, point, static_cast<GhosttyGridRef *>(outRef)) ==
+           GHOSTTY_SUCCESS;
+}
+
+bool TerminalWidget::encodeMouse(int action, int button,
+                                 Qt::KeyboardModifiers mods,
+                                 const QPointF &pos, QByteArray *out) {
+    ghostty_mouse_encoder_set_from_terminal(mouseEnc_, term_);
+    GhosttyMouseEncoderSize size{};
+    size.size = sizeof(size);
+    size.screen_width = uint32_t(width());
+    size.screen_height = uint32_t(height());
+    size.cell_width = uint32_t(cellW_);
+    size.cell_height = uint32_t(cellH_);
+    ghostty_mouse_encoder_set(mouseEnc_, GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+                              &size);
+    bool anyPressed = QApplication::mouseButtons() != Qt::NoButton;
+    ghostty_mouse_encoder_set(mouseEnc_,
+                              GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                              &anyPressed);
+    ghostty_mouse_event_set_action(mouseEvent_, GhosttyMouseAction(action));
+    if (button > 0)
+        ghostty_mouse_event_set_button(mouseEvent_,
+                                       GhosttyMouseButton(button));
+    else
+        ghostty_mouse_event_clear_button(mouseEvent_);
+    ghostty_mouse_event_set_mods(mouseEvent_, toMods(mods));
+    GhosttyMousePosition mp{float(pos.x()), float(pos.y())};
+    ghostty_mouse_event_set_position(mouseEvent_, mp);
+    uint8_t buf[64];
+    size_t written = 0;
+    if (ghostty_mouse_encoder_encode(mouseEnc_, mouseEvent_, buf,
+                                     sizeof(buf), &written) !=
+            GHOSTTY_SUCCESS ||
+        written == 0)
+        return false;
+    *out = QByteArray(reinterpret_cast<const char *>(buf), int(written));
+    return true;
+}
+
+static int toGhosttyButton(Qt::MouseButton button) {
+    switch (button) {
+    case Qt::LeftButton: return GHOSTTY_MOUSE_BUTTON_LEFT;
+    case Qt::RightButton: return GHOSTTY_MOUSE_BUTTON_RIGHT;
+    case Qt::MiddleButton: return GHOSTTY_MOUSE_BUTTON_MIDDLE;
+    case Qt::BackButton: return GHOSTTY_MOUSE_BUTTON_FOUR;
+    case Qt::ForwardButton: return GHOSTTY_MOUSE_BUTTON_FIVE;
+    default: return 0;
+    }
+}
+
+void TerminalWidget::gesturePress(const QPoint &pos) {
+    GhosttyGridRef ref{};
+    if (!gridRefAt(pos, &ref)) return;
+    GhosttySelectionGestureEvent ev = nullptr;
+    if (ghostty_selection_gesture_event_new(
+            nullptr, &ev, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS) !=
+        GHOSTTY_SUCCESS)
+        return;
+    GhosttySurfacePosition p{double(pos.x()), double(pos.y())};
+    uint64_t nowNs = uint64_t(QDateTime::currentMSecsSinceEpoch()) * 1000000;
+    double repeatDistance = cellW_ * 2;
+    uint64_t repeatIntervalNs =
+        uint64_t(QApplication::doubleClickInterval()) * 1000000;
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &p);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &nowNs);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
+        &repeatDistance);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
+        &repeatIntervalNs);
+    GhosttySelection sel{};
+    if (ghostty_selection_gesture_event(gesture_, term_, ev, &sel) ==
+        GHOSTTY_SUCCESS)
+        ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    ghostty_selection_gesture_event_free(ev);
     update();
 }
 
-void TerminalWidget::setTerminalFont(const QFont &font) {
-    font_ = font;
-    font_.setStyleHint(QFont::Monospace);
-    font_.setFixedPitch(true);
-    updateCellSize();
-    int cols = qMax(20, width() / cellW_);
-    int rows = qMax(8, height() / cellH_);
-    if (cols != cols_ || rows != rows_) {
-        setGridSize(cols, rows);
-        emit gridSizeChanged(cols_, rows_);
-    }
-    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+void TerminalWidget::gestureDrag(const QPoint &pos) {
+    GhosttyGridRef ref{};
+    if (!gridRefAt(pos, &ref)) return;
+    GhosttySelectionGestureEvent ev = nullptr;
+    if (ghostty_selection_gesture_event_new(
+            nullptr, &ev, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG) !=
+        GHOSTTY_SUCCESS)
+        return;
+    GhosttySurfacePosition p{double(pos.x()), double(pos.y())};
+    GhosttySelectionGestureGeometry geo{uint32_t(cols_), uint32_t(cellW_), 0,
+                                        uint32_t(height())};
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &p);
+    ghostty_selection_gesture_event_set(
+        ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo);
+    GhosttySelection sel{};
+    if (ghostty_selection_gesture_event(gesture_, term_, ev, &sel) ==
+        GHOSTTY_SUCCESS)
+        ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    ghostty_selection_gesture_event_free(ev);
+    // Arm autoscroll while dragging beyond the top/bottom edge.
+    GhosttySelectionGestureAutoscroll dir =
+        GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+    ghostty_selection_gesture_get(gesture_, term_,
+                                  GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL,
+                                  &dir);
+    if (dir != GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE)
+        autoscrollTimer_->start();
+    else
+        autoscrollTimer_->stop();
     update();
 }
 
-void TerminalWidget::keyPressEvent(QKeyEvent *event) {
-    scrollOffset_ = 0;
-    QByteArray out;
-    bool ctrl = event->modifiers() & Qt::ControlModifier;
-    bool alt = event->modifiers() & Qt::AltModifier;
-    switch (event->key()) {
-    case Qt::Key_Return: case Qt::Key_Enter: out = "\r"; break;
-    case Qt::Key_Backspace: out = "\x7f"; break;
-    case Qt::Key_Tab: out = "\t"; break;
-    case Qt::Key_Backtab: out = "\x1b[Z"; break;
-    case Qt::Key_Escape: out = "\x1b"; break;
-    case Qt::Key_Up: out = "\x1b[A"; break;
-    case Qt::Key_Down: out = "\x1b[B"; break;
-    case Qt::Key_Right: out = "\x1b[C"; break;
-    case Qt::Key_Left: out = "\x1b[D"; break;
-    case Qt::Key_Home: out = "\x1b[H"; break;
-    case Qt::Key_End: out = "\x1b[F"; break;
-    case Qt::Key_PageUp: out = "\x1b[5~"; break;
-    case Qt::Key_PageDown: out = "\x1b[6~"; break;
-    case Qt::Key_Delete: out = "\x1b[3~"; break;
-    case Qt::Key_Insert: out = "\x1b[2~"; break;
-    case Qt::Key_F1: out = "\x1bOP"; break;
-    case Qt::Key_F2: out = "\x1bOQ"; break;
-    case Qt::Key_F3: out = "\x1bOR"; break;
-    case Qt::Key_F4: out = "\x1bOS"; break;
-    case Qt::Key_F5: out = "\x1b[15~"; break;
-    case Qt::Key_F6: out = "\x1b[17~"; break;
-    case Qt::Key_F7: out = "\x1b[18~"; break;
-    case Qt::Key_F8: out = "\x1b[19~"; break;
-    case Qt::Key_F9: out = "\x1b[20~"; break;
-    case Qt::Key_F10: out = "\x1b[21~"; break;
-    case Qt::Key_F11: out = "\x1b[23~"; break;
-    case Qt::Key_F12: out = "\x1b[24~"; break;
-    default:
-        if (ctrl && event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z)
-            out = QByteArray(1, char(event->key() - Qt::Key_A + 1));
-        else if (ctrl && event->key() == Qt::Key_Space) out = QByteArray(1, '\0');
-        else if (!event->text().isEmpty())
-            out = event->text().toUtf8();
-        break;
+void TerminalWidget::gestureRelease(const QPoint &pos) {
+    GhosttyGridRef ref{};
+    GhosttySelectionGestureEvent ev = nullptr;
+    if (ghostty_selection_gesture_event_new(
+            nullptr, &ev, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE) !=
+        GHOSTTY_SUCCESS)
+        return;
+    if (gridRefAt(pos, &ref))
+        ghostty_selection_gesture_event_set(
+            ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    ghostty_selection_gesture_event(gesture_, term_, ev, nullptr);
+    ghostty_selection_gesture_event_free(ev);
+    autoscrollTimer_->stop();
+    update();
+}
+
+bool TerminalWidget::hasSelection() const {
+    GhosttySelection sel{};
+    return ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SELECTION,
+                                &sel) == GHOSTTY_SUCCESS;
+}
+
+QString TerminalWidget::selectionText() const {
+    GhosttySelection sel{};
+    if (ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) !=
+        GHOSTTY_SUCCESS)
+        return QString();
+    GhosttyFormatter formatter = nullptr;
+    if (ghostty_formatter_terminal_new(nullptr, &formatter, term_) !=
+        GHOSTTY_SUCCESS)
+        return QString();
+    GhosttyFormatterFormat format = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    bool unwrap = true, trim = true;
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &format);
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap);
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_TRIM, &trim);
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION, &sel);
+    uint8_t *ptr = nullptr;
+    size_t len = 0;
+    QString out;
+    if (ghostty_formatter_format_alloc(formatter, nullptr, &ptr, &len) ==
+        GHOSTTY_SUCCESS) {
+        out = QString::fromUtf8(reinterpret_cast<const char *>(ptr),
+                                int(len));
+        ghostty_free(nullptr, ptr, len);
     }
+    ghostty_formatter_free(formatter);
+    return out;
+}
+
+void TerminalWidget::copySelection() {
+    QString text = selectionText();
+    if (!text.isEmpty()) QGuiApplication::clipboard()->setText(text);
+}
+
+void TerminalWidget::clearSelection() {
+    if (hasSelection()) {
+        ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
+        update();
+    }
+}
+
+void TerminalWidget::pasteClipboard() {
+    QString text = QGuiApplication::clipboard()->text();
+    if (text.isEmpty()) return;
+    QByteArray utf8 = text.toUtf8();
+    // Multi-line / unsafe paste confirmation (bracketed paste makes
+    // it safe for the program, but the user still confirms content
+    // that could execute line by line in a shell).
+    bool multiline = text.contains('\n');
+    if (multiline || !ghostty_paste_is_safe(utf8.constData(), utf8.size())) {
+        int lines = text.count('\n') + 1;
+        auto answer = QMessageBox::question(
+            this, QStringLiteral("粘贴确认"),
+            QStringLiteral("剪贴板内容共 %1 行，粘贴到终端可能逐行执行。"
+                           "确定粘贴？")
+                .arg(lines),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) return;
+    }
+    bool bracketed = modeEnabled(2004);
+    size_t needed = 0;
+    GhosttyResult rc = ghostty_paste_encode(
+        utf8.data(), size_t(utf8.size()), bracketed, nullptr, 0, &needed);
+    if (rc != GHOSTTY_OUT_OF_SPACE && rc != GHOSTTY_SUCCESS) return;
+    QByteArray out(int(needed), '\0');
+    size_t written = 0;
+    if (ghostty_paste_encode(utf8.data(), size_t(utf8.size()), bracketed,
+                             reinterpret_cast<uint8_t *>(out.data()),
+                             size_t(out.size()), &written) != GHOSTTY_SUCCESS)
+        return;
+    out.truncate(int(written));
     if (!out.isEmpty()) {
-        if (alt && out.size() == 1) out.prepend('\x1b');
+        scrollToBottom();
         emit inputBytes(out);
     }
+}
+
+void TerminalWidget::mousePressEvent(QMouseEvent *event) {
+    setFocus();
+    bool shift = event->modifiers() & Qt::ShiftModifier;
+    bool ctrl = event->modifiers() & Qt::ControlModifier;
+    if (event->button() == Qt::LeftButton && ctrl) {
+        LinkSpan link = linkAt(event->pos());
+        if (link.row >= 0) {
+            QDesktopServices::openUrl(QUrl(link.url));
+            return;
+        }
+    }
+    if (event->button() == Qt::RightButton && !mouseTracking()) {
+        // Context menu via contextMenuEvent; nothing here.
+        return;
+    }
+    if (mouseTracking() && !shift) {
+        // Program wants mouse reports (agent TUIs); Shift forces
+        // local selection instead (xterm convention).
+        mouseForward_ = true;
+        QByteArray out;
+        if (encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS,
+                        toGhosttyButton(event->button()),
+                        event->modifiers(), event->position(), &out))
+            emit inputBytes(out);
+        return;
+    }
+    if (event->button() == Qt::LeftButton) {
+        selecting_ = true;
+        gesturePress(event->pos());
+    } else if (event->button() == Qt::MiddleButton) {
+        pasteClipboard(); // X11-style middle-click paste
+    }
+}
+
+void TerminalWidget::mouseDoubleClickEvent(QMouseEvent *event) {
+    // The gesture state machine counts repeat presses itself
+    // (double = word, triple = line); Qt's double-click event is
+    // just another press for it. Forwarding to the program when
+    // mouse reporting is on keeps TUI double-clicks working.
+    mousePressEvent(event);
+}
+
+void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
+    ctrlHeld_ = event->modifiers() & Qt::ControlModifier;
+    if (mouseForward_) {
+        int button = 0;
+        if (event->buttons() & Qt::LeftButton)
+            button = GHOSTTY_MOUSE_BUTTON_LEFT;
+        else if (event->buttons() & Qt::RightButton)
+            button = GHOSTTY_MOUSE_BUTTON_RIGHT;
+        else if (event->buttons() & Qt::MiddleButton)
+            button = GHOSTTY_MOUSE_BUTTON_MIDDLE;
+        QByteArray out;
+        if (encodeMouse(GHOSTTY_MOUSE_ACTION_MOTION, button,
+                        event->modifiers(), event->position(), &out))
+            emit inputBytes(out);
+        return;
+    }
+    if (selecting_) {
+        gestureDrag(event->pos());
+        return;
+    }
+    updateHover(event->pos(), event->modifiers());
+}
+
+void TerminalWidget::mouseReleaseEvent(QMouseEvent *event) {
+    if (mouseForward_) {
+        QByteArray out;
+        if (encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE,
+                        toGhosttyButton(event->button()),
+                        event->modifiers(), event->position(), &out))
+            emit inputBytes(out);
+        if (QApplication::mouseButtons() == Qt::NoButton)
+            mouseForward_ = false;
+        return;
+    }
+    if (selecting_ && event->button() == Qt::LeftButton) {
+        selecting_ = false;
+        gestureRelease(event->pos());
+        if (autoCopy_) copySelection();
+    }
+}
+
+void TerminalWidget::leaveEvent(QEvent *) {
+    hoverLink_ = LinkSpan();
+    unsetCursor();
+    update();
+}
+
+void TerminalWidget::contextMenuEvent(QContextMenuEvent *event) {
+    if (mouseTracking() &&
+        !(QApplication::keyboardModifiers() & Qt::ShiftModifier))
+        return; // right-click belongs to the program
+    QMenu menu(this);
+    QAction *copy = menu.addAction(QStringLiteral("复制\tCtrl+Shift+C"));
+    copy->setEnabled(hasSelection());
+    connect(copy, &QAction::triggered, this,
+            &TerminalWidget::copySelection);
+    QAction *paste = menu.addAction(QStringLiteral("粘贴\tCtrl+Shift+V"));
+    paste->setEnabled(!QGuiApplication::clipboard()->text().isEmpty());
+    connect(paste, &QAction::triggered, this,
+            &TerminalWidget::pasteClipboard);
+    QAction *selectAll = menu.addAction(QStringLiteral("全选\tCtrl+Shift+A"));
+    connect(selectAll, &QAction::triggered, this, [this] {
+        GhosttySelection sel{};
+        if (ghostty_terminal_select_all(term_, &sel) == GHOSTTY_SUCCESS) {
+            ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+            update();
+        }
+    });
+    QAction *find = menu.addAction(QStringLiteral("查找\tCtrl+F"));
+    connect(find, &QAction::triggered, this, &TerminalWidget::openFind);
+    menu.exec(event->globalPos());
+}
+
+void TerminalWidget::wheelEvent(QWheelEvent *event) {
+    // One notch (120) = 3 lines; carry sub-notch deltas (trackpads).
+    int delta = event->angleDelta().y();
+    if (delta == 0) delta = event->pixelDelta().y() * 2;
+    if (delta == 0) { event->ignore(); return; }
+    wheelAccum_ += delta;
+    int lines = wheelAccum_ / 40;
+    if (lines == 0) { event->accept(); return; }
+    wheelAccum_ -= lines * 40;
+    lines = qBound(-30, lines, 30);
+    bool up = lines > 0;
+    int count = qAbs(lines);
+    bool shift = event->modifiers() & Qt::ShiftModifier;
+    if (!shift && mouseTracking()) {
+        // Agent TUIs scroll themselves: forward wheel as mouse
+        // button 4/5 press+release through the library encoder
+        // (SGR/X10/UTF8/URxvt/SGR-Pixels per program modes).
+        QByteArray out, chunk;
+        int button = up ? GHOSTTY_MOUSE_BUTTON_FOUR
+                        : GHOSTTY_MOUSE_BUTTON_FIVE;
+        for (int i = 0; i < count; ++i) {
+            if (encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, button,
+                            event->modifiers(), event->position(), &chunk))
+                out += chunk;
+            if (encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE, button,
+                            event->modifiers(), event->position(), &chunk))
+                out += chunk;
+        }
+        if (!out.isEmpty()) emit inputBytes(out);
+    } else if (!shift && altScreen()) {
+        // Alt screen without mouse reporting: arrow keys
+        // (alternate scroll, as before libghostty-vt).
+        QByteArray out;
+        for (int i = 0; i < count; ++i) {
+            QKeyEvent key(QEvent::KeyPress,
+                          up ? Qt::Key_Up : Qt::Key_Down, Qt::NoModifier);
+            QByteArray chunk;
+            if (encodeKey(&key, false, &chunk)) out += chunk;
+        }
+        if (!out.isEmpty()) emit inputBytes(out);
+    } else {
+        // Normal screen (or Shift override): local scrollback.
+        GhosttyTerminalScrollViewport v{};
+        v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+        v.value.delta = -lines;
+        ghostty_terminal_scroll_viewport(term_, v);
+        update();
+    }
+    event->accept();
+}
+
+// --- Links -----------------------------------------------------------
+// Row text in viewport coordinates. colOfChar[i] is the starting
+// column of the i-th QChar (wide glyphs occupy two columns, spacer
+// cells contribute no char), so URL char ranges map back to cells.
+QString TerminalWidget::rowText(int viewportRow,
+                                QVector<int> *colOfChar) const {
+    QString text;
+    if (colOfChar) colOfChar->clear();
+    for (int x = 0; x < cols_; ++x) {
+        GhosttyPoint point{};
+        point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+        point.value.coordinate.x = uint16_t(x);
+        point.value.coordinate.y = uint32_t(viewportRow);
+        GhosttyGridRef ref{};
+        if (ghostty_terminal_grid_ref(term_, point, &ref) != GHOSTTY_SUCCESS)
+            break;
+        GhosttyCell cell = 0;
+        ghostty_grid_ref_cell(&ref, &cell);
+        GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL ||
+            wide == GHOSTTY_CELL_WIDE_SPACER_HEAD)
+            continue;
+        uint32_t buf[16];
+        size_t written = 0;
+        QString grapheme = QStringLiteral(" ");
+        if (ghostty_grid_ref_graphemes(&ref, buf, 16, &written) ==
+                GHOSTTY_SUCCESS &&
+            written > 0) {
+            grapheme.clear();
+            for (size_t i = 0; i < written; ++i)
+                grapheme += QString::fromUcs4(reinterpret_cast<const char32_t *>(&buf[i]), 1);
+        }
+        for (int i = 0; i < grapheme.size(); ++i)
+            if (colOfChar) colOfChar->append(x);
+        text += grapheme;
+    }
+    return text;
+}
+
+TerminalWidget::LinkSpan TerminalWidget::linkAt(const QPoint &pos) const {
+    LinkSpan out;
+    QPoint cell = cellAt(pos);
+    // OSC 8 hyperlink on this cell wins; expand to the full run of
+    // cells sharing the same URI on this row.
+    GhosttyGridRef ref{};
+    if (gridRefAt(pos, &ref)) {
+        uint8_t buf[2048];
+        size_t written = 0;
+        if (ghostty_grid_ref_hyperlink_uri(&ref, buf, sizeof(buf),
+                                           &written) == GHOSTTY_SUCCESS &&
+            written > 0) {
+            QString uri = QString::fromUtf8(
+                reinterpret_cast<const char *>(buf), int(written));
+            int start = cell.x(), end = cell.x() + 1;
+            auto uriAt = [&](int x) {
+                GhosttyPoint point{};
+                point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+                point.value.coordinate.x = uint16_t(x);
+                point.value.coordinate.y = uint32_t(cell.y());
+                GhosttyGridRef r{};
+                if (ghostty_terminal_grid_ref(term_, point, &r) !=
+                    GHOSTTY_SUCCESS)
+                    return QString();
+                uint8_t b[2048];
+                size_t w = 0;
+                if (ghostty_grid_ref_hyperlink_uri(&r, b, sizeof(b), &w) !=
+                        GHOSTTY_SUCCESS ||
+                    w == 0)
+                    return QString();
+                return QString::fromUtf8(reinterpret_cast<const char *>(b),
+                                         int(w));
+            };
+            while (start > 0 && uriAt(start - 1) == uri) --start;
+            while (end < cols_ && uriAt(end) == uri) ++end;
+            out.row = cell.y();
+            out.startCol = start;
+            out.endCol = end;
+            out.url = uri;
+            return out;
+        }
+    }
+    // Plain-text URL detection over the row.
+    QVector<int> colOfChar;
+    QString text = rowText(cell.y(), &colOfChar);
+    int charPos = -1;
+    for (int i = 0; i < colOfChar.size(); ++i)
+        if (colOfChar[i] == cell.x() ||
+            (colOfChar[i] < cell.x() &&
+             (i + 1 >= colOfChar.size() || colOfChar[i + 1] > cell.x())))
+            charPos = i;
+    if (charPos < 0) return out;
+    urldetect::Match m = urldetect::urlAt(text, charPos);
+    if (m.start < 0) return out;
+    out.row = cell.y();
+    out.startCol = colOfChar[m.start];
+    out.endCol = m.end < colOfChar.size() ? colOfChar[m.end] : cols_;
+    out.url = m.url;
+    return out;
+}
+
+void TerminalWidget::updateHover(const QPoint &pos,
+                                 Qt::KeyboardModifiers mods) {
+    ctrlHeld_ = mods & Qt::ControlModifier;
+    LinkSpan link = linkAt(pos);
+    bool changed = link.row != hoverLink_.row ||
+                   link.startCol != hoverLink_.startCol ||
+                   link.endCol != hoverLink_.endCol ||
+                   link.url != hoverLink_.url;
+    hoverLink_ = link;
+    if (link.row >= 0 && ctrlHeld_)
+        setCursor(Qt::PointingHandCursor);
+    else if (link.row >= 0)
+        setCursor(Qt::IBeamCursor);
+    else
+        unsetCursor();
+    if (changed) update();
+}
+
+// --- Find bar --------------------------------------------------------
+void TerminalWidget::buildFindBar() {
+    findBar_ = new QWidget(this);
+    findBar_->setObjectName(QStringLiteral("findBar"));
+    findBar_->setStyleSheet(
+        QStringLiteral("#findBar{background:#fffdfa;border:1px solid "
+                       "#dfdad9;border-radius:6px;}"
+                       "QLineEdit{border:none;background:transparent;}"
+                       "QToolButton{border:none;padding:2px 6px;}"
+                       "QToolButton:hover{background:#f2e9e1;}"));
+    auto *layout = new QHBoxLayout(findBar_);
+    layout->setContentsMargins(8, 4, 4, 4);
+    layout->setSpacing(4);
+    findEdit_ = new QLineEdit(findBar_);
+    findEdit_->setPlaceholderText(QStringLiteral("查找"));
+    findEdit_->setMinimumWidth(180);
+    findCount_ = new QLabel(findBar_);
+    findCount_->setMinimumWidth(64);
+    findCount_->setAlignment(Qt::AlignCenter);
+    auto *prev = new QToolButton(findBar_);
+    prev->setText(QStringLiteral("↑"));
+    prev->setToolTip(QStringLiteral("更旧的匹配 (Enter)"));
+    auto *next = new QToolButton(findBar_);
+    next->setText(QStringLiteral("↓"));
+    next->setToolTip(QStringLiteral("更新的匹配 (Shift+Enter)"));
+    auto *close = new QToolButton(findBar_);
+    close->setText(QStringLiteral("✕"));
+    close->setToolTip(QStringLiteral("关闭 (Esc)"));
+    layout->addWidget(findEdit_);
+    layout->addWidget(findCount_);
+    layout->addWidget(prev);
+    layout->addWidget(next);
+    layout->addWidget(close);
+    findBar_->hide();
+    findEdit_->installEventFilter(this);
+    connect(findEdit_, &QLineEdit::textChanged, this,
+            [this] { runSearch(true); });
+    connect(prev, &QToolButton::clicked, this, [this] { searchStep(true); });
+    connect(next, &QToolButton::clicked, this, [this] { searchStep(false); });
+    connect(close, &QToolButton::clicked, this, &TerminalWidget::closeFind);
+}
+
+bool TerminalWidget::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == findEdit_ && event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_Escape) { closeFind(); return true; }
+        if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+            searchStep(!(key->modifiers() & Qt::ShiftModifier));
+            return true;
+        }
+        if ((key->modifiers() & Qt::ControlModifier) &&
+            key->key() == Qt::Key_F) {
+            findEdit_->selectAll();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void TerminalWidget::openFind() {
+    if (!search_)
+        ghostty_search_new(nullptr, &search_, term_);
+    findOpen_ = true;
+    findBar_->show();
+    syncGridToWidget();
+    findEdit_->setFocus();
+    findEdit_->selectAll();
+    runSearch(true);
+}
+
+void TerminalWidget::closeFind() {
+    findOpen_ = false;
+    findBar_->hide();
+    if (search_) ghostty_search_set(search_, GHOSTTY_SEARCH_OPT_NEEDLE,
+                                    nullptr);
+    setFocus();
+    update();
+}
+
+void TerminalWidget::runSearch(bool selectFirst) {
+    if (!search_) return;
+    QByteArray needle = findEdit_->text().toUtf8();
+    GhosttyString str{reinterpret_cast<const uint8_t *>(needle.constData()),
+                      size_t(needle.size())};
+    ghostty_search_set(search_, GHOSTTY_SEARCH_OPT_NEEDLE,
+                       needle.isEmpty() ? nullptr : &str);
+    ghostty_search_run(search_);
+    if (selectFirst && !needle.isEmpty())
+        ghostty_search_select_next(search_);
+    refreshSearchMatches();
+    update();
+}
+
+void TerminalWidget::searchStep(bool next) {
+    if (!search_) return;
+    ghostty_search_run(search_);
+    if (next)
+        ghostty_search_select_next(search_);
+    else
+        ghostty_search_select_prev(search_);
+    refreshSearchMatches();
+    update();
+}
+
+// After terminal writes the search must be re-fed; run() does the
+// whole feed+tick cycle. This also refreshes the "k / n" label.
+// Matches are ordered newest-first by the library, so select_next
+// walks toward older matches (up the scrollback) like a find bar.
+void TerminalWidget::refreshSearchMatches() {
+    if (!search_ || !findOpen_) return;
+    ghostty_search_run(search_);
+    size_t total = 0, index = 0;
+    ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+    bool hasIndex = ghostty_search_get(
+                        search_, GHOSTTY_SEARCH_DATA_SELECTED_INDEX,
+                        &index) == GHOSTTY_SUCCESS;
+    if (findEdit_->text().isEmpty())
+        findCount_->clear();
+    else if (total == 0)
+        findCount_->setText(QStringLiteral("无结果"));
+    else
+        findCount_->setText(QStringLiteral("%1 / %2")
+                                .arg(hasIndex ? index + 1 : 0)
+                                .arg(total));
+}
+
+QVector<QRect> TerminalWidget::searchHighlightRects(bool *selectedOut,
+                                                    QRect *selectedRect) const {
+    QVector<QRect> out;
+    *selectedOut = false;
+    if (!search_) return out;
+    auto toRect = [this](const GhosttySelection &sel, QRect *rect) {
+        GhosttyPointCoordinate start{}, end{};
+        if (ghostty_terminal_point_from_grid_ref(
+                term_, &sel.start, GHOSTTY_POINT_TAG_VIEWPORT, &start) !=
+                GHOSTTY_SUCCESS ||
+            ghostty_terminal_point_from_grid_ref(
+                term_, &sel.end, GHOSTTY_POINT_TAG_VIEWPORT, &end) !=
+                GHOSTTY_SUCCESS)
+            return false;
+        if (int(start.y) >= rows_ || int(end.y) >= rows_) return false;
+        if (start.y == end.y) {
+            *rect = QRect(int(start.x) * cellW_, int(start.y) * cellH_,
+                          (int(end.x) - int(start.x) + 1) * cellW_, cellH_);
+        } else {
+            // Multi-row match: highlight from start to row end plus
+            // full middle rows and the last row prefix, as one
+            // bounding rect per row would need a list; use the
+            // start-row segment (matches rarely span rows).
+            *rect = QRect(int(start.x) * cellW_, int(start.y) * cellH_,
+                          (cols_ - int(start.x)) * cellW_, cellH_);
+        }
+        return true;
+    };
+    GhosttySelectionBuffer buf{nullptr, 0, 0};
+    ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buf);
+    QVector<GhosttySelection> matches(int(buf.len));
+    if (!matches.isEmpty()) {
+        buf.ptr = matches.data();
+        buf.cap = size_t(matches.size());
+        if (ghostty_search_get(search_,
+                               GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES,
+                               &buf) == GHOSTTY_SUCCESS) {
+            for (size_t i = 0; i < buf.len && i < size_t(matches.size());
+                 ++i) {
+                QRect r;
+                if (toRect(matches[int(i)], &r)) out.append(r);
+            }
+        }
+    }
+    GhosttySelection selected{};
+    if (ghostty_search_get(search_, GHOSTTY_SEARCH_DATA_SELECTED_MATCH,
+                           &selected) == GHOSTTY_SUCCESS)
+        *selectedOut = toRect(selected, selectedRect);
+    return out;
 }

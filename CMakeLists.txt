@@ -18,14 +18,39 @@ if(NOT RQ_CORE_LIB)
     endif()
 endif()
 
+# libghostty-vt 1.0.2 static library, built by
+# scripts/build-ghostty-vt.ps1 (Windows CI) / .sh (Linux) before cmake.
+# Headers are vendored under vendor/libghostty-vt/include.
+# Override with -DRQ_GHOSTTY_VT_LIB=/path/to/ghostty-vt-static.lib.
+if(NOT RQ_GHOSTTY_VT_LIB)
+    if(WIN32)
+        set(RQ_GHOSTTY_VT_LIB
+            "${CMAKE_SOURCE_DIR}/build/ghostty-vt/lib/ghostty-vt-static.lib")
+    else()
+        set(RQ_GHOSTTY_VT_LIB
+            "${CMAKE_SOURCE_DIR}/build/ghostty-vt/lib/libghostty-vt.a")
+    endif()
+endif()
+if(NOT EXISTS "${RQ_GHOSTTY_VT_LIB}")
+    message(FATAL_ERROR
+        "libghostty-vt static library not found: ${RQ_GHOSTTY_VT_LIB}\n"
+        "Build it first: scripts/build-ghostty-vt.ps1 (Windows) or "
+        "scripts/build-ghostty-vt.sh (Linux, needs zig 0.17.0).")
+endif()
+
 add_executable(runner-qt app/main.cpp app/terminal.cpp app/sidebar.h app/icons.qrc)
-target_include_directories(runner-qt PRIVATE include)
-target_link_libraries(runner-qt PRIVATE Qt6::Widgets Qt6::Svg "${RQ_CORE_LIB}")
+target_include_directories(runner-qt PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
+target_link_libraries(runner-qt PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_CORE_LIB}" "${RQ_GHOSTTY_VT_LIB}")
 if(WIN32)
     file(WRITE "${CMAKE_BINARY_DIR}/runner-qt.rc"
          "IDI_ICON1 ICON \"${CMAKE_SOURCE_DIR}/app/icons/app-icon.ico\"\n")
     target_sources(runner-qt PRIVATE "${CMAKE_BINARY_DIR}/runner-qt.rc")
-    target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll dwmapi comctl32)
+    # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
+    target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
+                          kernel32 dwmapi comctl32)
     set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 
@@ -44,3 +69,9 @@ add_executable(sidebar-model-test tests/sidebar_model_test.cpp app/sidebar.h app
 target_include_directories(sidebar-model-test PRIVATE app)
 target_link_libraries(sidebar-model-test PRIVATE Qt6::Widgets Qt6::Svg)
 add_test(NAME sidebar-model COMMAND sidebar-model-test)
+
+# Plain-text URL detection (QString only).
+add_executable(url-detect-test tests/url_detect_test.cpp)
+target_include_directories(url-detect-test PRIVATE app)
+target_link_libraries(url-detect-test PRIVATE Qt6::Core)
+add_test(NAME url-detect COMMAND url-detect-test)

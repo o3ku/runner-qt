@@ -35,6 +35,20 @@ jobs:
         with:
           arch: x64
 
+      # libghostty-vt static lib (Zig 0.17.0, official 1.0.2 tarball +
+      # deps, sha256-verified in the script). Cached across runs; the
+      # script exits early when the lib is already there. MSVC must be
+      # configured first so Zig finds the MSVC/SDK headers and libs.
+      - name: Cache libghostty-vt build
+        uses: actions/cache@v4
+        with:
+          path: build/ghostty-vt
+          key: ghostty-vt-1.0.2-${{ hashFiles('vendor/libghostty-vt/vendor.json', 'scripts/build-ghostty-vt.ps1') }}
+
+      - name: Build libghostty-vt
+        shell: pwsh
+        run: .\scripts\build-ghostty-vt.ps1
+
       - name: Build Qt app
         shell: pwsh
         run: |
@@ -51,6 +65,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
+          .\build\url-detect-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "url-detect-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
           .\build\sidebar-model-test.exe
           if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }

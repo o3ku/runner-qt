@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.3.0)
+## Status (prototype 0.4.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -26,10 +26,25 @@ Working (pending device verification on Windows):
   browser over the Folders action (subfolder names only, rooted at
   the session cwd); Changes shows checkout branch/commit from
   overview plus an honest empty state
-- Center terminal: **minimal built-in VT renderer** (not
-  libghostty-vt yet) — cell grid, SGR 16/256/truecolor, alt screen,
-  scroll region, scrollback (wheel), REP expansion, IME commit,
-  snapshot replay with precedingChar/unfinishedLen restore
+- Center terminal: **libghostty-vt 1.0.2** (static, Zig-built in CI
+  from the official tarball + deps, sha256-verified; headers vendored
+  under `vendor/libghostty-vt/`, search/selection/input_encode
+  features on) — full VT parsing, scrollback (10000 lines), alt
+  screen, Rosé Pine Dawn palette, IME commit + candidate rect,
+  snapshot replay, device-query replies (DA/CPR/OSC) via write-pty,
+  OSC 52 clipboard write, focus reporting
+- Terminal interaction: selection (drag / double-click word /
+  triple-click line / Ctrl+Shift+A, Shift forces local selection
+  while mouse reporting is on, drag autoscroll), copy Ctrl+Shift+C
+  (Ctrl+C stays SIGINT; optional auto-copy in Settings -> 终端）,
+  paste Ctrl+Shift+V / right-click menu / middle-click with
+  bracketed paste and multi-line confirmation, Ctrl+F find bar
+  (library search over scrollback, match count, highlights,
+  Enter/Shift+Enter, Esc closes), links (OSC 8 + plain-text URL
+  detection, Ctrl+click opens, hover underline/pointer), mouse
+  reporting + wheel forwarding via the library encoders
+  (SGR/X10/UTF8/URxvt/SGR-Pixels), Shift+wheel / Shift+PageUp/Down
+  local scrollback
 - Resume stopped sessions; markViewed on open
 - Windows notifications (tray toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
@@ -40,9 +55,8 @@ Working (pending device verification on Windows):
   Settings -> 通知 (default on, instant save)
 
 Stubbed / missing:
-- libghostty-vt rendering (planned replacement for the VT renderer)
 - Files tab lists folders only and Changes has no diff (protocol limits above); no markdown preview
-- No text selection/copy in terminal, no mouse reporting
+- Kitty graphics images are not rendered (placements ignored)
 - Mission/crew sessions are not listed (tabs only)
 - This machine itself （本机） shows no chats: the client never
   serves as a host, same as the iOS client
@@ -75,6 +89,7 @@ CI does this; locally:
 
 ```powershell
 cargo build --release
+.\scripts\build-ghostty-vt.ps1   # downloads Zig 0.17.0 + libghostty-vt 1.0.2, builds static lib
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=<vcpkg_installed>\x64-windows-static-md
 cmake --build build
 ```
@@ -100,6 +115,11 @@ colors from `app/Theme.h`.
 Icons in `app/icons/` (app icon + Lucide-style SVGs) are taken from
 upstream [yicheng47/runner](https://github.com/yicheng47/runner)
 assets (MIT, Copyright (c) 2026 Yicheng Wang; see NOTICE).
+
+Terminal emulation is [libghostty-vt](https://ghostty.org) 1.0.2
+(MIT; headers vendored under `vendor/libghostty-vt/` with its
+LICENSE, static library built in CI from the official release
+tarball).
 
 ## UI (confirmed design, 2026-12-16)
 
