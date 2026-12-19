@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "runner-qt-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64",
  "curve25519-dalek",

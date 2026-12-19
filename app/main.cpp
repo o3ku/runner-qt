@@ -826,8 +826,11 @@ public:
                 showToast("注册完成：" + accountUser_);
             } else if (state == "failed") {
                 if (enrollDialog_) {
-                    enrollStatus_->setText("注册失败：" + ev["message"].toString() + "（可重试）");
-                    enrollStart_->setEnabled(true);
+                    enrollWaiting_ = false;
+                    enrollUrl_.clear();
+                    enrollStatus_->setText("注册失败：" + ev["message"].toString());
+                    enrollButton_->setText("重新注册");
+                    enrollButton_->setEnabled(true);
                 } else {
                     framelessMessage(this, "注册失败", ev["message"].toString(), {"确定"});
                 }
@@ -1091,9 +1094,12 @@ private:
     QVector<changes_logic::Change> panelChanges_;
     frameless::Dialog *enrollDialog_ = nullptr;
     QLabel *enrollStatus_ = nullptr;
-    QPushButton *enrollStart_ = nullptr;
-    QPushButton *enrollBrowser_ = nullptr;
+    // One button drives the whole enrollment flow; its label and
+    // enabled state follow the phase (start -> fetching code ->
+    // waiting for browser approval -> retry after failure).
+    QPushButton *enrollButton_ = nullptr;
     QString enrollUrl_;
+    bool enrollWaiting_ = false; // code issued, approval pending
     int leftWidth_ = panel_layout::kDefaultLeftWidth;
     int rightWidth_ = panel_layout::kDefaultRightWidth;
     QJsonArray hosts_;
@@ -1904,25 +1910,32 @@ private:
             "并通过 PIN 配对连接它们。", body);
         intro->setWordWrap(true);
         layout->addWidget(intro);
-        enrollStatus_ = new QLabel("点击「开始注册」获取验证码。", body);
+        enrollStatus_ = new QLabel(
+            "点击「开始注册」，将自动打开浏览器批准页，"
+            "确认后本窗口会自动进入主界面。", body);
         enrollStatus_->setWordWrap(true);
         layout->addWidget(enrollStatus_);
         auto *row = new QHBoxLayout;
-        enrollStart_ = new QPushButton("开始注册", body);
-        connect(enrollStart_, &QPushButton::clicked, this, [this] {
-            enrollStart_->setEnabled(false);
-            enrollStatus_->setText("正在获取验证码…");
+        enrollButton_ = new QPushButton("开始注册", body);
+        enrollButton_->setDefault(true);
+        connect(enrollButton_, &QPushButton::clicked, this, [this] {
+            if (enrollWaiting_) {
+                // Approval pending: the same button reopens the
+                // approval page (browser closed / didn't come up).
+                if (!enrollUrl_.isEmpty() &&
+                    !QDesktopServices::openUrl(QUrl(enrollUrl_)))
+                    enrollStatus_->setText(
+                        "无法打开浏览器，请手动打开批准页：\n" + enrollUrl_);
+                return;
+            }
+            enrollButton_->setEnabled(false);
+            enrollButton_->setText("正在获取验证码…");
+            enrollStatus_->setText("正在向 Runner 申请验证码…");
             sendCommand({{"cmd", "enroll"}});
-        });
-        enrollBrowser_ = new QPushButton("打开浏览器批准", body);
-        enrollBrowser_->setEnabled(false);
-        connect(enrollBrowser_, &QPushButton::clicked, this, [this] {
-            if (!enrollUrl_.isEmpty()) QDesktopServices::openUrl(QUrl(enrollUrl_));
         });
         auto *quit = new QPushButton("退出", body);
         connect(quit, &QPushButton::clicked, this, [] { QApplication::quit(); });
-        row->addWidget(enrollStart_);
-        row->addWidget(enrollBrowser_);
+        row->addWidget(enrollButton_);
         row->addStretch();
         row->addWidget(quit);
         layout->addLayout(row);
@@ -1935,11 +1948,30 @@ private:
     void updateEnrollmentDialog(const QJsonObject &ev) {
         if (!enrollDialog_) showEnrollmentDialog();
         enrollUrl_ = ev["url"].toString();
-        enrollStatus_->setText(QString("验证码：%1\n在浏览器打开批准页确认后，本窗口会自动进入主界面。")
-                                   .arg(ev["userCode"].toString()));
-        enrollBrowser_->setEnabled(!enrollUrl_.isEmpty());
+        if (enrollUrl_.isEmpty()) {
+            enrollWaiting_ = false;
+            enrollStatus_->setText("注册失败：批准链接缺失");
+            enrollButton_->setText("重新注册");
+            enrollButton_->setEnabled(true);
+            return;
+        }
+        enrollWaiting_ = true;
+        // Single-button flow: open the approval page right away;
+        // the button then reopens it if needed.
+        bool opened = !enrollUrl_.isEmpty() &&
+                      QDesktopServices::openUrl(QUrl(enrollUrl_));
+        enrollStatus_->setText(
+            QString("验证码：%1\n%2在浏览器确认批准后，本窗口会自动进入主界面。")
+                .arg(ev["userCode"].toString(),
+                     opened ? "已打开浏览器批准页，"
+                            : "无法自动打开浏览器，点击按钮重试，"));
+        enrollButton_->setText(opened ? "重新打开浏览器批准"
+                                      : "打开浏览器批准");
+        enrollButton_->setEnabled(!enrollUrl_.isEmpty());
     }
     void closeEnrollmentDialog() {
+        enrollWaiting_ = false;
+        enrollUrl_.clear();
         if (enrollDialog_) {
             enrollDialog_->close();
             enrollDialog_->deleteLater();
