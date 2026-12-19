@@ -7,7 +7,7 @@ Layout mirrors the original: left nodes with Agents/Terminals
 sections, center terminal, right Files/Changes tabs. No
 crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.6.0)
+## Status (prototype 0.7.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -53,8 +53,9 @@ Working (pending device verification on Windows):
   overview plus an honest empty state pointing at #1778
 - Center terminal: **libghostty-vt 1.0.2** (static, Zig-built in CI
   from the official tarball + deps, sha256-verified; headers vendored
-  under `vendor/libghostty-vt/`, search/selection/input_encode
-  features on) — full VT parsing, scrollback (10000 lines), alt
+  under `vendor/libghostty-vt/`, search/selection/input_encode/
+  kitty_graphics features on) — full VT parsing, scrollback
+  (10000 lines), alt
   screen, Rosé Pine Dawn palette, IME commit + candidate rect,
   snapshot replay, device-query replies (DA/CPR/OSC) via write-pty,
   OSC 52 clipboard write, focus reporting
@@ -70,6 +71,20 @@ Working (pending device verification on Windows):
   reporting + wheel forwarding via the library encoders
   (SGR/X10/UTF8/URxvt/SGR-Pixels), Shift+wheel / Shift+PageUp/Down
   local scrollback
+- Inline images in the terminal: Kitty graphics protocol via
+  libghostty-vt (placements, layers/z-order, source rects, virtual
+  placeholder placements, animation ticking, delete commands,
+  scrollback movement all from the library; raw RGB/RGBA/gray and
+  PNG payloads — PNG decoded through the library's sys callback
+  with QImage; direct transmission only, file/temp/shared-memory
+  media stay at the library's secure defaults) plus iTerm2
+  OSC 1337;File=...;inline=1 (no library support, so the widget
+  scans the stream itself: width/height in cells/px/%, aspect
+  preservation, doNotMoveCursor, any QImage-decodable format,
+  anchored to absolute scrollback rows; limits: ED clear and
+  resize reflow don't move/remove OSC 1337 images, anchors can
+  drift after the 10000-line scrollback trims, at most 32 kept).
+  Sixel is not supported by libghostty-vt 1.0.2 and is not drawn
 - Resume stopped sessions; markViewed on open
 - Windows notifications (tray toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new

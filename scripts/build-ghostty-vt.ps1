@@ -57,7 +57,7 @@ try {
         "-Doptimize=ReleaseFast" `
         "-Dtarget=x86_64-windows-msvc" `
         "-Dversion-string=1.0.2" `
-        "-Dvt-features=+search,+selection,+input_encode" `
+        "-Dvt-features=+search,+selection,+input_encode,+kitty_graphics" `
         --prefix $work `
         --cache-dir (Join-Path $work "zig-cache") `
         --system (Join-Path $work "libghostty-vt-1.0.2-deps")

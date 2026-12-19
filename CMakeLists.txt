@@ -83,3 +83,24 @@ add_test(NAME url-detect COMMAND url-detect-test)
 add_executable(changes-logic-test tests/changes_logic_test.cpp)
 target_include_directories(changes-logic-test PRIVATE app)
 add_test(NAME changes-logic COMMAND changes-logic-test)
+
+# OSC 1337 inline-image scanning/sizing (QtCore only).
+add_executable(inline-image-test tests/inline_image_test.cpp)
+target_include_directories(inline-image-test PRIVATE app)
+target_link_libraries(inline-image-test PRIVATE Qt6::Core)
+add_test(NAME inline-image COMMAND inline-image-test)
+
+# Inline images end to end: Kitty (RGBA + PNG) and OSC 1337 sequences
+# fed into the real terminal widget, verified by grabbed pixels.
+# Needs the libghostty-vt static lib, like the app.
+add_executable(terminal-image-test tests/terminal_image_test.cpp
+               app/terminal.cpp)
+target_include_directories(terminal-image-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(terminal-image-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(terminal-image-test PRIVATE Qt6::Widgets
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(terminal-image-test PRIVATE ntdll kernel32)
+endif()
+add_test(NAME terminal-image COMMAND terminal-image-test)

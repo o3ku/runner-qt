@@ -23,6 +23,10 @@
 #include <QUrl>
 #include <QWheelEvent>
 
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
 #include "url_detect.h"
 
 #ifndef GHOSTTY_STATIC
@@ -101,6 +105,43 @@ static void onClipboardWrite(GhosttyTerminal, void *,
     }
 }
 
+// PNG decoder for Kitty graphics: libghostty-vt hands us the PNG
+// bytes and expects RGBA pixels in a buffer from its allocator.
+// QImage does the decode (PNG plugin is in the static Qt bundle).
+static bool decodePng(void *, const GhosttyAllocator *allocator,
+                      const uint8_t *data, size_t dataLen,
+                      GhosttySysImage *out) {
+    QImage image;
+    if (!image.loadFromData(data, int(dataLen), "PNG")) return false;
+    image = image.convertToFormat(QImage::Format_RGBA8888);
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0)
+        return false;
+    size_t len = size_t(image.width()) * size_t(image.height()) * 4;
+    uint8_t *buf = ghostty_alloc(allocator, len);
+    if (!buf) return false;
+    // QImage rows may be padded; copy row by row, tightly packed.
+    for (int y = 0; y < image.height(); ++y)
+        std::memcpy(buf + size_t(y) * size_t(image.width()) * 4,
+                    image.constScanLine(y), size_t(image.width()) * 4);
+    out->width = uint32_t(image.width());
+    out->height = uint32_t(image.height());
+    out->data = buf;
+    out->data_len = len;
+    return true;
+}
+
+static void registerPngDecoder() {
+    // Process-global and not thread-safe: set once, before any
+    // terminal can receive an image.
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // The value is the function pointer itself (like the
+        // terminal effect callbacks), not a pointer to it.
+        ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG,
+                        reinterpret_cast<const void *>(&decodePng));
+    });
+}
+
 TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled, true);
@@ -112,6 +153,11 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     updateCellSize();
     createTerminal();
     buildFindBar();
+    animClock_.start();
+    animTimer_ = new QTimer(this);
+    animTimer_->setSingleShot(true);
+    connect(animTimer_, &QTimer::timeout, this,
+            [this] { update(); });
     autoscrollTimer_ = new QTimer(this);
     autoscrollTimer_->setInterval(50);
     connect(autoscrollTimer_, &QTimer::timeout, this, [this] {
@@ -159,6 +205,7 @@ TerminalWidget::~TerminalWidget() {
     if (mouseEnc_) ghostty_mouse_encoder_free(mouseEnc_);
     if (keyEvent_) ghostty_key_event_free(keyEvent_);
     if (keyEnc_) ghostty_key_encoder_free(keyEnc_);
+    if (imageIter_) ghostty_render_state_image_iterator_free(imageIter_);
     if (rowCells_) ghostty_render_state_row_cells_free(rowCells_);
     if (rowIter_) ghostty_render_state_row_iterator_free(rowIter_);
     if (render_) ghostty_render_state_free(render_);
@@ -166,10 +213,12 @@ TerminalWidget::~TerminalWidget() {
 }
 
 void TerminalWidget::createTerminal() {
+    registerPngDecoder();
     ghostty_terminal_new(nullptr, &term_, uint16_t(cols_), uint16_t(rows_));
     ghostty_render_state_new(nullptr, &render_);
     ghostty_render_state_row_iterator_new(nullptr, &rowIter_);
     ghostty_render_state_row_cells_new(nullptr, &rowCells_);
+    ghostty_render_state_image_iterator_new(nullptr, &imageIter_);
     ghostty_key_encoder_new(nullptr, &keyEnc_);
     ghostty_key_event_new(nullptr, &keyEvent_);
     ghostty_mouse_encoder_new(nullptr, &mouseEnc_);
@@ -235,6 +284,9 @@ void TerminalWidget::resetTerminal() {
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                             uint32_t(cellW_), uint32_t(cellH_));
     if (gesture_) ghostty_selection_gesture_reset(gesture_, term_);
+    inlineScanner_.reset();
+    inlineImages_.clear();
+    kittyCache_.clear();
     preceding_.clear();
     preedit_.clear();
     hoverLink_ = LinkSpan();
@@ -283,9 +335,19 @@ void TerminalWidget::setTerminalFont(const QFont &font) {
 
 void TerminalWidget::feed(const QByteArray &data) {
     if (data.isEmpty()) return;
-    ghostty_terminal_vt_write(
-        term_, reinterpret_cast<const uint8_t *>(data.constData()),
-        size_t(data.size()));
+    // OSC 1337;File=...;inline=1 is intercepted (the library has no
+    // iTerm2 image support); every other byte, Kitty graphics APC
+    // included, goes to libghostty-vt in original order.
+    for (const inlineimage::Segment &seg : inlineScanner_.feed(data)) {
+        if (seg.isImage) {
+            placeInlineImage(seg.image);
+        } else if (!seg.bytes.isEmpty()) {
+            ghostty_terminal_vt_write(
+                term_,
+                reinterpret_cast<const uint8_t *>(seg.bytes.constData()),
+                size_t(seg.bytes.size()));
+        }
+    }
     if (findOpen_) refreshSearchMatches();
     update();
     if (hasFocus())
@@ -325,12 +387,268 @@ void TerminalWidget::scrollToBottom() {
     ghostty_terminal_scroll_viewport(term_, v);
 }
 
+
+// --- Inline images ---------------------------------------------------
+// Kitty graphics: libghostty-vt parses the APC sequences, stores the
+// images (PNG decoded via decodePng above, zlib inflated by the
+// library), tracks placements through scrolling/resizing/deletes,
+// and reports what to draw through the render state's image iterator
+// (position, pixel size, source rect, layer, z-order). We only turn
+// stored pixels into QImages (cached by image generation) and blit.
+//
+// iTerm2 (OSC 1337;File=): no library support, so feed() intercepts
+// it and placeInlineImage() anchors the decoded image to an absolute
+// scrollback row; collectImages() maps that back to viewport rows
+// through the scrollbar state. Known limits vs Kitty: clearing the
+// screen (ED) or a resize reflow does not move/remove these images,
+// and anchors can drift once the 10000-line scrollback starts
+// trimming. Reset clears them.
+void TerminalWidget::placeInlineImage(const inlineimage::Parsed &parsed) {
+    QByteArray raw = QByteArray::fromBase64(parsed.base64);
+    QImage image;
+    if (!image.loadFromData(raw) || image.isNull()) {
+        // Undecodable payload: leave a visible placeholder line so
+        // the layout still shows something arrived.
+        QString name = QString::fromUtf8(
+            QByteArray::fromBase64(parsed.arg(QStringLiteral("name")).toLatin1()));
+        QString text = QStringLiteral("[inline image%1]\r\n")
+                           .arg(name.isEmpty()
+                                    ? QString()
+                                    : QStringLiteral(": ") + name);
+        QByteArray utf8 = text.toUtf8();
+        ghostty_terminal_vt_write(
+            term_, reinterpret_cast<const uint8_t *>(utf8.constData()),
+            size_t(utf8.size()));
+        return;
+    }
+    QSize disp = inlineimage::displaySize(parsed, image.size(), cellW_,
+                                          cellH_, cols_, rows_);
+    uint16_t cursorX = 0, cursorY = 0;
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_CURSOR_X, &cursorX);
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursorY);
+    GhosttyTerminalScrollbar sb{};
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb);
+
+    InlinePlacement placement;
+    placement.image = image;
+    // Active-area top in absolute rows is total - rows_; the cursor
+    // row within it gives the anchor. Scrolling later only changes
+    // the scrollbar offset, not the anchor.
+    placement.anchorRow = qint64(sb.total) - rows_ + cursorY;
+    if (placement.anchorRow < 0) placement.anchorRow = cursorY;
+    placement.col = cursorX;
+    // Keep the image inside the grid horizontally when possible.
+    int maxCol = qMax(0, (cols_ * cellW_ - disp.width()) / cellW_);
+    placement.col = qMin(placement.col, maxCol);
+    placement.widthPx = disp.width();
+    placement.heightPx = disp.height();
+    placement.altScreen = altScreen();
+    inlineImages_.append(placement);
+    // Bound memory: at most 32 images / ~64 MiB decoded, oldest out.
+    qint64 bytes = 0;
+    for (const InlinePlacement &pl : inlineImages_)
+        bytes += pl.image.sizeInBytes();
+    while (inlineImages_.size() > 32 || bytes > 64 * 1024 * 1024) {
+        bytes -= inlineImages_.first().image.sizeInBytes();
+        inlineImages_.removeFirst();
+    }
+
+    if (!parsed.doNotMoveCursor()) {
+        // Reserve the rows the image covers and land the cursor
+        // below it, like printed output.
+        int rowsNeeded = (disp.height() + cellH_ - 1) / cellH_;
+        QByteArray move;
+        for (int i = 0; i < rowsNeeded; ++i) move += "\r\n";
+        ghostty_terminal_vt_write(
+            term_, reinterpret_cast<const uint8_t *>(move.constData()),
+            size_t(move.size()));
+    }
+}
+
+QVector<TerminalWidget::ImageDraw> TerminalWidget::collectImages() {
+    QVector<ImageDraw> out;
+    QVector<quint64> usedGenerations;
+
+    // Kitty placements from the render state (already z-ordered
+    // within each layer; layers are drawn around bg/text in paint).
+    GhosttyKittyGraphics graphics = nullptr;
+    bool haveGraphics =
+        ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                             &graphics) == GHOSTTY_SUCCESS &&
+        graphics != nullptr;
+    if (haveGraphics && imageIter_ &&
+        ghostty_render_state_get(render_,
+                                 GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
+                                 &imageIter_) == GHOSTTY_SUCCESS) {
+        while (ghostty_render_state_image_iterator_next(imageIter_)) {
+            GhosttyImageProtocol protocol = GHOSTTY_IMAGE_PROTOCOL_KITTY;
+            uint32_t imageId = 0, offsetX = 0, offsetY = 0;
+            uint32_t pixelW = 0, pixelH = 0;
+            uint32_t srcX = 0, srcY = 0, srcW = 0, srcH = 0;
+            int32_t col = 0, row = 0;
+            uint64_t generation = 0;
+            GhosttyImageLayer layer = GHOSTTY_IMAGE_LAYER_ABOVE_TEXT;
+            auto get = [this](GhosttyRenderStateImageData kind, void *dst) {
+                return ghostty_render_state_image_get(imageIter_, kind, dst) ==
+                       GHOSTTY_SUCCESS;
+            };
+            if (!get(GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL, &protocol) ||
+                protocol != GHOSTTY_IMAGE_PROTOCOL_KITTY)
+                continue; // future protocols: skip what we can't read
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID, &imageId);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION, &generation);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER, &layer);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL, &col);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW, &row);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X, &offsetX);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y, &offsetY);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH, &pixelW);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT, &pixelH);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X, &srcX);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y, &srcY);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH, &srcW);
+            get(GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT, &srcH);
+            if (pixelW == 0 || pixelH == 0) continue;
+
+            QImage image = kittyCache_.value(generation);
+            if (image.isNull()) {
+                GhosttyKittyGraphicsImage handle =
+                    ghostty_kitty_graphics_image(graphics, imageId);
+                if (!handle) continue;
+                uint32_t w = 0, h = 0;
+                GhosttyKittyImageFormat format =
+                    GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
+                GhosttyString pixels{};
+                if (ghostty_kitty_graphics_image_get(
+                        handle, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+                        &w) != GHOSTTY_SUCCESS ||
+                    ghostty_kitty_graphics_image_get(
+                        handle, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+                        &h) != GHOSTTY_SUCCESS ||
+                    ghostty_kitty_graphics_image_get(
+                        handle, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+                        &format) != GHOSTTY_SUCCESS ||
+                    ghostty_kitty_graphics_image_get(
+                        handle, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                        &pixels) != GHOSTTY_SUCCESS ||
+                    w == 0 || h == 0 || !pixels.ptr)
+                    continue; // pixels not fully received yet
+                // Stored pixels are fully decoded (PNG -> RGBA, zlib
+                // inflated by the library). Copy out: the pointer
+                // dies at the next terminal mutation.
+                switch (format) {
+                case GHOSTTY_KITTY_IMAGE_FORMAT_RGBA:
+                    image = QImage(pixels.ptr, int(w), int(h), int(w) * 4,
+                                   QImage::Format_RGBA8888)
+                                .copy();
+                    break;
+                case GHOSTTY_KITTY_IMAGE_FORMAT_RGB:
+                    image = QImage(pixels.ptr, int(w), int(h), int(w) * 3,
+                                   QImage::Format_RGB888)
+                                .copy();
+                    break;
+                case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY:
+                    image = QImage(pixels.ptr, int(w), int(h), int(w),
+                                   QImage::Format_Grayscale8)
+                                .copy()
+                                .convertToFormat(QImage::Format_RGBA8888);
+                    break;
+                case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA: {
+                    image = QImage(int(w), int(h), QImage::Format_RGBA8888);
+                    for (uint32_t y = 0; y < h; ++y) {
+                        const uint8_t *src = pixels.ptr + size_t(y) * w * 2;
+                        uint8_t *dst = image.scanLine(int(y));
+                        for (uint32_t x = 0; x < w; ++x) {
+                            dst[x * 4 + 0] = src[x * 2];
+                            dst[x * 4 + 1] = src[x * 2];
+                            dst[x * 4 + 2] = src[x * 2];
+                            dst[x * 4 + 3] = src[x * 2 + 1];
+                        }
+                    }
+                    break;
+                }
+                default:
+                    continue;
+                }
+                if (image.isNull()) continue;
+                kittyCache_.insert(generation, image);
+            }
+            usedGenerations.append(generation);
+            ImageDraw draw;
+            draw.image = image;
+            draw.dest = QRect(col * cellW_ + int(offsetX),
+                              row * cellH_ + int(offsetY), int(pixelW),
+                              int(pixelH));
+            draw.source =
+                QRect(int(srcX), int(srcY), int(srcW), int(srcH));
+            draw.layer = int(layer);
+            out.append(draw);
+        }
+    }
+    // Prune cached pixels no placement used this paint (deleted or
+    // replaced images, animation frames already shown).
+    for (auto it = kittyCache_.begin(); it != kittyCache_.end();) {
+        if (usedGenerations.contains(it.key()))
+            ++it;
+        else
+            it = kittyCache_.erase(it);
+    }
+
+    // iTerm2 placements: map absolute anchor rows to the viewport.
+    bool alt = altScreen();
+    if (!alt) {
+        // Leaving the alt screen discards its inline images.
+        inlineImages_.erase(
+            std::remove_if(inlineImages_.begin(), inlineImages_.end(),
+                           [](const InlinePlacement &pl) {
+                               return pl.altScreen;
+                           }),
+            inlineImages_.end());
+    }
+    GhosttyTerminalScrollbar sb{};
+    ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb);
+    for (const InlinePlacement &pl : inlineImages_) {
+        if (pl.altScreen != alt) continue;
+        qint64 viewportRow = pl.anchorRow - qint64(sb.offset);
+        int rowsTall = (pl.heightPx + cellH_ - 1) / cellH_;
+        if (viewportRow + rowsTall <= 0 || viewportRow >= rows_) continue;
+        ImageDraw draw;
+        draw.image = pl.image;
+        draw.dest = QRect(pl.col * cellW_, int(viewportRow) * cellH_,
+                          pl.widthPx, pl.heightPx);
+        draw.layer = 2; // above text, like kitty z >= 0
+        out.append(draw);
+    }
+    return out;
+}
+
 // --- Rendering -------------------------------------------------------
 // One render-state snapshot per paint: rows/cells with resolved
 // fg/bg colors and styles. Selection comes from the row selection
 // range; search highlights and the hover link are overlaid after.
 void TerminalWidget::paintEvent(QPaintEvent *) {
     QPainter painter(this);
+    // Advance Kitty graphics animations to now and schedule the
+    // next frame; ticking mutates image storage, so it runs before
+    // the render-state snapshot. No playing animation = no timer.
+    {
+        GhosttyKittyGraphics graphics = nullptr;
+        if (ghostty_terminal_get(term_,
+                                 GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                                 &graphics) == GHOSTTY_SUCCESS &&
+            graphics) {
+            uint64_t nowMs = uint64_t(animClock_.elapsed());
+            uint64_t nextMs = 0;
+            if (ghostty_kitty_graphics_animation_tick(graphics, nowMs,
+                                                      &nextMs) ==
+                GHOSTTY_SUCCESS) {
+                int delay = int(qMax<uint64_t>(1, nextMs - nowMs));
+                if (!animTimer_->isActive() ||
+                    animTimer_->remainingTime() > delay)
+                    animTimer_->start(delay);
+            }
+        }
+    }
     ghostty_render_state_update(render_, term_);
 
     GhosttyRenderStateColors colors{};
@@ -361,6 +679,20 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     boldItalicFont.setItalic(true);
     QFontMetrics fm(font_);
     int baseline = fm.ascent();
+
+    struct CellDraw {
+        QRect rect;
+        QColor bg;
+        bool hasBg = false;
+        QString text;
+        int fontKind = 0; // 0 normal, 1 bold, 2 italic, 3 both
+        QColor fg;
+        int underline = 0;
+        QColor underlineColor;
+        bool strikethrough = false;
+    };
+    QVector<CellDraw> cells;
+    cells.reserve(cols_ * rows_);
 
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -412,7 +744,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 std::swap(drawBg, drawFg);
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = kSelection;
-            if (drawBg != bg) painter.fillRect(cellRect, drawBg);
+            CellDraw cell;
+            cell.rect = cellRect;
+            cell.bg = drawBg;
+            cell.hasBg = drawBg != bg;
+            cell.fg = drawFg;
 
             if (graphemesLen > 0 &&
                 wide != GHOSTTY_CELL_WIDE_SPACER_TAIL &&
@@ -440,19 +776,15 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 if (!text.trimmed().isEmpty()) {
                     bool bold = style.flags & GHOSTTY_STYLE_FLAG_BOLD;
                     bool italic = style.flags & GHOSTTY_STYLE_FLAG_ITALIC;
-                    painter.setFont(bold && italic ? boldItalicFont
-                                    : bold         ? boldFont
-                                    : italic       ? italicFont
-                                                   : font_);
+                    cell.fontKind = bold && italic ? 3 : bold ? 1 : italic ? 2 : 0;
                     QColor textFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
                         textFg = QColor::fromRgbF(
                             textFg.redF() * 0.58 + drawBg.redF() * 0.42,
                             textFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
                             textFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
-                    painter.setPen(textFg);
-                    painter.drawText(cellRect.x(), cellRect.y() + baseline,
-                                     text);
+                    cell.fg = textFg;
+                    cell.text = text;
                 }
             }
             // Underline (single/double/curly/dotted/dashed all drawn
@@ -466,26 +798,68 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                          GHOSTTY_STYLE_COLOR_PALETTE)
                     uc = toQColor(colors.palette[style.underline_color.value
                                                      .palette]);
-                painter.setPen(uc);
-                int uy = cellRect.y() + baseline + 2;
-                painter.drawLine(cellRect.x(), uy,
-                                 cellRect.x() + cellRect.width() - 1, uy);
-                if (underline == 2) // double
-                    painter.drawLine(cellRect.x(), uy + 2,
-                                     cellRect.x() + cellRect.width() - 1,
-                                     uy + 2);
+                cell.underline = underline;
+                cell.underlineColor = uc;
             }
-            if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) {
-                painter.setPen(drawFg);
-                int sy = cellRect.y() + cellH_ / 2;
-                painter.drawLine(cellRect.x(), sy,
-                                 cellRect.x() + cellRect.width() - 1, sy);
-            }
+            cell.strikethrough =
+                (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0;
+            cells.append(cell);
             // The iterator yields every cell, spacer tails included;
             // a wide glyph is drawn across its two cells.
             x += 1;
         }
     }
+
+    // Layered draw (GhosttyImageLayer order): images below cell
+    // backgrounds, cell backgrounds, images below text, text,
+    // images above text. Kitty placements carry their layer from
+    // the render state; iTerm2 images sit above text.
+    QVector<ImageDraw> images = collectImages();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.save();
+    painter.setClipRect(QRect(0, 0, cols_ * cellW_, rows_ * cellH_));
+    auto drawImages = [&](int layer) {
+        for (const ImageDraw &draw : images) {
+            if (draw.layer != layer || draw.image.isNull()) continue;
+            if (draw.source.isEmpty())
+                painter.drawImage(draw.dest, draw.image);
+            else
+                painter.drawImage(draw.dest, draw.image, draw.source);
+        }
+    };
+    drawImages(0); // below background
+    for (const CellDraw &cell : cells)
+        if (cell.hasBg) painter.fillRect(cell.rect, cell.bg);
+    drawImages(1); // below text
+    for (const CellDraw &cell : cells) {
+        if (!cell.text.isEmpty()) {
+            painter.setFont(cell.fontKind == 3   ? boldItalicFont
+                            : cell.fontKind == 1 ? boldFont
+                            : cell.fontKind == 2 ? italicFont
+                                                 : font_);
+            painter.setPen(cell.fg);
+            painter.drawText(cell.rect.x(), cell.rect.y() + baseline,
+                             cell.text);
+        }
+        if (cell.underline != 0) {
+            painter.setPen(cell.underlineColor);
+            int uy = cell.rect.y() + baseline + 2;
+            painter.drawLine(cell.rect.x(), uy,
+                             cell.rect.x() + cell.rect.width() - 1, uy);
+            if (cell.underline == 2) // double
+                painter.drawLine(cell.rect.x(), uy + 2,
+                                 cell.rect.x() + cell.rect.width() - 1,
+                                 uy + 2);
+        }
+        if (cell.strikethrough) {
+            painter.setPen(cell.fg);
+            int sy = cell.rect.y() + cellH_ / 2;
+            painter.drawLine(cell.rect.x(), sy,
+                             cell.rect.x() + cell.rect.width() - 1, sy);
+        }
+    }
+    drawImages(2); // above text
+    painter.restore();
 
     // Search highlights.
     if (findOpen_) {

@@ -1,10 +1,15 @@
 #pragma once
+#include <QElapsedTimer>
 #include <QFont>
+#include <QHash>
+#include <QImage>
 #include <QPoint>
 #include <QRect>
 #include <QString>
 #include <QVector>
 #include <QWidget>
+
+#include "inline_image.h"
 
 class QLineEdit;
 class QLabel;
@@ -22,12 +27,20 @@ struct GhosttyMouseEncoderImpl;
 struct GhosttyMouseEventImpl;
 struct GhosttySelectionGestureImpl;
 struct GhosttySearchImpl;
+struct GhosttyRenderStateImageIteratorImpl;
 
 // Terminal widget backed by libghostty-vt 1.0.2 (static): VT parsing,
 // scrollback, alt screen, render-state snapshots, selection gestures,
 // search, and key/mouse/paste/focus encoders come from the library.
 // This widget owns rendering (Rosé Pine Dawn), the find bar, clipboard,
 // plain-text URL detection, and Ctrl+click link opening.
+//
+// Inline images: Kitty graphics are parsed/stored by libghostty-vt
+// (placements + decoded pixels via the render state and the kitty
+// graphics storage; PNG payloads decode through the sys PNG callback
+// registered here). The iTerm2 protocol (OSC 1337;File=) has no
+// library support, so feed() scans for it (app/inline_image.h) and
+// anchors decoded images to absolute scrollback rows.
 class TerminalWidget : public QWidget {
     Q_OBJECT
 public:
@@ -93,6 +106,27 @@ private:
     GhosttyMouseEventImpl *mouseEvent_ = nullptr;
     GhosttySelectionGestureImpl *gesture_ = nullptr;
     GhosttySearchImpl *search_ = nullptr;
+    GhosttyRenderStateImageIteratorImpl *imageIter_ = nullptr;
+
+    // Kitty image pixel cache, keyed by image generation (globally
+    // unique, never reused; pruned to the placements of each paint).
+    QHash<quint64, QImage> kittyCache_;
+    // Animation playback: ticked once per paint, redraw scheduled
+    // for the next frame time the library reports.
+    QTimer *animTimer_ = nullptr;
+    QElapsedTimer animClock_;
+
+    // iTerm2 inline images (OSC 1337), anchored to absolute rows in
+    // the scrollable area (scrollbar total/offset row space).
+    inlineimage::Scanner inlineScanner_;
+    struct InlinePlacement {
+        QImage image;
+        qint64 anchorRow = 0; // absolute row of the top edge
+        int col = 0;
+        int widthPx = 0, heightPx = 0;
+        bool altScreen = false;
+    };
+    QVector<InlinePlacement> inlineImages_;
 
     // Cursor cell (viewport coords) from the last render snapshot,
     // for the IME candidate rectangle. -1 when not in the viewport.
@@ -155,6 +189,18 @@ private:
     void refreshSearchMatches();
     QVector<QRect> searchHighlightRects(bool *selectedOut,
                                         QRect *selectedRect) const;
+
+    // Inline images.
+    void placeInlineImage(const inlineimage::Parsed &parsed);
+    // One image to draw this paint, in widget pixels.
+    struct ImageDraw {
+        QImage image;
+        QRect dest;
+        QRect source; // empty = whole image
+        int layer = 2; // GhosttyImageLayer: 0 below bg, 1 below text,
+                       // 2 above text (iTerm2 images use 2)
+    };
+    QVector<ImageDraw> collectImages();
 
     QPoint cellAt(const QPoint &pos) const;
     bool gridRefAt(const QPoint &pos, void *outRef) const; // GhosttyGridRef*

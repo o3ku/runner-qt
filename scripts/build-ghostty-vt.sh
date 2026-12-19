@@ -3,7 +3,7 @@
 # Mirrors scripts/build-ghostty-vt.ps1 (Windows CI). Requires zig 0.17.0
 # on PATH or in $ZIG. Output: build/ghostty-vt/lib/libghostty-vt.a
 set -eu
-root=$(dirname "$0")/..
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 work="$root/build/ghostty-vt"
 mkdir -p "$work"
 cd "$work"
@@ -29,7 +29,7 @@ cd libghostty-vt-1.0.2
     -Demit-xcframework=false \
     -Doptimize=ReleaseFast \
     -Dversion-string=1.0.2 \
-    -Dvt-features=+search,+selection,+input_encode \
+    -Dvt-features=+search,+selection,+input_encode,+kitty_graphics \
     --prefix "$work" \
     --cache-dir "$work/zig-cache" \
     --system "$work/libghostty-vt-1.0.2-deps"

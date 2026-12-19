@@ -71,9 +71,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "changes-logic-test failed" }
           .\build\url-detect-test.exe
           if ($LASTEXITCODE -ne 0) { throw "url-detect-test failed" }
+          .\build\inline-image-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "inline-image-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
           .\build\sidebar-model-test.exe
           if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }
+          .\build\terminal-image-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "terminal-image-test failed" }
 
       - name: Package
         shell: pwsh
