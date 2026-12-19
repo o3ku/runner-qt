@@ -127,31 +127,14 @@ int main(int argc, char **argv) {
         term.feed("before\r\n");
         term.feed(seq);
         QImage shot = grab(term);
-        std::printf("  osc1337: widget %dx%d grab %dx%d cell %dx%d "
-                    "grid %dx%d\n",
-                    term.width(), term.height(), shot.width(),
-                    shot.height(), term.cellWidthPx(),
-                    term.cellHeightPx(), term.cols(), term.rows());
-        int blue = 0, minX = 1 << 30, minY = 1 << 30, maxX = -1, maxY = -1;
-        for (int y = 0; y < shot.height(); ++y)
-            for (int x = 0; x < shot.width(); ++x) {
-                QColor c = shot.pixelColor(x, y);
-                if (c.blue() > 200 && c.red() < 60 && c.green() < 60) {
-                    ++blue;
-                    minX = qMin(minX, x); maxX = qMax(maxX, x);
-                    minY = qMin(minY, y); maxY = qMax(maxY, y);
-                }
-            }
-        std::printf("  osc1337: blue px %d bbox x %d..%d y %d..%d\n",
-                    blue, minX, maxX, minY, maxY);
         // Image top is row 1 (after "before"), spans rows 1-2.
-        CHECK(nearColor(shot.pixelColor(term.cellWidthPx() * 2,
+        CHECK(nearColor(shot.pixelColor(term.cellWidthPx(),
                                         term.cellHeightPx() * 2),
                         0, 0, 255));
         // Text after the image lands below it (cursor reserved rows).
         term.feed("after");
         shot = grab(term);
-        CHECK(nearColor(shot.pixelColor(term.cellWidthPx() * 2,
+        CHECK(nearColor(shot.pixelColor(term.cellWidthPx(),
                                         term.cellHeightPx() * 2),
                         0, 0, 255));
     }
@@ -170,7 +153,7 @@ int main(int argc, char **argv) {
         term.feed(seq.mid(20));
         QImage shot = grab(term);
         CHECK(nearColor(
-            shot.pixelColor(term.cellWidthPx() * 2, term.cellHeightPx()),
+            shot.pixelColor(term.cellWidthPx(), term.cellHeightPx()),
             255, 165, 0));
     }
 
