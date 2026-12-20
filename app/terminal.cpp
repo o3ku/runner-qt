@@ -1010,6 +1010,13 @@ bool TerminalWidget::encodeKey(QKeyEvent *event, bool release,
         return true;
     }
     if (key == GHOSTTY_KEY_UNIDENTIFIED) return false;
+    // Ctrl+Enter = newline (LF, the Ctrl+J byte): agent TUIs bind
+    // Ctrl+J / lone LF as insert-newline, but not CSI 13;5u.
+    if (key == GHOSTTY_KEY_ENTER && ctrl && !alt) {
+        if (release) return false;
+        *out = "\n";
+        return true;
+    }
     ghostty_key_encoder_set_from_terminal(keyEnc_, term_);
     bool altEsc = true;
     ghostty_key_encoder_set(keyEnc_, GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX,
@@ -1023,11 +1030,17 @@ bool TerminalWidget::encodeKey(QKeyEvent *event, bool release,
     GhosttyMods mods = toMods(event->modifiers());
     if (event->key() == Qt::Key_Backtab) mods |= GHOSTTY_MODS_SHIFT;
     ghostty_key_event_set_mods(keyEvent_, mods);
+    // Shift is "consumed" only when it produced the printable
+    // text (Shift+A -> "A"). For Enter/Tab/Backspace the text is
+    // a control char and Shift must stay unconsumed, or the
+    // encoder collapses Shift+Enter to plain CR under Kitty
+    // flags (pi pushes them) and the chat submits instead of
+    // inserting a newline.
+    bool shiftConsumed = (mods & GHOSTTY_MODS_SHIFT) && !ctrl && !alt &&
+                         !text.isEmpty() && text[0] >= QChar(0x20) &&
+                         key != GHOSTTY_KEY_SPACE;
     ghostty_key_event_set_consumed_mods(
-        keyEvent_, (mods & GHOSTTY_MODS_SHIFT) && !text.isEmpty() &&
-                           !ctrl && !alt
-                       ? GHOSTTY_MODS_SHIFT
-                       : GhosttyMods(0));
+        keyEvent_, shiftConsumed ? GHOSTTY_MODS_SHIFT : GhosttyMods(0));
     QByteArray utf8 = (ctrl || alt) ? QByteArray() : text.toUtf8();
     GhosttyString utf8Str{reinterpret_cast<const uint8_t *>(utf8.constData()),
                           size_t(utf8.size())};

@@ -534,8 +534,8 @@ public:
         else if (opt.state & QStyle::State_MouseOver)
             p->fillRect(r, QColor(0xee, 0xf0, 0xf3));
         p->save();
-        QFont small = opt.font;
-        small.setPointSizeF(small.pointSizeF() * 0.85);
+        QFont smallFont = opt.font;
+        smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
         if (kind == "node") {
             bool online = idx.data(kPickerOnlineRole).toBool();
             QFont f = opt.font;
@@ -554,7 +554,7 @@ public:
                 int x = r.left() + 12 +
                         qMin(p->fontMetrics().horizontalAdvance(name), w) +
                         8;
-                p->setFont(small);
+                p->setFont(smallFont);
                 p->setPen(route == QStringLiteral("直连")
                               ? QColor(0x00, 0xa6, 0x6a)
                               : QColor(0x8a, 0x8d, 0x99));
@@ -591,7 +591,7 @@ public:
                             idx.data(Qt::DisplayRole).toString(),
                             Qt::ElideRight, w));
             if (open) {
-                p->setFont(small);
+                p->setFont(smallFont);
                 p->setPen(QColor(0x00, 0xa6, 0x6a));
                 p->drawText(QRect(r.right() - hintW, r.top(), hintW - 12,
                                   r.height()),

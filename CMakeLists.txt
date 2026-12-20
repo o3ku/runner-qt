@@ -137,6 +137,25 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
 endif()
 add_test(NAME terminal-image COMMAND terminal-image-test)
 
+# Key encoding: Shift+Enter under Kitty flags, Ctrl+Enter LF.
+add_executable(key-encoding-test tests/key_encoding_test.cpp
+               app/terminal.cpp)
+target_include_directories(key-encoding-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(key-encoding-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(key-encoding-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(key-encoding-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(key-encoding-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(key-encoding-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME key-encoding COMMAND key-encoding-test)
+
 # Pure-logic test for titlebar tab width/drop math (no Qt needed).
 add_executable(title-tabs-logic-test tests/title_tabs_logic_test.cpp)
 target_include_directories(title-tabs-logic-test PRIVATE app)

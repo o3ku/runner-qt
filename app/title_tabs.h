@@ -23,7 +23,7 @@
 
 struct TitleTabInfo {
     QString title;   // chat name
-    QString node;    // node name, small grey after the title
+    QString node;    // node name, smallFont grey after the title
     QString tooltip;
     QColor color;    // status dot
     bool active = false;
@@ -159,9 +159,9 @@ private:
             f.setBold(info_.bold || info_.active);
             p.setFont(f);
             QFontMetrics fm(f);
-            QFont small = font();
-            small.setPointSizeF(small.pointSizeF() * 0.85);
-            QFontMetrics sfm(small);
+            QFont smallFont = font();
+            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
+            QFontMetrics sfm(smallFont);
             int nodeW = info_.node.isEmpty()
                             ? 0
                             : sfm.horizontalAdvance(info_.node) + 6;
@@ -174,7 +174,7 @@ private:
                        fm.elidedText(info_.title, Qt::ElideRight,
                                      titleW));
             if (!info_.node.isEmpty()) {
-                p.setFont(small);
+                p.setFont(smallFont);
                 p.setPen(QColor(0x8a, 0x8d, 0x99));
                 int nx = x + qMin(fm.horizontalAdvance(info_.title),
                                   titleW) + 6;
@@ -253,12 +253,12 @@ private:
             QFont f = font();
             f.setBold(true);
             QFontMetrics fm(f);
-            QFont small = font();
-            small.setPointSizeF(small.pointSizeF() * 0.85);
+            QFont smallFont = font();
+            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
             int content = 26 + fm.horizontalAdvance(info_.title) +
                           (info_.node.isEmpty()
                                ? 0
-                               : QFontMetrics(small).horizontalAdvance(
+                               : QFontMetrics(smallFont).horizontalAdvance(
                                          info_.node) + 6) +
                           28;
             setFixedWidth(title_tabs_logic::tabWidth(content));
