@@ -35,6 +35,13 @@
 
 #include "title_tabs_logic.h"
 
+// Shared vertical inset for titlebar highlight backgrounds
+// (active/hover tab, +/settings/caption buttons): painted bg is
+// inset this much top and bottom within the 38px titlebar so
+// tabs and top-right buttons share one visual height; hit areas
+// stay full height.
+inline constexpr int kTitleBarHighlightInset = 4;
+
 struct TitleTabInfo {
     QString title;   // chat name
     QString node;    // node name, smallFont grey after the title
@@ -148,7 +155,9 @@ protected:
         if (dragging_ && dragTarget_ >= 0) {
             int ix = tabLeft(dragTarget_) - offset_;
             if (dragTarget_ > dragFrom_) ix += widths_[dragTarget_] - 2;
-            p.fillRect(QRect(ix, 0, 2, height()), QColor(0x00, 0xa6, 0x6a));
+            p.fillRect(QRect(ix, kTitleBarHighlightInset, 2,
+                         height() - 2 * kTitleBarHighlightInset),
+                   QColor(0x00, 0xa6, 0x6a));
         }
         // Thin overlay scrollbar when tabs overflow (sits above
         // the bottom separator line).
@@ -163,32 +172,11 @@ protected:
                        QColor(0xb9, 0xbc, 0xc6));
         }
         // One long separator along the titlebar bottom (matching
-        // #titleBar border-bottom outside the strip), interrupted
-        // only under the current tab: its highlighted background
-        // runs to the bottom edge and meets the terminal cleanly.
-        {
-            int activeLeft = -1, activeRight = -1, ax = -offset_;
-            for (int i = 0; i < tabs_.size(); ++i) {
-                if (tabs_[i].active) {
-                    activeLeft = ax;
-                    activeRight = ax + widths_[i];
-                }
-                ax += widths_[i];
-            }
-            const QColor line(0xd9, 0xdb, 0xe1);
-            int y = height() - 1;
-            if (activeLeft < 0) {
-                p.fillRect(QRect(0, y, width(), 1), line);
-            } else {
-                if (activeLeft > 0)
-                    p.fillRect(QRect(0, y, qMin(activeLeft, width()), 1),
-                               line);
-                if (activeRight < width())
-                    p.fillRect(QRect(qMax(activeRight, 0), y,
-                                     width() - qMax(activeRight, 0), 1),
-                               line);
-            }
-        }
+        // #titleBar border-bottom outside the strip), continuous
+        // across: the active highlight is inset, so it no longer
+        // merges into the terminal and needs no interruption.
+        p.fillRect(QRect(0, height() - 1, width(), 1),
+                   QColor(0xd9, 0xdb, 0xe1));
     }
 
     void resizeEvent(QResizeEvent *event) override {
@@ -335,11 +323,16 @@ private:
     void paintTab(QPainter &p, const QRect &r,
                   const TitleTabInfo &info, int index) {
         if (info.active) {
-            // Highlighted background only (terminal colour, so the
-            // tab merges into the terminal below); no accent line.
-            p.fillRect(r, QColor(0xfa, 0xf4, 0xed));
+            // Highlighted background only (terminal colour), no
+            // accent line; vertically inset so the tab's visual
+            // height matches the top-right buttons.
+            p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
+                                  -kTitleBarHighlightInset),
+                       QColor(0xfa, 0xf4, 0xed));
         } else if (index == hover_) {
-            p.fillRect(r, QColor(0xec, 0xed, 0xf1));
+            p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
+                                  -kTitleBarHighlightInset),
+                       QColor(0xec, 0xed, 0xf1));
         }
         // Status dot, geometric centre of the tab height.
         p.setRenderHint(QPainter::Antialiasing, true);

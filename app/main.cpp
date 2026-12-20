@@ -621,6 +621,65 @@ private:
     QPoint hoverPos_{-1, -1};
 };
 
+// Titlebar button (+ / settings / caption / close): full-height
+// hit area (Windows caption metrics), but hover/pressed/checked
+// background painted with the same vertical inset as the active
+// tab highlight, so tabs and buttons share one visual height.
+// Square corners. Glyph (Segoe MDL2) or icon centred.
+class TitleBarButton : public QAbstractButton {
+public:
+    enum class Kind { Tool, Caption, Close };
+    explicit TitleBarButton(Kind kind, QWidget *parent = nullptr)
+        : QAbstractButton(parent), kind_(kind) {
+        setFocusPolicy(Qt::NoFocus);
+        setMouseTracking(true);
+    }
+    void setGlyph(const QString &glyph) { glyph_ = glyph; update(); }
+protected:
+    void enterEvent(QEnterEvent *event) override {
+        QAbstractButton::enterEvent(event); update();
+    }
+    void leaveEvent(QEvent *event) override {
+        QAbstractButton::leaveEvent(event); update();
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        const bool hover = underMouse();
+        QColor bg;
+        if (kind_ == Kind::Close && (hover || isDown()))
+            bg = isDown() ? QColor(0xf1, 0x70, 0x7a)
+                          : QColor(0xe8, 0x11, 0x23);
+        else if (isDown())
+            bg = kind_ == Kind::Tool ? QColor(0xd6, 0xd9, 0xe0)
+                                     : QColor(0xcc, 0xcc, 0xcc);
+        else if (isChecked())
+            bg = QColor(0xe2, 0xe4, 0xe9);
+        else if (hover)
+            bg = kind_ == Kind::Tool ? QColor(0xec, 0xed, 0xf1)
+                                     : QColor(0xe5, 0xe5, 0xe5);
+        if (bg.isValid())
+            p.fillRect(rect().adjusted(0, kTitleBarHighlightInset, 0,
+                                       -kTitleBarHighlightInset), bg);
+        if (!icon().isNull()) {
+            QSize sz = iconSize();
+            QRect r((width() - sz.width()) / 2,
+                    (height() - sz.height()) / 2,
+                    sz.width(), sz.height());
+            icon().paint(&p, r);
+        } else if (!glyph_.isEmpty()) {
+            QFont f(QStringLiteral("Segoe MDL2 Assets"));
+            f.setPixelSize(10);
+            p.setFont(f);
+            p.setPen(kind_ == Kind::Close && (hover || isDown())
+                         ? Qt::white : QColor(0x1c, 0x1d, 0x22));
+            p.drawText(rect(), Qt::AlignCenter, glyph_);
+        }
+    }
+private:
+    Kind kind_;
+    QString glyph_;
+};
+
 class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
@@ -919,7 +978,7 @@ protected:
     void changeEvent(QEvent *event) override {
         QMainWindow::changeEvent(event);
         if (event->type() == QEvent::WindowStateChange && maxButton_)
-            maxButton_->setText(isMaximized() ? QStringLiteral("\uE923")
+            maxButton_->setGlyph(isMaximized() ? QStringLiteral("\uE923")
                                               : QStringLiteral("\uE922"));
     }
     void closeEvent(QCloseEvent *event) override {
@@ -989,8 +1048,9 @@ private:
     bool switchingTabs_ = false;  // reentrancy guard
     QWidget *titleBar_ = nullptr;
     TitleTabBar *titleTabBar_ = nullptr;
-    QToolButton *plusButton_ = nullptr;
-    QPushButton *maxButton_ = nullptr;
+    TitleBarButton *plusButton_ = nullptr;
+    TitleBarButton *settingsButton_ = nullptr;
+    TitleBarButton *maxButton_ = nullptr;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
     frameless::Dialog *enrollDialog_ = nullptr;
@@ -1042,7 +1102,6 @@ private:
     QWidget *updateBanner_ = nullptr;
     QLabel *updateBannerLabel_ = nullptr;
     QPushButton *updateBannerDownload_ = nullptr;
-    QAction *settingsAction_ = nullptr;
     // Settings → 关于 widgets, valid only while the dialog is open.
     QPointer<QLabel> settingsUpdateStatus_;
     QPointer<QPushButton> settingsCheckBtn_, settingsDownloadBtn_,
@@ -1375,8 +1434,8 @@ private:
 
     // Banner / settings-button badge / Settings → 关于 widgets.
     void refreshUpdateUi() {
-        if (settingsAction_)
-            settingsAction_->setToolTip(
+        if (settingsButton_)
+            settingsButton_->setToolTip(
                 updateAvailable_
                     ? "设置（有新版本 v" + update_.version + "）"
                     : "设置 (Ctrl+,)");
@@ -1967,48 +2026,48 @@ private:
         row->addWidget(titleTabBar_, 1);
         // + is fixed here, left of settings, however many tabs
         // overflow the scrolling strip.
-        plusButton_ = new QToolButton(bar);
+        plusButton_ = new TitleBarButton(TitleBarButton::Kind::Tool, bar);
         plusButton_->setObjectName("titlePlusButton");
         plusButton_->setIcon(runnerIcon("plus.svg"));
         plusButton_->setIconSize(QSize(16, 16));
         plusButton_->setFixedSize(36, 38);
         plusButton_->setToolTip("打开会话");
         plusButton_->setFocusPolicy(Qt::NoFocus);
-        connect(plusButton_, &QToolButton::clicked, this,
+        connect(plusButton_, &QAbstractButton::clicked, this,
                 [this] { showPicker(); });
         row->addWidget(plusButton_);
-        auto *settingsAction = new QAction(runnerIcon("settings.svg"),
-                                           "", this);
-        settingsAction->setToolTip("设置 (Ctrl+,)");
-        settingsAction_ = settingsAction;
-        auto *settingsBtn = new QToolButton(bar);
-        settingsBtn->setDefaultAction(settingsAction);
-        settingsBtn->setIconSize(QSize(16, 16));
-        settingsBtn->setFixedSize(36, 38);
-        settingsBtn->setFocusPolicy(Qt::NoFocus);
-        row->addWidget(settingsBtn);
-        // Ctrl+, via handleShortcut, not an QAction shortcut.
-        connect(settingsAction, &QAction::triggered, this,
+        settingsButton_ =
+            new TitleBarButton(TitleBarButton::Kind::Tool, bar);
+        settingsButton_->setIcon(runnerIcon("settings.svg"));
+        settingsButton_->setIconSize(QSize(16, 16));
+        settingsButton_->setFixedSize(36, 38);
+        settingsButton_->setToolTip("设置 (Ctrl+,)");
+        connect(settingsButton_, &QAbstractButton::clicked, this,
                 [this] { openSettings(); });
-        addAction(settingsAction);
+        row->addWidget(settingsButton_);
+        // Ctrl+, via handleShortcut.
 
         // Windows caption metrics: 46px cells, Segoe MDL2 glyphs.
-        auto caption = [bar, row](const QString &glyph, const char *name) {
-            auto *btn = new QPushButton(glyph, bar);
-            btn->setObjectName(name);
+        auto caption = [bar, row](const QString &glyph,
+                                  TitleBarButton::Kind kind) {
+            auto *btn = new TitleBarButton(kind, bar);
+            btn->setGlyph(glyph);
             btn->setFixedSize(46, 38);
-            btn->setFocusPolicy(Qt::NoFocus);
             row->addWidget(btn);
             return btn;
         };
-        connect(caption(QStringLiteral("\uE921"), "captionButton"),
-                &QPushButton::clicked, this, [this] { showMinimized(); });
-        maxButton_ = caption(QStringLiteral("\uE922"), "captionButton");
-        connect(maxButton_, &QPushButton::clicked, this, [this] {
+        connect(caption(QStringLiteral("\uE921"),
+                        TitleBarButton::Kind::Caption),
+                &QAbstractButton::clicked, this,
+                [this] { showMinimized(); });
+        maxButton_ = caption(QStringLiteral("\uE922"),
+                             TitleBarButton::Kind::Caption);
+        connect(maxButton_, &QAbstractButton::clicked, this, [this] {
             if (isMaximized()) showNormal(); else showMaximized();
         });
-        connect(caption(QStringLiteral("\uE8BB"), "closeButton"),
-                &QPushButton::clicked, this, [this] { close(); });
+        connect(caption(QStringLiteral("\uE8BB"),
+                        TitleBarButton::Kind::Close),
+                &QAbstractButton::clicked, this, [this] { close(); });
 
         layout->addWidget(bar);
         // Update banner (hidden until a newer release is found and
