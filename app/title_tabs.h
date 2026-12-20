@@ -3,16 +3,30 @@
 // buttons live outside this widget and never move. Dragging a tab
 // shows an insertion line and reorders on release; middle-click
 // closes; right-click asks the owner for a context menu.
+//
+// Single custom-painted widget, deliberately: the previous
+// QScrollArea + child-widget-per-tab strip rendered fine offscreen
+// on Linux but showed no tabs at all on the boss's Windows machine
+// (v0.11.0/v0.11.1, drag fixed, tabs still invisible) even after
+// pinning item/content heights. With no child widgets, no scroll
+// area viewport and no layout inside the strip, there is no
+// geometry/visibility chain left to collapse: setTabs() stores the
+// data and paintEvent draws it. A small diagnostic log (tab count,
+// strip geometry, scroll offset) is appended to
+// <AppData>/title-tabs.log whenever that signature changes, so if
+// tabs ever vanish again the log says whether data, geometry or
+// painting is at fault.
 #pragma once
 
 #include <QColor>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QFontMetrics>
-#include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QScrollArea>
-#include <QScrollBar>
-#include <QToolTip>
+#include <QStandardPaths>
+#include <QTextStream>
 #include <QVector>
 #include <QWheelEvent>
 #include <QWidget>
@@ -40,302 +54,306 @@ public:
 
     explicit TitleTabBar(QWidget *parent = nullptr) : QWidget(parent) {
         setObjectName("titleTabBar");
-        auto *layout = new QHBoxLayout(this);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(0);
-        scroll_ = new QScrollArea(this);
-        scroll_->setObjectName("titleTabScroll");
-        scroll_->setFrameShape(QFrame::NoFrame);
-        scroll_->setWidgetResizable(false);
-        scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        scroll_->viewport()->setObjectName("titleTabViewport");
-        content_ = new QWidget(scroll_);
-        content_->setObjectName("titleTabContent");
-        contentLayout_ = new QHBoxLayout(content_);
-        contentLayout_->setContentsMargins(0, 0, 0, 0);
-        contentLayout_->setSpacing(0);
-        scroll_->setWidget(content_);
-        layout->addWidget(scroll_);
-        // Thin overlay scrollbar: reserve no layout height, the
-        // strip is exactly titlebar height.
-        scroll_->horizontalScrollBar()->setStyleSheet(
-            "QScrollBar:horizontal { height: 3px; background: transparent; }"
-            "QScrollBar::handle:horizontal { background: #b9bcc6;"
-            " border-radius: 0; min-width: 32px; }"
-            "QScrollBar::add-line:horizontal,"
-            "QScrollBar::sub-line:horizontal { width: 0; }");
-        indicator_ = new QWidget(content_);
-        indicator_->setObjectName("titleTabIndicator");
-        indicator_->setStyleSheet("background: #00a66a;");
-        indicator_->setFixedWidth(2);
-        indicator_->hide();
+        setMouseTracking(true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setMinimumWidth(0);
     }
 
+    QSize sizeHint() const override {
+        return {totalWidth(), 38};
+    }
+    QSize minimumSizeHint() const override { return {0, 38}; }
+
     // True when `pos` (this widget's coordinates) is over an
-    // actual tab item. The empty remainder of the strip is
-    // titlebar drag area, not client area: the strip stretches
-    // across most of the titlebar, so treating all of it as
-    // client made the window undraggable.
+    // actual tab. The empty remainder of the strip is titlebar
+    // drag area, not client area: the strip stretches across most
+    // of the titlebar, so treating all of it as client made the
+    // window undraggable.
     bool isOverTab(const QPoint &pos) const {
-        for (auto *item : items_) {
-            QPoint topLeft = item->mapTo(const_cast<TitleTabBar *>(this),
-                                         QPoint(0, 0));
-            if (QRect(topLeft, item->size()).contains(pos)) return true;
-        }
-        return false;
+        return tabAt(pos) >= 0;
     }
 
     void setTabs(const QVector<TitleTabInfo> &tabs) {
-        bool sameShape = tabs.size() == items_.size();
-        if (sameShape) {
-            for (int i = 0; i < tabs.size(); ++i) {
-                if (items_[i]->info().title != tabs[i].title ||
-                    items_[i]->info().node != tabs[i].node) {
-                    sameShape = false;
-                    break;
-                }
-            }
-        }
-        if (!sameShape) rebuild(tabs);
-        else
-            for (int i = 0; i < tabs.size(); ++i)
-                items_[i]->setInfo(tabs[i]);
+        tabs_ = tabs;
+        widths_.clear();
+        for (const auto &info : tabs_)
+            widths_.append(measureWidth(info));
         int active = -1;
-        for (int i = 0; i < tabs.size(); ++i)
-            if (tabs[i].active) active = i;
+        for (int i = 0; i < tabs_.size(); ++i)
+            if (tabs_[i].active) active = i;
         if (active >= 0 && active != lastActive_) {
             lastActive_ = active;
-            // After layout settles, scroll the active tab in.
-            QMetaObject::invokeMethod(this, [this, active] {
-                if (active < items_.size())
-                    scroll_->ensureWidgetVisible(items_[active], 24, 0);
-            }, Qt::QueuedConnection);
+            ensureVisible(active);
         }
         if (active < 0) lastActive_ = -1;
+        clampOffset();
+        updateGeometry();
+        update();
+        logState("setTabs");
+    }
+
+    // Diagnostic snapshot, also called by the owner on show.
+    void logState(const char *why) {
+        QString sig = QString("%1 tabs=%2 geom=%3x%4@%5,%6 vis=%7 "
+                              "offset=%8 total=%9")
+                          .arg(why)
+                          .arg(tabs_.size())
+                          .arg(width()).arg(height())
+                          .arg(x()).arg(y())
+                          .arg(isVisible() ? 1 : 0)
+                          .arg(offset_).arg(totalWidth());
+        // Geometry at setTabs time is pre-layout during startup;
+        // the signature dedup keeps the log to real changes.
+        QString key = sig.section(' ', 1);
+        if (key == lastLogKey_) return;
+        lastLogKey_ = key;
+        QString dir = QStandardPaths::writableLocation(
+            QStandardPaths::AppDataLocation);
+        if (dir.isEmpty()) return;
+        QDir().mkpath(dir);
+        QFile file(dir + "/title-tabs.log");
+        // Cap: restart the log instead of growing forever.
+        if (file.size() > 64 * 1024) file.remove();
+        if (!file.open(QIODevice::Append | QIODevice::Text)) return;
+        QTextStream out(&file);
+        out << QDateTime::currentDateTime().toString(Qt::ISODate)
+            << ' ' << sig << '\n';
     }
 
 protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        // Titlebar background: paint it ourselves so the strip is
+        // never at the mercy of stylesheet background propagation
+        // (custom QWidget subclasses don't get QSS backgrounds
+        // without WA_StyledBackground).
+        p.fillRect(rect(), QColor(0xe8, 0xea, 0xef));
+        int x = -offset_;
+        for (int i = 0; i < tabs_.size(); ++i) {
+            QRect r(x, 0, widths_[i], height());
+            if (r.right() >= 0 && r.left() < width())
+                paintTab(p, r, tabs_[i], i);
+            x += widths_[i];
+        }
+        if (dragging_ && dragTarget_ >= 0) {
+            int ix = tabLeft(dragTarget_) - offset_;
+            if (dragTarget_ > dragFrom_) ix += widths_[dragTarget_] - 2;
+            p.fillRect(QRect(ix, 0, 2, height()), QColor(0x00, 0xa6, 0x6a));
+        }
+        // Thin overlay scrollbar when tabs overflow.
+        int total = totalWidth();
+        if (total > width() && width() > 0) {
+            int thumbW = qMax(32, width() * width() / total);
+            int maxOff = total - width();
+            int thumbX = maxOff > 0
+                             ? (width() - thumbW) * offset_ / maxOff
+                             : 0;
+            p.fillRect(QRect(thumbX, height() - 3, thumbW, 3),
+                       QColor(0xb9, 0xbc, 0xc6));
+        }
+    }
+
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        clampOffset();
+        logState("resize");
+    }
+    void showEvent(QShowEvent *event) override {
+        QWidget::showEvent(event);
+        logState("show");
+        update();
+    }
     void wheelEvent(QWheelEvent *event) override {
-        // Vertical wheel scrolls the tab strip horizontally.
         int delta = event->angleDelta().y() != 0
                         ? event->angleDelta().y()
                         : event->angleDelta().x();
-        auto *bar = scroll_->horizontalScrollBar();
-        bar->setValue(bar->value() - delta / 2);
+        offset_ -= delta / 2;
+        clampOffset();
+        update();
         event->accept();
     }
-    void resizeEvent(QResizeEvent *event) override {
-        QWidget::resizeEvent(event);
-        content_->setFixedHeight(height());
+    void leaveEvent(QEvent *) override {
+        hover_ = -1;
+        closeHover_ = false;
+        update();
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        int idx = tabAt(event->pos());
+        bool ch = idx >= 0 && closeRect(idx).contains(event->pos());
+        if (idx != hover_ || ch != closeHover_) {
+            hover_ = idx;
+            closeHover_ = ch;
+            setToolTip(idx >= 0 ? tabs_[idx].tooltip : QString());
+            update();
+        }
+        if (pressing_ && !dragging_ &&
+            (event->pos() - pressPos_).manhattanLength() > 6)
+            dragging_ = true;
+        if (dragging_) {
+            dragTarget_ = dropTarget(event->pos().x() + offset_);
+            update();
+        }
+    }
+    void mousePressEvent(QMouseEvent *event) override {
+        int idx = tabAt(event->pos());
+        if (idx < 0) return;
+        if (event->button() == Qt::MiddleButton) {
+            if (closeRequested) closeRequested(idx);
+            return;
+        }
+        if (event->button() == Qt::RightButton) {
+            if (contextMenu)
+                contextMenu(idx, event->globalPosition().toPoint());
+            return;
+        }
+        if (event->button() != Qt::LeftButton) return;
+        if (closeRect(idx).contains(event->pos())) {
+            if (closeRequested) closeRequested(idx);
+            return;
+        }
+        pressing_ = true;
+        dragging_ = false;
+        dragFrom_ = idx;
+        dragTarget_ = idx;
+        pressPos_ = event->pos();
+        if (activated) activated(idx);
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton) return;
+        if (dragging_ && dragTarget_ >= 0 && dragTarget_ != dragFrom_ &&
+            moved)
+            moved(dragFrom_, dragTarget_);
+        pressing_ = false;
+        dragging_ = false;
+        dragFrom_ = -1;
+        dragTarget_ = -1;
+        update();
     }
 
 private:
-    class Item : public QWidget {
-    public:
-        Item(TitleTabBar *bar, int index, const TitleTabInfo &info)
-            : QWidget(bar->content_), bar_(bar), index_(index),
-              info_(info) {
-            setMouseTracking(true);
-            setToolTip(info.tooltip);
-            // Explicit height: a plain QWidget's sizeHint is
-            // (-1,-1), so the scroll content's sizeHint height
-            // was 0 and the strip could collapse on Windows
-            // before the first resizeEvent fixed it up.
-            setFixedHeight(38);
-            applyWidth();
-        }
-        QSize sizeHint() const override { return {width(), 38}; }
-        const TitleTabInfo &info() const { return info_; }
-        void setIndex(int i) { index_ = i; }
-        void setInfo(const TitleTabInfo &info) {
-            info_ = info;
-            setToolTip(info.tooltip);
-            applyWidth();
-            update();
-        }
-
-    protected:
-        void paintEvent(QPaintEvent *) override {
-            QPainter p(this);
-            QRect r = rect();
-            if (info_.active) {
-                // Terminal background + accent top line.
-                p.fillRect(r, QColor(0xfa, 0xf4, 0xed));
-                p.fillRect(QRect(r.left(), r.top(), r.width(), 2),
-                           QColor(0x00, 0xa6, 0x6a));
-            } else if (hover_) {
-                p.fillRect(r, QColor(0xec, 0xed, 0xf1));
-            }
-            p.fillRect(QRect(r.right(), r.top() + 7, 1, r.height() - 14),
-                       QColor(0xd9, 0xdb, 0xe1));
-            // Status dot.
-            p.setPen(Qt::NoPen);
-            p.setBrush(info_.color);
-            p.drawEllipse(QPoint(15, r.center().y()), 4, 4);
-            int x = 26;
-            int closeW = 24;
-            QFont f = font();
-            f.setBold(info_.bold || info_.active);
-            p.setFont(f);
-            QFontMetrics fm(f);
-            QFont smallFont = font();
-            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-            QFontMetrics sfm(smallFont);
-            int nodeW = info_.node.isEmpty()
-                            ? 0
-                            : sfm.horizontalAdvance(info_.node) + 6;
-            int titleW = qMax(0, r.width() - x - nodeW - closeW - 4);
-            p.setPen(info_.active || info_.bold
-                         ? QColor(0x1c, 0x1d, 0x22)
-                         : QColor(0x3c, 0x3e, 0x47));
-            p.drawText(QRect(x, r.top(), titleW, r.height()),
-                       Qt::AlignVCenter | Qt::AlignLeft,
-                       fm.elidedText(info_.title, Qt::ElideRight,
-                                     titleW));
-            if (!info_.node.isEmpty()) {
-                p.setFont(smallFont);
-                p.setPen(QColor(0x8a, 0x8d, 0x99));
-                int nx = x + qMin(fm.horizontalAdvance(info_.title),
-                                  titleW) + 6;
-                p.drawText(QRect(nx, r.top(), nodeW, r.height()),
-                           Qt::AlignVCenter | Qt::AlignLeft,
-                           info_.node);
-            }
-            // Close × (always visible, brighter on hover).
-            QRect close = closeRect();
-            if (closeHover_)
-                p.fillRect(close, QColor(0xe8, 0x11, 0x23));
-            p.setPen(closeHover_ ? Qt::white
-                                 : QColor(0x8a, 0x8d, 0x99));
-            QFont cf = font();
-            cf.setPointSize(11);
-            p.setFont(cf);
-            p.drawText(close, Qt::AlignCenter, QStringLiteral("×"));
-        }
-        void enterEvent(QEnterEvent *) override {
-            hover_ = true;
-            update();
-        }
-        void leaveEvent(QEvent *) override {
-            hover_ = false;
-            closeHover_ = false;
-            update();
-        }
-        void mouseMoveEvent(QMouseEvent *event) override {
-            bool ch = closeRect().contains(event->pos());
-            if (ch != closeHover_) {
-                closeHover_ = ch;
-                update();
-            }
-            if (pressing_ && !dragging_ &&
-                (event->pos() - pressPos_).manhattanLength() > 6)
-                dragging_ = true;
-            if (dragging_)
-                bar_->dragMoved(index_, mapTo(bar_->content_,
-                                              event->pos()).x());
-        }
-        void mousePressEvent(QMouseEvent *event) override {
-            if (event->button() == Qt::MiddleButton) {
-                if (bar_->closeRequested) bar_->closeRequested(index_);
-                return;
-            }
-            if (event->button() == Qt::RightButton) {
-                if (bar_->contextMenu)
-                    bar_->contextMenu(index_,
-                                      event->globalPosition().toPoint());
-                return;
-            }
-            if (event->button() != Qt::LeftButton) return;
-            if (closeRect().contains(event->pos())) {
-                if (bar_->closeRequested) bar_->closeRequested(index_);
-                return;
-            }
-            pressing_ = true;
-            dragging_ = false;
-            pressPos_ = event->pos();
-            if (bar_->activated) bar_->activated(index_);
-        }
-        void mouseReleaseEvent(QMouseEvent *event) override {
-            if (event->button() != Qt::LeftButton) return;
-            if (dragging_)
-                bar_->dragEnded(index_, mapTo(bar_->content_,
-                                              event->pos()).x());
-            pressing_ = false;
-            dragging_ = false;
-        }
-
-    private:
-        QRect closeRect() const {
-            return QRect(width() - 26, (height() - 20) / 2, 20, 20);
-        }
-        void applyWidth() {
-            QFont f = font();
-            f.setBold(true);
-            QFontMetrics fm(f);
-            QFont smallFont = font();
-            smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-            int content = 26 + fm.horizontalAdvance(info_.title) +
-                          (info_.node.isEmpty()
-                               ? 0
-                               : QFontMetrics(smallFont).horizontalAdvance(
-                                         info_.node) + 6) +
-                          28;
-            setFixedWidth(title_tabs_logic::tabWidth(content));
-        }
-        TitleTabBar *bar_;
-        int index_;
-        TitleTabInfo info_;
-        bool hover_ = false, closeHover_ = false;
-        bool pressing_ = false, dragging_ = false;
-        QPoint pressPos_;
-    };
-
-    void rebuild(const QVector<TitleTabInfo> &tabs) {
-        while (contentLayout_->count() > 0)
-            delete contentLayout_->takeAt(0);
-        for (auto *item : items_) item->deleteLater();
-        items_.clear();
-        for (int i = 0; i < tabs.size(); ++i) {
-            auto *item = new Item(this, i, tabs[i]);
-            items_.append(item);
-            contentLayout_->addWidget(item);
-        }
-        contentLayout_->addStretch();
-        content_->adjustSize();
-        // Pin to the strip height explicitly; height() here can
-        // still be the pre-layout default when tabs are restored
-        // before the window is shown.
-        content_->setFixedHeight(38);
-        content_->resize(content_->sizeHint().width(), 38);
+    int measureWidth(const TitleTabInfo &info) const {
+        QFont f = font();
+        f.setBold(true);
+        QFontMetrics fm(f);
+        QFont smallFont = font();
+        smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
+        int content = 26 + fm.horizontalAdvance(info.title) +
+                      (info.node.isEmpty()
+                           ? 0
+                           : QFontMetrics(smallFont).horizontalAdvance(
+                                     info.node) + 6) +
+                      28;
+        return title_tabs_logic::tabWidth(content);
     }
-    int dropTarget(int x) {
+    int totalWidth() const {
+        int total = 0;
+        for (int w : widths_) total += w;
+        return total;
+    }
+    int tabLeft(int index) const {
+        int x = 0;
+        for (int i = 0; i < index && i < widths_.size(); ++i)
+            x += widths_[i];
+        return x;
+    }
+    int tabAt(const QPoint &pos) const {
+        if (pos.y() < 0 || pos.y() >= height()) return -1;
+        int x = pos.x() + offset_;
+        int left = 0;
+        for (int i = 0; i < widths_.size(); ++i) {
+            if (x >= left && x < left + widths_[i]) return i;
+            left += widths_[i];
+        }
+        return -1;
+    }
+    QRect closeRect(int index) const {
+        int left = tabLeft(index) - offset_;
+        return QRect(left + widths_[index] - 26, (height() - 20) / 2,
+                     20, 20);
+    }
+    int dropTarget(int x) const {
         std::vector<int> lefts, rights;
-        for (auto *item : items_) {
-            lefts.push_back(item->x());
-            rights.push_back(item->x() + item->width());
+        int left = 0;
+        for (int w : widths_) {
+            lefts.push_back(left);
+            rights.push_back(left + w);
+            left += w;
         }
         return title_tabs_logic::dropIndex(lefts, rights, x);
     }
-    void dragMoved(int from, int x) {
-        int to = dropTarget(x);
-        if (to < 0 || items_.isEmpty()) return;
-        int ix = to <= from ? items_[to]->x()
-                            : items_[to]->x() + items_[to]->width() - 2;
-        indicator_->setGeometry(ix, 0, 2, height());
-        indicator_->show();
-        indicator_->raise();
+    void clampOffset() {
+        int maxOff = qMax(0, totalWidth() - width());
+        offset_ = qBound(0, offset_, maxOff);
     }
-    void dragEnded(int from, int x) {
-        indicator_->hide();
-        int to = dropTarget(x);
-        if (to >= 0 && to != from && moved) moved(from, to);
+    void ensureVisible(int index) {
+        if (width() <= 0) return; // pre-layout; resize clamps later
+        int left = tabLeft(index);
+        int right = left + widths_[index];
+        if (left - offset_ < 24) offset_ = qMax(0, left - 24);
+        else if (right - offset_ > width() - 24)
+            offset_ = right - width() + 24;
+        clampOffset();
+    }
+    void paintTab(QPainter &p, const QRect &r,
+                  const TitleTabInfo &info, int index) {
+        if (info.active) {
+            // Terminal background + accent top line.
+            p.fillRect(r, QColor(0xfa, 0xf4, 0xed));
+            p.fillRect(QRect(r.left(), r.top(), r.width(), 2),
+                       QColor(0x00, 0xa6, 0x6a));
+        } else if (index == hover_) {
+            p.fillRect(r, QColor(0xec, 0xed, 0xf1));
+        }
+        p.fillRect(QRect(r.right(), r.top() + 7, 1, r.height() - 14),
+                   QColor(0xd9, 0xdb, 0xe1));
+        // Status dot.
+        p.setPen(Qt::NoPen);
+        p.setBrush(info.color);
+        p.drawEllipse(QPoint(r.left() + 15, r.center().y()), 4, 4);
+        int x = r.left() + 26;
+        int closeW = 24;
+        QFont f = font();
+        f.setBold(info.bold || info.active);
+        p.setFont(f);
+        QFontMetrics fm(f);
+        QFont smallFont = font();
+        smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
+        QFontMetrics sfm(smallFont);
+        int nodeW = info.node.isEmpty()
+                        ? 0
+                        : sfm.horizontalAdvance(info.node) + 6;
+        int titleW = qMax(0, r.width() - 26 - nodeW - closeW - 4);
+        p.setPen(info.active || info.bold ? QColor(0x1c, 0x1d, 0x22)
+                                          : QColor(0x3c, 0x3e, 0x47));
+        p.drawText(QRect(x, r.top(), titleW, r.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft,
+                   fm.elidedText(info.title, Qt::ElideRight, titleW));
+        if (!info.node.isEmpty()) {
+            p.setFont(smallFont);
+            p.setPen(QColor(0x8a, 0x8d, 0x99));
+            int nx = x + qMin(fm.horizontalAdvance(info.title), titleW) + 6;
+            p.drawText(QRect(nx, r.top(), nodeW, r.height()),
+                       Qt::AlignVCenter | Qt::AlignLeft, info.node);
+        }
+        // Close × (always visible, brighter on hover).
+        QRect close = closeRect(index);
+        bool ch = index == hover_ && closeHover_;
+        if (ch) p.fillRect(close, QColor(0xe8, 0x11, 0x23));
+        p.setPen(ch ? Qt::white : QColor(0x8a, 0x8d, 0x99));
+        QFont cf = font();
+        cf.setPointSize(11);
+        p.setFont(cf);
+        p.drawText(close, Qt::AlignCenter, QStringLiteral("×"));
     }
 
-    QScrollArea *scroll_ = nullptr;
-    QWidget *content_ = nullptr;
-    QHBoxLayout *contentLayout_ = nullptr;
-    QWidget *indicator_ = nullptr;
-    QVector<Item *> items_;
+    QVector<TitleTabInfo> tabs_;
+    QVector<int> widths_;
+    int offset_ = 0;
     int lastActive_ = -1;
+    int hover_ = -1;
+    bool closeHover_ = false;
+    bool pressing_ = false, dragging_ = false;
+    int dragFrom_ = -1, dragTarget_ = -1;
+    QPoint pressPos_;
+    QString lastLogKey_;
 };

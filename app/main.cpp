@@ -143,8 +143,7 @@ QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius:
 QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
                border-bottom: 2px solid #00a66a; }
 #sessionTabs::pane { border: none; background: #faf4ed; }
-#titleTabScroll, #titleTabViewport, #titleTabContent {
-               background: transparent; border: none; }
+/* TitleTabBar paints itself (incl. background); no QSS needed. */
 #pickerPopup { background: #ffffff; border: 1px solid #cdd0d7; }
 #pickerEdit { background: #ffffff; border: none;
               border-bottom: 1px solid #d9dbe1; border-radius: 0;
@@ -908,6 +907,14 @@ protected:
                 }
                 return frameless::Zone::Caption;
             });
+    }
+    void showEvent(QShowEvent *event) override {
+        QMainWindow::showEvent(event);
+        // Tabs restored before first show must paint with real
+        // geometry; refresh + log the strip state (diagnostic for
+        // the v0.11.x invisible-tabs report).
+        refreshTitleTabs();
+        if (titleTabBar_) titleTabBar_->logState("window-show");
     }
     void changeEvent(QEvent *event) override {
         QMainWindow::changeEvent(event);
