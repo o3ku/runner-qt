@@ -656,7 +656,7 @@ public:
         auto *emptyHint = new QLabel(
             "从节点选择已有会话，或在节点行 + 新建\n"
             "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
-            "Ctrl+1…9 跳标签 · Ctrl+W 关闭标签\n"
+            "Alt+1…9 / Ctrl+1…9 跳标签 · Ctrl+W 关闭标签\n"
             "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
             empty);
         emptyHint->setObjectName("emptyHint");
@@ -2179,7 +2179,7 @@ private:
             s.sync();
         });
         tForm->addRow(autoCopyCheck);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Alt+1…9 / Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);
@@ -2533,7 +2533,7 @@ private:
         const QVector<QPair<QString, QString>> shortcuts = {
             {"Ctrl+Shift+P", "命令面板（模糊搜索全部会话与操作）"},
             {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
-            {"Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
+            {"Alt+1…9 / Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
             {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
             {"Ctrl+W", "关闭当前标签（仅分离，不结束会话）"},
             {"Ctrl+Shift+\\", "向右分屏（选择会话）"},
@@ -2573,8 +2573,9 @@ private:
         aboutLayout->addWidget(shortcutTable, 1);
         auto *shortcutNote = new QLabel(
             "除上表保留键外，普通 Ctrl+字母（如 Ctrl+C 中断、Ctrl+D、"
-            "Ctrl+L、Ctrl+P 历史）原样发送到终端。在可编辑文本框"
-            "（查找框、设置输入框等）中，Ctrl+W、Ctrl+1…9 等编辑相关"
+            "Ctrl+L、Ctrl+P 历史、Alt+字母、Alt+Enter）原样发送到终端；"
+            "仅 Alt+数字被保留切标签。在可编辑文本框"
+            "（查找框、设置输入框等）中，Ctrl+W、Alt/Ctrl+1…9 等编辑相关"
             "保留键不拦截；Ctrl+Shift+P / H、Ctrl+, 仍生效。Ctrl+B 不保留，原样发给终端。"
             "设置等模态对话框打开时，主窗口快捷键不生效。", about);
         shortcutNote->setWordWrap(true);
@@ -3215,12 +3216,12 @@ private:
     // vanished are pruned when their host's overview arrives.
     // Shortcuts (Ctrl+Tab cycle, Ctrl+W close tab, split right/
     // down with a session chooser, Ctrl+Shift+W
-    // close pane, Ctrl+Shift+[ / ] pane focus, Ctrl+1..9 jump)
+    // close pane, Ctrl+Shift+[ / ] pane focus, Alt/Ctrl+1..9 jump)
     // are dispatched in handleShortcut above.
     // ---- command palette, host switcher, reserved shortcuts ----
     // Ctrl+Shift+P: fuzzy palette over every session (all nodes)
     // plus actions. Ctrl+Shift+H: host switcher in node order
-    // （本机 -> 在线已配对 -> 在线未配对 -> 离线）. Ctrl+1..9
+    // （本机 -> 在线已配对 -> 在线未配对 -> 离线）. Alt/Ctrl+1..9
     // jumps to the tab with that 1-based index.
     //
     // Reserved keys are dispatched here from the application
@@ -3230,7 +3231,7 @@ private:
     // passes through untouched and reaches the terminal encoder.
     // Reserved set: Ctrl+Shift+P/H, Ctrl+,, Ctrl+Tab /
     // Ctrl+Shift+Tab, Ctrl+W, Ctrl+Shift+W, Ctrl+Shift+\ / - /
-    // [ / ], Ctrl+F, Ctrl+1..9. (Ctrl+B is NOT reserved: it
+    // [ / ], Ctrl+F, Alt/Ctrl+1..9. (Ctrl+B is NOT reserved: it
     // reaches the terminal, e.g. tmux prefix.) In an editable
     // text field only the global ones (palette/host/settings)
     // fire, so Ctrl+W in the find bar still edits text;
@@ -3305,6 +3306,17 @@ private:
     };
     Shortcut classifyShortcut(QKeyEvent *key) const {
         Qt::KeyboardModifiers mods = key->modifiers();
+        // Alt+1..9 also jumps tabs (boss request). Alt alone only:
+        // Ctrl+Alt is AltGr on Windows and must reach the terminal/
+        // IME untouched, Alt+Shift+digit types symbols, and every
+        // other Alt combo (Alt+Enter follow-up in pi, Alt+letter)
+        // still passes through. Only Alt+digit is reserved.
+        if ((mods & Qt::AltModifier) &&
+            !(mods & (Qt::ControlModifier | Qt::MetaModifier |
+                      Qt::ShiftModifier)) &&
+            key->key() >= Qt::Key_1 && key->key() <= Qt::Key_9)
+            return Shortcut(ShortcutJumpTab +
+                            (key->key() - Qt::Key_1) + 1);
         if (!(mods & Qt::ControlModifier)) return ShortcutNone;
         // AltGr arrives as Ctrl+Alt on Windows: never steal it.
         if (mods & (Qt::AltModifier | Qt::MetaModifier))
@@ -3392,7 +3404,7 @@ private:
                 pane->term->openFind();
             }
             break;
-        default: { // Ctrl+1..9: jump by tab index
+        default: { // Alt/Ctrl+1..9: jump by tab index
             int digit = int(shortcut) - ShortcutJumpTab;
             int index = palette_logic::jumpTabIndex(
                 digit, int(tabPages_.size()));

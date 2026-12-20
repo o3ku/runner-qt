@@ -107,7 +107,7 @@ Working (pending device verification on Windows):
   session, else the session most needing attention
   (needsYou/unread, error, working, starting, idle, stopped);
   offline/unpaired/empty nodes toast (unpaired starts PIN
-  pairing); `Ctrl+1`..`Ctrl+9` jumps to the tab with that
+  pairing); `Alt+1`..`Alt+9` and `Ctrl+1`..`Ctrl+9` jump to the tab with that
   1-based index (9 is the ninth tab, not the last). Both popups
   are keyboard-first (type to filter, arrows or Ctrl+N/P, Enter,
   Esc, click-outside closes). Reserved shortcuts are dispatched
@@ -188,7 +188,7 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 
 Light theme after upstream Runner Light. Shortcuts:
 `Ctrl+Shift+P` command palette, `Ctrl+Shift+H` host switcher,
-`Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
+`Alt+1`..`Alt+9` / `Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
 custom agents/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+Tab` cycle session tabs, `Ctrl+W` closes the tab,
