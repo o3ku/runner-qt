@@ -341,10 +341,12 @@ private:
         } else if (index == hover_) {
             p.fillRect(r, QColor(0xec, 0xed, 0xf1));
         }
-        // Status dot.
+        // Status dot, geometric centre of the tab height.
+        p.setRenderHint(QPainter::Antialiasing, true);
         p.setPen(Qt::NoPen);
         p.setBrush(info.color);
-        p.drawEllipse(QPoint(r.left() + 15, r.center().y()), 4, 4);
+        const qreal cy = r.top() + r.height() / 2.0;
+        p.drawEllipse(QRectF(r.left() + 11, cy - 4, 8, 8));
         int x = r.left() + 26;
         int closeW = 24;
         QFont f = font();
@@ -360,25 +362,35 @@ private:
         int titleW = qMax(0, r.width() - 26 - nodeW - closeW - 4);
         p.setPen(info.active || info.bold ? QColor(0x1c, 0x1d, 0x22)
                                           : QColor(0x3c, 0x3e, 0x47));
-        p.drawText(QRect(x, r.top(), titleW, r.height()),
-                   Qt::AlignVCenter | Qt::AlignLeft,
+        // Baseline from ascent/descent (no leading): AlignVCenter
+        // centres the full line box, and YaHei's asymmetric
+        // leading left the glyphs visibly off-centre.
+        auto baseline = [cy](const QFontMetrics &m) {
+            return cy + (m.ascent() - m.descent()) / 2.0;
+        };
+        p.drawText(QPointF(x, baseline(fm)),
                    fm.elidedText(info.title, Qt::ElideRight, titleW));
         if (!info.node.isEmpty()) {
             p.setFont(smallFont);
             p.setPen(QColor(0x8a, 0x8d, 0x99));
             int nx = x + qMin(fm.horizontalAdvance(info.title), titleW) + 6;
-            p.drawText(QRect(nx, r.top(), nodeW, r.height()),
-                       Qt::AlignVCenter | Qt::AlignLeft, info.node);
+            p.drawText(QPointF(nx, baseline(sfm)), info.node);
         }
-        // Close × (always visible, brighter on hover).
+        // Close × (always visible, brighter on hover): drawn as
+        // two strokes centred in the hit rect on both axes — the
+        // × glyph's own metrics sat high in its em box.
         QRect close = closeRect(index);
         bool ch = index == hover_ && closeHover_;
         if (ch) p.fillRect(close, QColor(0xe8, 0x11, 0x23));
-        p.setPen(ch ? Qt::white : QColor(0x8a, 0x8d, 0x99));
-        QFont cf = font();
-        cf.setPointSize(11);
-        p.setFont(cf);
-        p.drawText(close, Qt::AlignCenter, QStringLiteral("×"));
+        QPointF cc = QRectF(close).center();
+        QPen pen(ch ? Qt::white : QColor(0x8a, 0x8d, 0x99), 1.3);
+        pen.setCapStyle(Qt::RoundCap);
+        p.setPen(pen);
+        const qreal half = 4;
+        p.drawLine(cc + QPointF(-half, -half),
+                   cc + QPointF(half, half));
+        p.drawLine(cc + QPointF(-half, half),
+                   cc + QPointF(half, -half));
     }
 
     QVector<TitleTabInfo> tabs_;
