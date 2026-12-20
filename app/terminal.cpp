@@ -1065,9 +1065,15 @@ bool TerminalWidget::encodeKey(QKeyEvent *event, bool release,
 void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     bool ctrl = event->modifiers() & Qt::ControlModifier;
     bool shift = event->modifiers() & Qt::ShiftModifier;
-    if (ctrl && shift && event->key() == Qt::Key_C) { copySelection(); return; }
+    // Ctrl+Shift+C copies only with a selection; without one it
+    // falls through to the VT encoder.
+    if (ctrl && shift && event->key() == Qt::Key_C && hasSelection()) {
+        copySelection();
+        return;
+    }
     if (ctrl && shift && event->key() == Qt::Key_V) { pasteClipboard(); return; }
-    if (ctrl && !shift && event->key() == Qt::Key_F) { openFind(); return; }
+    // Ctrl+F belongs to the VT; find is Ctrl+Shift+F.
+    if (ctrl && shift && event->key() == Qt::Key_F) { openFind(); return; }
     if (ctrl && shift && event->key() == Qt::Key_A) {
         GhosttySelection sel{};
         if (ghostty_terminal_select_all(term_, &sel) == GHOSTTY_SUCCESS) {
@@ -1504,7 +1510,7 @@ void TerminalWidget::contextMenuEvent(QContextMenuEvent *event) {
             update();
         }
     });
-    QAction *find = menu.addAction(QStringLiteral("查找\tCtrl+F"));
+    QAction *find = menu.addAction(QStringLiteral("查找\tCtrl+Shift+F"));
     connect(find, &QAction::triggered, this, &TerminalWidget::openFind);
     menu.exec(event->globalPos());
 }
@@ -1730,6 +1736,7 @@ bool TerminalWidget::eventFilter(QObject *watched, QEvent *event) {
             return true;
         }
         if ((key->modifiers() & Qt::ControlModifier) &&
+            (key->modifiers() & Qt::ShiftModifier) &&
             key->key() == Qt::Key_F) {
             findEdit_->selectAll();
             return true;

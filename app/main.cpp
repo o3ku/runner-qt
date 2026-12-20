@@ -715,7 +715,7 @@ public:
         auto *emptyHint = new QLabel(
             "从节点选择已有会话，或在节点行 + 新建\n"
             "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
-            "Alt+1…9 / Ctrl+1…9 跳标签 · Ctrl+W 关闭标签\n"
+            "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+F 关闭标签\n"
             "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
             empty);
         emptyHint->setObjectName("emptyHint");
@@ -2238,7 +2238,7 @@ private:
             s.sync();
         });
         tForm->addRow(autoCopyCheck);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Alt+1…9 / Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
+        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+Shift+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Alt+1…9 / Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
         termNote->setWordWrap(true);
         tForm->addRow(termNote);
         pages->addWidget(termPage);
@@ -2594,13 +2594,13 @@ private:
             {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
             {"Alt+1…9 / Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
             {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
-            {"Ctrl+W", "关闭当前标签（仅分离，不结束会话）"},
+            {"Alt+F", "关闭当前标签（仅分离，不结束会话）"},
             {"Ctrl+Shift+\\", "向右分屏（选择会话）"},
             {"Ctrl+Shift+-", "向下分屏（选择会话）"},
             {"Ctrl+Shift+W", "关闭当前分屏（仅分离）"},
             {"Ctrl+Shift+[ / Ctrl+Shift+]", "上一个 / 下一个分屏焦点"},
             {"Ctrl+,", "设置"},
-            {"Ctrl+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
+            {"Ctrl+Shift+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
             {"Ctrl+Shift+C / Ctrl+Shift+V", "终端复制 / 粘贴"},
             {"Ctrl+Shift+A", "终端全选"},
             {"Shift+PageUp / Shift+PageDown", "终端本地滚动回溯"},
@@ -2632,9 +2632,10 @@ private:
         aboutLayout->addWidget(shortcutTable, 1);
         auto *shortcutNote = new QLabel(
             "除上表保留键外，普通 Ctrl+字母（如 Ctrl+C 中断、Ctrl+D、"
-            "Ctrl+L、Ctrl+P 历史、Alt+字母、Alt+Enter）原样发送到终端；"
-            "仅 Alt+数字被保留切标签。在可编辑文本框"
-            "（查找框、设置输入框等）中，Ctrl+W、Alt/Ctrl+1…9 等编辑相关"
+            "Ctrl+L、Ctrl+P 历史、Ctrl+W 删词、Ctrl+F、Alt+字母、Alt+Enter）原样发送到终端；"
+            "仅 Alt+数字（切标签）与 Alt+F（关标签；readline 中为前进一词，"
+            "为让 Ctrl+W 回到终端而自觉保留）被拦截。在可编辑文本框"
+            "（查找框、设置输入框等）中，Alt+F、Alt/Ctrl+1…9 等编辑相关"
             "保留键不拦截；Ctrl+Shift+P / H、Ctrl+, 仍生效。Ctrl+B 不保留，原样发给终端。"
             "设置等模态对话框打开时，主窗口快捷键不生效。", about);
         shortcutNote->setWordWrap(true);
@@ -3273,7 +3274,7 @@ private:
     // tab/pane only detaches. Layout persists in QSettings
     // (tabs/layout) and restores on startup; panes whose session
     // vanished are pruned when their host's overview arrives.
-    // Shortcuts (Ctrl+Tab cycle, Ctrl+W close tab, split right/
+    // Shortcuts (Ctrl+Tab cycle, Alt+F close tab, split right/
     // down with a session chooser, Ctrl+Shift+W
     // close pane, Ctrl+Shift+[ / ] pane focus, Alt/Ctrl+1..9 jump)
     // are dispatched in handleShortcut above.
@@ -3289,11 +3290,12 @@ private:
     // (plain Ctrl+letter included: Ctrl+C/D/L/P, Ctrl+[, ...)
     // passes through untouched and reaches the terminal encoder.
     // Reserved set: Ctrl+Shift+P/H, Ctrl+,, Ctrl+Tab /
-    // Ctrl+Shift+Tab, Ctrl+W, Ctrl+Shift+W, Ctrl+Shift+\ / - /
-    // [ / ], Ctrl+F, Alt/Ctrl+1..9. (Ctrl+B is NOT reserved: it
-    // reaches the terminal, e.g. tmux prefix.) In an editable
+    // Ctrl+Shift+Tab, Alt+F, Ctrl+Shift+W, Ctrl+Shift+\ / - /
+    // [ / ], Ctrl+Shift+F, Alt/Ctrl+1..9. (Ctrl+B/W/F are NOT
+    // reserved: they reach the terminal, e.g. tmux prefix,
+    // readline delete-word / forward-char.) In an editable
     // text field only the global ones (palette/host/settings)
-    // fire, so Ctrl+W in the find bar still edits text;
+    // fire, so Alt+F in the find bar still edits text;
     // a modal dialog (Settings, PIN, ...) disables them all.
     // The full list is documented in Settings -> 关于.
     QVector<QJsonObject> orderedHosts() {
@@ -3365,17 +3367,22 @@ private:
     };
     Shortcut classifyShortcut(QKeyEvent *key) const {
         Qt::KeyboardModifiers mods = key->modifiers();
-        // Alt+1..9 also jumps tabs (boss request). Alt alone only:
-        // Ctrl+Alt is AltGr on Windows and must reach the terminal/
-        // IME untouched, Alt+Shift+digit types symbols, and every
-        // other Alt combo (Alt+Enter follow-up in pi, Alt+letter)
-        // still passes through. Only Alt+digit is reserved.
+        // Alt+1..9 jumps tabs and Alt+F closes the tab (boss
+        // ruling, so Ctrl+W returns to the VT for delete-word;
+        // Alt+F is readline forward-word, reserved knowingly).
+        // Alt alone only: Ctrl+Alt is AltGr on Windows and must
+        // reach the terminal/IME untouched, Alt+Shift+digit
+        // types symbols, and every other Alt combo (Alt+Enter
+        // follow-up in pi, other Alt+letter) still passes
+        // through. Only Alt+digit and Alt+F are reserved.
         if ((mods & Qt::AltModifier) &&
             !(mods & (Qt::ControlModifier | Qt::MetaModifier |
-                      Qt::ShiftModifier)) &&
-            key->key() >= Qt::Key_1 && key->key() <= Qt::Key_9)
-            return Shortcut(ShortcutJumpTab +
-                            (key->key() - Qt::Key_1) + 1);
+                      Qt::ShiftModifier))) {
+            if (key->key() >= Qt::Key_1 && key->key() <= Qt::Key_9)
+                return Shortcut(ShortcutJumpTab +
+                                (key->key() - Qt::Key_1) + 1);
+            if (key->key() == Qt::Key_F) return ShortcutCloseTab;
+        }
         if (!(mods & Qt::ControlModifier)) return ShortcutNone;
         // AltGr arrives as Ctrl+Alt on Windows: never steal it.
         if (mods & (Qt::AltModifier | Qt::MetaModifier))
@@ -3387,7 +3394,7 @@ private:
         case Qt::Key_Comma: return shift ? ShortcutNone : ShortcutSettings;
         case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
         case Qt::Key_Backtab: return ShortcutPrevTab;
-        case Qt::Key_W: return shift ? ShortcutClosePane : ShortcutCloseTab;
+        case Qt::Key_W: return shift ? ShortcutClosePane : ShortcutNone;
         case Qt::Key_Backslash:
             return shift ? ShortcutSplitRight : ShortcutNone;
         case Qt::Key_Minus: return shift ? ShortcutSplitDown : ShortcutNone;
@@ -3395,7 +3402,7 @@ private:
             return shift ? ShortcutPrevPane : ShortcutNone;
         case Qt::Key_BracketRight:
             return shift ? ShortcutNextPane : ShortcutNone;
-        case Qt::Key_F: return shift ? ShortcutNone : ShortcutFind;
+        case Qt::Key_F: return shift ? ShortcutFind : ShortcutNone;
         default:
             if (!shift && key->key() >= Qt::Key_1 &&
                 key->key() <= Qt::Key_9)
@@ -3443,7 +3450,7 @@ private:
         case ShortcutNextTab: cycleTab(1); break;
         case ShortcutPrevTab: cycleTab(-1); break;
         case ShortcutCloseTab:
-            if (tabs_->currentIndex() >= 0)
+            if (!key->isAutoRepeat() && tabs_->currentIndex() >= 0)
                 closeTab(tabs_->currentIndex());
             break;
         case ShortcutClosePane:
@@ -3924,7 +3931,7 @@ private:
                 "Ctrl+Shift+-", runnerIcon("split-down.svg"),
                 "split down pane 分屏",
                 [this] { splitCurrentWithChooser(Qt::Vertical); });
-            add("关闭当前标签", "操作 · 仅分离，不结束会话", "Ctrl+W",
+            add("关闭当前标签", "操作 · 仅分离，不结束会话", "Alt+F",
                 QIcon(), "close tab 关闭标签", [this] {
                     if (tabs_->currentIndex() >= 0)
                         closeTab(tabs_->currentIndex());
@@ -3958,7 +3965,7 @@ private:
                 add("切换分屏焦点", "操作", "Ctrl+Shift+[ / ]", QIcon(),
                     "focus pane 分屏焦点", [this] { cyclePane(1); });
             }
-            add("终端查找", "操作 · 在当前终端中查找", "Ctrl+F",
+            add("终端查找", "操作 · 在当前终端中查找", "Ctrl+Shift+F",
                 runnerIcon("terminal.svg"), "find search 查找",
                 [this] {
                     if (SessionPane *pane = focusedPane()) {
@@ -4299,7 +4306,7 @@ private:
         TabPage *tab = tabPages_[index];
         bool wasActive = index == tabs_->currentIndex();
         // Keyboard focus follows to the surviving pane only if it
-        // was inside the removed one (Ctrl+W must not strand it,
+        // was inside the removed one (closing must not strand it,
         // background pruning must not steal it).
         QWidget *focus = QApplication::focusWidget();
         bool hadFocus = focus && pane->isAncestorOf(focus);
@@ -4455,7 +4462,7 @@ private:
             menu.addAction("取消分屏（保留聚焦分屏）", this,
                            [this, index] { unsplitTab(index); });
         menu.addSeparator();
-        menu.addAction("关闭标签 (Ctrl+W)", this,
+        menu.addAction("关闭标签 (Alt+F)", this,
                        [this, index] { closeTab(index); });
         if (tabPages_.size() > 1)
             menu.addAction("关闭其他标签", this, [this, index] {

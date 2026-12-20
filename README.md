@@ -54,7 +54,8 @@ Working (pending device verification on Windows):
   while mouse reporting is on, drag autoscroll), copy Ctrl+Shift+C
   (Ctrl+C stays SIGINT; optional auto-copy in Settings -> 终端）,
   paste Ctrl+Shift+V / right-click menu / middle-click with
-  bracketed paste and multi-line confirmation, Ctrl+F find bar
+  bracketed paste and multi-line confirmation, Ctrl+Shift+F find bar
+  (Ctrl+F passes through to the VT)
   (library search over scrollback, match count, highlights,
   Enter/Shift+Enter, Esc closes), links (OSC 8 + plain-text URL
   detection, Ctrl+click opens, hover underline/pointer), mouse
@@ -79,7 +80,9 @@ Working (pending device verification on Windows):
 - Session tabs + split view: clicking a session in the picker
   opens/focuses its tab (one pane per session window-wide); tabs
   show status dot + chat name + node name, close via × /
-  middle-click / Ctrl+W (detach only, the session keeps running),
+  middle-click / Alt+F (detach only, the session keeps running;
+  Ctrl+W passes through to the VT for delete-word — Alt+F is
+  readline forward-word, reserved knowingly),
   drag to reorder, Ctrl+Tab / Ctrl+Shift+Tab cycle. Each tab can
   split into two panes side by side or stacked (tab/picker
   context menu, Ctrl+Shift+\ / Ctrl+Shift+- with a session
@@ -191,10 +194,11 @@ Light theme after upstream Runner Light. Shortcuts:
 `Alt+1`..`Alt+9` / `Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
 custom agents/terminals, persisted); `Ctrl+Tab` /
-`Ctrl+Shift+Tab` cycle session tabs, `Ctrl+W` closes the tab,
+`Ctrl+Shift+Tab` cycle session tabs, `Alt+F` closes the tab,
 `Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
-`Ctrl+Shift+]` switch pane focus, `Ctrl+F` terminal find.
+`Ctrl+Shift+]` switch pane focus, `Ctrl+Shift+F` terminal find.
+`Ctrl+W` / `Ctrl+F` pass through to the VT.
 Full list in Settings -> 关于. Window geometry and the
 tab/split layout persist across restarts.
 

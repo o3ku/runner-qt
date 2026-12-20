@@ -60,7 +60,7 @@ public:
     void setTerminalFont(const QFont &font);
     QFont terminalFont() const { return font_; }
     void setAutoCopy(bool on) { autoCopy_ = on; }
-    // Open the find bar (Ctrl+F, also dispatched by the main
+    // Open the find bar (Ctrl+Shift+F, also dispatched by the main
     // window when focus is outside the terminal).
     void openFind();
     int cellWidthPx() const { return cellW_; }
