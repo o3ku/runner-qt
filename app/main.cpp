@@ -75,6 +75,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QTimer>
 #include <QAbstractButton>
 #include <QUrl>
+#include <QWindow>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QToolButton>
@@ -1089,11 +1090,13 @@ private:
                         focusWindow();
                 });
         connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
-            focusWindow();
+            // Open the session first so focus lands in its pane,
+            // then force the window to the foreground.
             if (const ChatInfo *found = findChat(notifyHost_, notifySession_)) {
                 ChatInfo chat = *found;
                 openChat(chat);
             }
+            focusWindow();
         });
         tray_->show();
     }
@@ -1109,15 +1112,45 @@ private:
             showToast("系统不支持托盘通知");
     }
 
-    void focusWindow() {
-        if (enrollDialog_) {
-            enrollDialog_->raise();
-            enrollDialog_->activateWindow();
-            return;
+    // Bring `w` to the foreground and give it keyboard focus.
+    // Qt's raise()/activateWindow() alone are silently refused by
+    // the Windows foreground lock when another app is active
+    // (clicking a toast does not grant this process foreground
+    // rights), so on Windows go through Win32: restore if
+    // minimized, attach to the foreground thread's input queue
+    // (which lifts the lock), then SetForegroundWindow. If that
+    // still fails, flash the taskbar button as a fallback.
+    static void bringToFront(QWidget *w) {
+        if (w->isMinimized()) w->showNormal(); else w->show();
+#ifdef Q_OS_WIN
+        HWND hwnd = reinterpret_cast<HWND>(w->winId());
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        else ShowWindow(hwnd, SW_SHOW);
+        DWORD fgThread = 0;
+        if (HWND fg = GetForegroundWindow())
+            fgThread = GetWindowThreadProcessId(fg, nullptr);
+        const DWORD curThread = GetCurrentThreadId();
+        const bool attached = fgThread && fgThread != curThread &&
+            AttachThreadInput(curThread, fgThread, TRUE);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
+        SetFocus(hwnd);
+        if (attached) AttachThreadInput(curThread, fgThread, FALSE);
+        if (GetForegroundWindow() != hwnd) {
+            FLASHWINFO flash{sizeof(flash), hwnd,
+                             FLASHW_ALL | FLASHW_TIMERNOFG, 3, 0};
+            FlashWindowEx(&flash);
         }
-        if (isMinimized()) showNormal(); else show();
-        raise();
-        activateWindow();
+#endif
+        w->raise();
+        w->activateWindow();
+        if (QWindow *win = w->windowHandle()) win->requestActivate();
+    }
+
+    void focusWindow() {
+        bringToFront(enrollDialog_ ? static_cast<QWidget *>(enrollDialog_)
+                                   : static_cast<QWidget *>(this));
     }
 
     // Observe one session's latest state. Always recorded (even
