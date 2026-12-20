@@ -24,6 +24,11 @@ int main() {
     check(dropIndex(lefts, rights, 9999) == 2, "drop beyond end");
     check(dropIndex({}, {}, 10) == -1, "no tabs");
 
+    check(showSeparator(false, false), "separator between idle tabs");
+    check(!showSeparator(true, false), "no separator right of current");
+    check(!showSeparator(false, true), "no separator left of current");
+    check(!showSeparator(true, true), "no separator between actives");
+
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;
 }

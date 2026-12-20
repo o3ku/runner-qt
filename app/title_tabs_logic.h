@@ -17,6 +17,14 @@ inline int tabWidth(int contentWidth) {
     return std::clamp(contentWidth, kMinTabWidth, kMaxTabWidth);
 }
 
+// Separator between two adjacent tabs: shown only when both are
+// non-active. The current tab has no separator on either side;
+// the 1px slot stays reserved in the tab geometry either way, so
+// switching tabs never shifts layout.
+inline bool showSeparator(bool leftActive, bool rightActive) {
+    return !leftActive && !rightActive;
+}
+
 // Index the dragged tab lands at when released at x (content
 // coordinates), given each tab's [left, right) span in order.
 // Dropping past the last tab's midpoint appends at the end.

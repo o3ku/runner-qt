@@ -133,6 +133,16 @@ protected:
             QRect r(x, 0, widths_[i], height());
             if (r.right() >= 0 && r.left() < width())
                 paintTab(p, r, tabs_[i], i);
+            // Separator only between two non-active tabs: the
+            // current tab shows none on either side. Geometry is
+            // unchanged (the 1px slot at the tab's right edge is
+            // always reserved), so switching tabs cannot jitter.
+            if (i + 1 < tabs_.size() &&
+                title_tabs_logic::showSeparator(tabs_[i].active,
+                                                tabs_[i + 1].active))
+                p.fillRect(QRect(r.right(), r.top() + 7, 1,
+                                 r.height() - 14),
+                           QColor(0xd9, 0xdb, 0xe1));
             x += widths_[i];
         }
         if (dragging_ && dragTarget_ >= 0) {
@@ -304,8 +314,6 @@ private:
         } else if (index == hover_) {
             p.fillRect(r, QColor(0xec, 0xed, 0xf1));
         }
-        p.fillRect(QRect(r.right(), r.top() + 7, 1, r.height() - 14),
-                   QColor(0xd9, 0xdb, 0xe1));
         // Status dot.
         p.setPen(Qt::NoPen);
         p.setBrush(info.color);
