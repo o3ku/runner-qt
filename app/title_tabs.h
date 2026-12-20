@@ -72,6 +72,20 @@ public:
         indicator_->hide();
     }
 
+    // True when `pos` (this widget's coordinates) is over an
+    // actual tab item. The empty remainder of the strip is
+    // titlebar drag area, not client area: the strip stretches
+    // across most of the titlebar, so treating all of it as
+    // client made the window undraggable.
+    bool isOverTab(const QPoint &pos) const {
+        for (auto *item : items_) {
+            QPoint topLeft = item->mapTo(const_cast<TitleTabBar *>(this),
+                                         QPoint(0, 0));
+            if (QRect(topLeft, item->size()).contains(pos)) return true;
+        }
+        return false;
+    }
+
     void setTabs(const QVector<TitleTabInfo> &tabs) {
         bool sameShape = tabs.size() == items_.size();
         if (sameShape) {
@@ -124,8 +138,14 @@ private:
               info_(info) {
             setMouseTracking(true);
             setToolTip(info.tooltip);
+            // Explicit height: a plain QWidget's sizeHint is
+            // (-1,-1), so the scroll content's sizeHint height
+            // was 0 and the strip could collapse on Windows
+            // before the first resizeEvent fixed it up.
+            setFixedHeight(38);
             applyWidth();
         }
+        QSize sizeHint() const override { return {width(), 38}; }
         const TitleTabInfo &info() const { return info_; }
         void setIndex(int i) { index_ = i; }
         void setInfo(const TitleTabInfo &info) {
@@ -283,7 +303,11 @@ private:
         }
         contentLayout_->addStretch();
         content_->adjustSize();
-        content_->setFixedHeight(height());
+        // Pin to the strip height explicitly; height() here can
+        // still be the pre-layout default when tabs are restored
+        // before the window is shown.
+        content_->setFixedHeight(38);
+        content_->resize(content_->sizeHint().width(), 38);
     }
     int dropTarget(int x) {
         std::vector<int> lefts, rights;

@@ -688,6 +688,7 @@ public:
         // the persisted layout (guarded by layoutRestored_).
         restoreTabs();
         layoutRestored_ = true;
+        refreshTitleTabs(); // strip reflects restored tabs at once
 
         toast_ = new QLabel(this);
         toast_->setObjectName("toast");
@@ -889,13 +890,20 @@ protected:
             [this](const QPoint &pos) {
                 if (!titleBar_ || !titleBar_->geometry().contains(pos))
                     return frameless::Zone::Client;
-                // Tabs and buttons are clickable client area;
-                // only the empty titlebar strip drags / double-
-                // click maximizes (Caption zone).
+                // Actual tabs and buttons are clickable client
+                // area; everything else in the titlebar —
+                // including the empty remainder of the tab strip,
+                // which stretches across most of it — drags /
+                // double-click maximizes (Caption zone). Treating
+                // the whole strip as client made the window
+                // undraggable.
+                if (titleTabBar_ &&
+                    titleTabBar_->isOverTab(
+                        titleTabBar_->mapFrom(this, pos)))
+                    return frameless::Zone::Client;
                 for (QWidget *w = childAt(pos); w && w != titleBar_;
                      w = w->parentWidget()) {
-                    if (w == titleTabBar_ ||
-                        qobject_cast<QAbstractButton *>(w))
+                    if (qobject_cast<QAbstractButton *>(w))
                         return frameless::Zone::Client;
                 }
                 return frameless::Zone::Caption;
