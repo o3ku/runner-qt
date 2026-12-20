@@ -94,6 +94,22 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "update_logic.h"
 #include "sidebar.h"
 
+// UI font with a sane fallback chain: the chosen family first
+// (default Microsoft YaHei), then YaHei for CJK coverage, then
+// Segoe UI. Terminal font stays monospace (Cascadia Mono default)
+// and does not go through here.
+static QFont makeUiFont(const QString &family, int pointSize) {
+    QStringList families;
+    for (const QString &f : {family, QStringLiteral("Microsoft YaHei"),
+                             QStringLiteral("Segoe UI")}) {
+        if (!f.isEmpty() && !families.contains(f)) families.append(f);
+    }
+    QFont font;
+    font.setFamilies(families);
+    font.setPointSize(pointSize);
+    return font;
+}
+
 // RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa sidebar #e2e4e9 line
 // #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
 static const char *kLightStyle = R"(
@@ -3252,7 +3268,8 @@ private:
         settingsNotesBtn_ = nullptr;
         if (dialogResult != QDialog::Accepted) return;
 
-        QFont uiFont(uiFamily->currentFont().family(), uiSize->value());
+        QFont uiFont = makeUiFont(uiFamily->currentFont().family(),
+                                  uiSize->value());
         QFont termFont(termFamily->currentFont().family(), termSize->value());
         settings.setValue("font/uiFamily", uiFont.family());
         settings.setValue("font/uiSize", uiFont.pointSize());
@@ -4967,8 +4984,19 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(runnerIcon("app-icon.png"));
     app.setStyleSheet(kLightStyle);
     QSettings settings;
-    QFont uiFont(settings.value("font/uiFamily", "Segoe UI").toString(),
-                 settings.value("font/uiSize", 10).toInt());
+    // One-time migration: the old default "Segoe UI" may have been
+    // saved by merely opening Settings and clicking OK, so treat a
+    // saved old-default as the default and move it to Microsoft
+    // YaHei. Any other saved family is a real customization and is
+    // kept; after this runs once, even re-picking Segoe UI sticks.
+    if (!settings.value("font/yaHeiDefaultMigrated", false).toBool()) {
+        if (settings.value("font/uiFamily").toString() == "Segoe UI")
+            settings.setValue("font/uiFamily", "Microsoft YaHei");
+        settings.setValue("font/yaHeiDefaultMigrated", true);
+    }
+    QFont uiFont = makeUiFont(
+        settings.value("font/uiFamily", "Microsoft YaHei").toString(),
+        settings.value("font/uiSize", 10).toInt());
     app.setFont(uiFont);
     MainWindow window;
     QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
