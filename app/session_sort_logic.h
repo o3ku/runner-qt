@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure logic for ordering sessions under one sidebar node, kept
+// Pure logic for ordering sessions under one picker node, kept
 // free of Qt so it can be unit-tested
 // (tests/session_sort_logic_test.cpp). Overall status priority
 // (matching the iOS client): needsYou/unread first, then

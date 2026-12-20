@@ -63,27 +63,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
           cmake --build build
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
-          .\build\panel-layout-test.exe
-          if ($LASTEXITCODE -ne 0) { throw "panel-layout-test failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
           .\build\session-sort-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "session-sort-logic-test failed" }
+          .\build\title-tabs-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "title-tabs-logic-test failed" }
           .\build\tabs-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "tabs-logic-test failed" }
           .\build\palette-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "palette-logic-test failed" }
           .\build\update-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "update-logic-test failed" }
-          .\build\changes-logic-test.exe
-          if ($LASTEXITCODE -ne 0) { throw "changes-logic-test failed" }
           .\build\url-detect-test.exe
           if ($LASTEXITCODE -ne 0) { throw "url-detect-test failed" }
           .\build\inline-image-test.exe
           if ($LASTEXITCODE -ne 0) { throw "inline-image-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
-          .\build\sidebar-model-test.exe
-          if ($LASTEXITCODE -ne 0) { throw "sidebar-model-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `

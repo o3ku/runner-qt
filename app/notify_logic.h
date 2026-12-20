@@ -2,7 +2,7 @@
 
 // Pure session-state transition detection for Windows notifications,
 // kept free of Qt so it can be unit-tested (tests/notify_logic_test.cpp)
-// like panel_layout.h. The UI feeds it every state it already receives
+// The UI feeds it every state it already receives
 // via overview/status events; no extra hub requests are made.
 //
 // Rules:

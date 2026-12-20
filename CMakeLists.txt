@@ -38,7 +38,7 @@ if(NOT EXISTS "${RQ_GHOSTTY_VT_LIB}")
         "scripts/build-ghostty-vt.sh (Linux, needs zig 0.17.0).")
 endif()
 
-add_executable(runner-qt app/main.cpp app/terminal.cpp app/sidebar.h app/icons.qrc)
+add_executable(runner-qt app/main.cpp app/terminal.cpp app/session_info.h app/title_tabs.h app/icons.qrc)
 target_include_directories(runner-qt PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
@@ -57,11 +57,8 @@ if(WIN32)
     set_target_properties(runner-qt PROPERTIES WIN32_EXECUTABLE ON)
 endif()
 
-# Pure-logic test for panel width math (no Qt widgets needed).
+
 enable_testing()
-add_executable(panel-layout-test tests/panel_layout_test.cpp)
-target_include_directories(panel-layout-test PRIVATE app)
-add_test(NAME panel-layout COMMAND panel-layout-test)
 
 # Pure-logic test for tab/split layout math (no Qt needed).
 add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
@@ -78,7 +75,7 @@ add_executable(update-logic-test tests/update_logic_test.cpp)
 target_include_directories(update-logic-test PRIVATE app)
 add_test(NAME update-logic COMMAND update-logic-test)
 
-# Pure-logic test for sidebar session status ordering (no Qt needed).
+# Pure-logic test for picker session status ordering (no Qt needed).
 add_executable(session-sort-logic-test tests/session_sort_logic_test.cpp)
 target_include_directories(session-sort-logic-test PRIVATE app)
 add_test(NAME session-sort-logic COMMAND session-sort-logic-test)
@@ -88,10 +85,6 @@ add_executable(notify-logic-test tests/notify_logic_test.cpp)
 target_include_directories(notify-logic-test PRIVATE app)
 add_test(NAME notify-logic COMMAND notify-logic-test)
 
-add_executable(sidebar-model-test tests/sidebar_model_test.cpp app/sidebar.h app/icons.qrc)
-target_include_directories(sidebar-model-test PRIVATE app)
-target_link_libraries(sidebar-model-test PRIVATE Qt6::Widgets Qt6::Svg)
-add_test(NAME sidebar-model COMMAND sidebar-model-test)
 
 # Plain-text URL detection (QString only).
 add_executable(url-detect-test tests/url_detect_test.cpp)
@@ -99,10 +92,6 @@ target_include_directories(url-detect-test PRIVATE app)
 target_link_libraries(url-detect-test PRIVATE Qt6::Core)
 add_test(NAME url-detect COMMAND url-detect-test)
 
-# Pure-logic test for git status parsing / same-machine heuristics.
-add_executable(changes-logic-test tests/changes_logic_test.cpp)
-target_include_directories(changes-logic-test PRIVATE app)
-add_test(NAME changes-logic COMMAND changes-logic-test)
 
 # OSC 1337 inline-image scanning/sizing (QtCore only).
 add_executable(inline-image-test tests/inline_image_test.cpp)
@@ -147,3 +136,8 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME terminal-image COMMAND terminal-image-test)
+
+# Pure-logic test for titlebar tab width/drop math (no Qt needed).
+add_executable(title-tabs-logic-test tests/title_tabs_logic_test.cpp)
+target_include_directories(title-tabs-logic-test PRIVATE app)
+add_test(NAME title-tabs-logic COMMAND title-tabs-logic-test)

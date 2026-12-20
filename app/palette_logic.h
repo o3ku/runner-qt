@@ -131,7 +131,7 @@ inline int fuzzyScore(const std::string &query, const std::string &text) {
     return best;
 }
 
-// Node order shared by the sidebar and the host switcher:
+// Node order shared by the picker and the host switcher:
 // 本机 -> online paired -> online unpaired -> offline.
 inline int nodeRank(bool isSelf, bool online, bool paired) {
     if (isSelf) return 0;
@@ -156,7 +156,7 @@ struct SessionState {
 // its sessions is already open/active: the one most needing the
 // user first (needsYou/unread, then error, working, starting,
 // idle, stopped), earliest in list order on ties (callers pass
-// agents before terminals, like the sidebar). -1 when empty.
+// agents before terminals, like the picker). -1 when empty.
 inline int pickSessionIndex(const std::vector<SessionState> &sessions) {
     auto priority = [](const SessionState &s) {
         if (s.status == "needsYou" || s.unread) return 50;

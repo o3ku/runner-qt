@@ -3,11 +3,12 @@
 A Qt desktop client for Runner, with a UI owned by its user instead of
 the upstream GPUI app. Rust protocol core + Qt Widgets UI.
 
-Layout mirrors the original: left nodes with Agents/Terminals
-sections, center terminal, right Files/Changes tabs. No
-crew/mission UI. Frameless window + dialogs via `app/FramelessWin.h`.
+Minimal layout (v0.11.0, replacing the former left/right
+sidebars): titlebar chat tabs over a full-window terminal;
+sessions are opened from the + picker. No crew/mission UI.
+Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.10.2)
+## Status (prototype 0.11.0)
 
 Working (pending device verification on Windows):
 - Hub enrollment as a "computer" client (browser approval + user code),
@@ -29,28 +30,17 @@ Working (pending device verification on Windows):
   does not listen on loopback, so a same-machine node dials its
   LAN/Tailscale IP. Toggle in Settings -> 连接 (default on,
   instant save, live channels re-race)
-- Left tree: all nodes, sessions grouped under Agents / Terminals
-  (shell kind) with iOS status colors (error red, needsYou/unread
-  orange, working green, starting flashing green, idle grey,
-  stopped light grey); create chat (StartChat) / terminal
-  (StartShell) / delete (archive) / rename via titlebar and
-  context menu
-- Right sidebar Files/Changes tabs. Protocol limits: companion has
-  no file-listing or changes/diff request (requested upstream:
-  yicheng47/runner#1778). For a session on a same-machine node
-  (detected by node name == hostname, direct endpoint being a local
-  address, or the cwd's git HEAD matching the overview commit) the
-  client reads the local filesystem/git directly: Files is a real
-  file tree rooted at the session cwd (sizes/icons, double-click
-  opens, right-click reveal in Explorer / copy path, .git hidden,
-  auto-watched), Changes is a real `git status` list (branch,
-  commit, ahead/behind, staged/unstaged/untracked badges) with a
-  read-only diff view, refreshed on open, on turn completion, on
-  commit change, and manually; non-git cwd and missing git get
-  clear empty states. For remote nodes Files stays a folder browser
-  over the Folders action (subfolder names only, rooted at the
-  session cwd) and Changes shows checkout branch/commit from the
-  overview plus an honest empty state pointing at #1778
+- Titlebar tabs + session picker: tabs (status dot, chat name,
+  node name, close ×) scroll horizontally in the titlebar with
+  the + button fixed left of Settings; + opens a picker popover
+  (search, nodes grouped local -> online paired -> online
+  unpaired -> offline with 直连/中继/离线 labels, sessions
+  status-sorted with iOS status colors, already-open marked,
+  node-row + creates pi/Codex/Claude Code/custom agent or
+  PowerShell/cmd/custom terminal). No Files/Changes panel
+  (companion protocol has no file-list/diff request; upstream
+  desktop shows "files aren't available here" for remote nodes
+  too, yicheng47/runner#1778)
 - Center terminal: **libghostty-vt 1.0.2** (static, Zig-built in CI
   from the official tarball + deps, sha256-verified; headers vendored
   under `vendor/libghostty-vt/`, search/selection/input_encode/
@@ -86,22 +76,21 @@ Working (pending device verification on Windows):
   drift after the 10000-line scrollback trims, at most 32 kept).
   Sixel is not supported by libghostty-vt 1.0.2 and is not drawn
 - Resume stopped sessions; markViewed on open
-- Session tabs + split view: clicking a session in the sidebar
+- Session tabs + split view: clicking a session in the picker
   opens/focuses its tab (one pane per session window-wide); tabs
-  show session name + status-colored icon, close via × /
+  show status dot + chat name + node name, close via × /
   middle-click / Ctrl+W (detach only, the session keeps running),
   drag to reorder, Ctrl+Tab / Ctrl+Shift+Tab cycle. Each tab can
-  split into two panes side by side or stacked (tab-bar corner
-  buttons, tab/sidebar context menu, Ctrl+Shift+\ / Ctrl+Shift+-
-  with a session chooser; a session open in another tab moves
+  split into two panes side by side or stacked (tab/picker
+  context menu, Ctrl+Shift+\ / Ctrl+Shift+- with a session
+  chooser; a session open in another tab moves
   into the split, splitting an already-split tab replaces the
   unfocused pane). Split panes have a header strip (status dot,
   title, close-pane ×), the focused pane gets an accent top
   border, Ctrl+Shift+W closes the focused pane, Ctrl+Shift+[ / ]
   switch pane focus, tab context menu can unsplit / close others.
   All panes stay attached, so background tabs keep receiving
-  output; the right Files/Changes panel and title follow the
-  focused pane. Open tabs, split arrangement/sizes, active tab
+  output. Open tabs, split arrangement/sizes, active tab
   and focused pane persist in QSettings and restore on restart —
   panes whose session no longer exists are pruned when their
   host's overview arrives, offline hosts keep their tabs waiting
@@ -111,22 +100,21 @@ Working (pending device verification on Windows):
   actions (switch node, new pi/Codex/Claude Code/custom agent
   or PowerShell/cmd/custom terminal per online node, split,
   close tab/pane, unsplit, close other tabs, tab/pane cycling,
-  terminal find, panel toggles, settings, shortcut list, test
+  terminal find, session picker, settings, shortcut list, test
   notification, refresh nodes); `Ctrl+Shift+H` is the host
-  switcher (sidebar order: local -> online paired -> online
-  unpaired -> offline) — Enter expands the node and focuses its
-  active/open session, else the session most needing attention
-  (needsYou/unread, error, working, starting, idle, stopped),
-  and only forces the sidebar open when there is no session to
-  focus (offline/unpaired/empty/local), so it works with the
-  sidebar hidden; `Ctrl+1`..`Ctrl+9` jumps to the tab with that
+  switcher (node order: local -> online paired -> online
+  unpaired -> offline) — Enter focuses the node's active/open
+  session, else the session most needing attention
+  (needsYou/unread, error, working, starting, idle, stopped);
+  offline/unpaired/empty nodes toast (unpaired starts PIN
+  pairing); `Ctrl+1`..`Ctrl+9` jumps to the tab with that
   1-based index (9 is the ninth tab, not the last). Both popups
   are keyboard-first (type to filter, arrows or Ctrl+N/P, Enter,
   Esc, click-outside closes). Reserved shortcuts are dispatched
   centrally before the focus widget, so the terminal cannot
   swallow them, while non-reserved keys (plain Ctrl+letter such
   as Ctrl+C/D/L/P) still reach the terminal untouched; in an
-  editable text field only palette/host/panels/settings fire,
+  editable text field only palette/host/settings fire,
   and a modal dialog disables the main-window shortcuts. The
   full list lives in Settings -> 关于
 - Auto-update via GitHub Releases (syrr/runner-qt): startup check
@@ -150,7 +138,7 @@ Working (pending device verification on Windows):
   Settings -> 通知 (default on, instant save)
 
 Stubbed / missing:
-- Remote-node Files lists folders only and Changes has no diff (protocol limits above, #1778); local diff is read-only (no stage/commit/discard); no markdown preview
+- No Files/Changes view (protocol limit above, #1778); no markdown preview
 - Mission/crew sessions are not listed
 - This machine itself （本机） shows no chats: the client never
   serves as a host, same as the iOS client
@@ -173,11 +161,13 @@ Override with `RUNNER_QT_STATE`. Delete it to start over
 
 1. Toolbar 注册本机 → browser opens the approval page, confirm the
    user code; the app activates presence and lists your nodes.
-2. Click an unpaired online node → enter the 6-digit PIN from that
-   host's Runner Settings → Remote access. Pairing is saved after
-   the first welcome; later connects are automatic.
-3. Click a chat to attach; 新建 Chat creates one on the connected
-   node; right-click a chat to rename/archive/resume.
+2. In the + picker, click an unpaired online node → enter the
+   6-digit PIN from that host's Runner Settings → Remote access.
+   Pairing is saved after the first welcome; later connects are
+   automatic.
+3. Click a chat in the picker to attach; node-row + creates one
+   on that node; right-click a chat (picker or tab) to
+   rename/archive/resume.
 
 ## Build (Windows)
 
@@ -198,17 +188,15 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 
 Light theme after upstream Runner Light. Shortcuts:
 `Ctrl+Shift+P` command palette, `Ctrl+Shift+H` host switcher,
-`Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+B` toggles the
-left panel, `Ctrl+Shift+B` the right panel, `Ctrl+,` opens
+`Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
 custom agents/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+Tab` cycle session tabs, `Ctrl+W` closes the tab,
 `Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
 `Ctrl+Shift+]` switch pane focus, `Ctrl+F` terminal find.
-Full list in Settings -> 关于. Panel visibility, splitter
-widths, window geometry and the tab/split layout persist across
-restarts.
+Full list in Settings -> 关于. Window geometry and the
+tab/split layout persist across restarts.
 
 ## Attribution
 
@@ -225,21 +213,27 @@ Terminal emulation is [libghostty-vt](https://ghostty.org) 1.0.2
 LICENSE, static library built in CI from the official release
 tarball).
 
-## UI (confirmed design, 2026-12-16)
+## UI (minimal layout, confirmed 2026-12-20)
 
-- Left: nodes sorted local → online → offline; sessions flat under
-  node (status priority: needsYou/unread, working/starting, idle, error/stopped last; icon distinguishes agent/terminal), two-line
-  rows (name / project · path), status by icon color (iOS scheme).
-  Node row `+` opens a new-session popup aligned to the sidebar's
-  right border: pi / Codex / Claude Code + custom agents,
-  PowerShell / cmd + custom terminals.
+- Titlebar: logo / chat tabs (horizontal scroll; status dot +
+  chat name + node name + ×, active tab terminal background with
+  accent top line, drag to reorder) / + fixed immediately left
+  of Settings / Settings / Windows caption buttons. Empty
+  titlebar strip drags the window, double-click maximizes.
+- + picker: right-aligned popover under +, search box, nodes
+  grouped local → online paired → online unpaired → offline
+  （直连/中继/离线 labels), sessions status-sorted
+  (needsYou/unread, working/starting, idle, error, stopped
+  last), already-open marked 已打开； node-row + opens the
+  new-session menu (pi / Codex / Claude Code + custom agents,
+  PowerShell / cmd + custom terminals) flying out to the left.
+- Empty state: centered "+ 打开会话" with shortcut hints.
+  Split, command palette, host switcher and notifications are
+  shortcut-only (no visible UI). No statusbar; enrollment
+  dialog gates startup when unenrolled.
 - Custom agents/terminals are defined in Settings （无边框，
   Runner-style nav): agents carry name/runtime/command/args/working
   dir/model (command/args go through a host role, since StartChat
   cannot carry them); terminals carry name/path-or-script/args.
   Protocol limit: StartShell cannot select a shell, so cmd/custom
   terminals start the host default shell and run the command in it.
-- Titlebar: green brand, context, panel toggles, settings, Windows
-  caption buttons. No statusbar, no create/refresh/register buttons;
-  node list auto-refreshes (60s core re-list + presence reconnect),
-  enrollment dialog gates startup when unenrolled.

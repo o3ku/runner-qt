@@ -85,7 +85,7 @@ inline std::vector<TabLayout> sanitize(std::vector<TabLayout> tabs) {
 
 // Status priority for a split tab's icon: the pane needing attention
 // most wins (error > needsYou/unread > starting > working > idle >
-// stopped), mirroring the sidebar status colors.
+// stopped), mirroring the status colors.
 inline int statusPriority(const std::string &status, bool unread) {
     if (status == "error") return 5;
     if (status == "needsYou" || unread) return 4;

@@ -2,10 +2,6 @@
   <qresource prefix="/icons">
     <file alias="app-icon.png">icons/app-icon.png</file>
     <file alias="brand-mark.svg">icons/brand-mark.svg</file>
-    <file alias="panel-left-open.svg">icons/panel-left-open.svg</file>
-    <file alias="panel-left-hidden.svg">icons/panel-left-hidden.svg</file>
-    <file alias="panel-right-open.svg">icons/panel-right-open.svg</file>
-    <file alias="panel-right-hidden.svg">icons/panel-right-hidden.svg</file>
     <file alias="split-right.svg">icons/split-right.svg</file>
     <file alias="split-down.svg">icons/split-down.svg</file>
     <file alias="settings.svg">icons/settings.svg</file>
@@ -17,12 +13,6 @@
     <file alias="terminal.svg">icons/terminal.svg</file>
     <file alias="bot.svg">icons/bot.svg</file>
     <file alias="message-square.svg">icons/message-square.svg</file>
-    <file alias="folder.svg">icons/folder.svg</file>
-    <file alias="folder-open.svg">icons/folder-open.svg</file>
-    <file alias="file.svg">icons/file.svg</file>
-    <file alias="files.svg">icons/files.svg</file>
-    <file alias="git-branch.svg">icons/git-branch.svg</file>
-    <file alias="git-compare.svg">icons/git-compare.svg</file>
     <file alias="monitor.svg">icons/monitor.svg</file>
     <file alias="server.svg">icons/server.svg</file>
     <file alias="laptop.svg">icons/laptop.svg</file>

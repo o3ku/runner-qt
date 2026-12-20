@@ -1,6 +1,7 @@
-// Runner Qt client: left nodes+sessions, center terminal, right
-// Files/Changes. Rust core speaks the companion protocol; UI only
-// exchanges JSON with it. Frameless chrome via FramelessWin.h.
+// Runner Qt client, minimal layout: titlebar chat tabs over a
+// full-window terminal; sessions are picked from the + popover.
+// Rust core speaks the companion protocol; UI only exchanges JSON
+// with it. Frameless chrome via FramelessWin.h.
 #include <QAction>
 #include <QApplication>
 #include <QtPlugin>
@@ -24,7 +25,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
-#include <QFileSystemModel>
 #include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -58,12 +58,12 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
-#include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
+#include <QScrollBar>
 #include <QStackedWidget>
-#include <QSyntaxHighlighter>
+#include <QStyledItemDelegate>
 #include <QSysInfo>
 #include <QSystemTrayIcon>
 #include <QTabBar>
@@ -74,7 +74,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QHeaderView>
 #include <QTimer>
 #include <QAbstractButton>
-#include <QTreeView>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -85,15 +84,14 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 
 #include "FramelessWin.h"
 #include "runner_qt_core.h"
-#include "changes_logic.h"
 #include "notify_logic.h"
 #include "palette_logic.h"
 #include "session_sort_logic.h"
-#include "panel_layout.h"
 #include "tabs_logic.h"
 #include "terminal.h"
 #include "update_logic.h"
-#include "sidebar.h"
+#include "session_info.h"
+#include "title_tabs.h"
 
 // UI font with a sane fallback chain: the chosen family first
 // (default Microsoft YaHei), then YaHei for CJK coverage, then
@@ -111,11 +109,11 @@ static QFont makeUiFont(const QString &family, int pointSize) {
     return font;
 }
 
-// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa sidebar #e2e4e9 line
+// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa titlebar #e8eaef line
 // #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
 static const char *kLightStyle = R"(
 QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
-#titleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
+#titleBar { background: #e8eaef; border-bottom: 1px solid #d9dbe1; }
 #titleBar QLabel { color: #5f616b; }
 #titleBar QLabel#appTitle { color: #1c1d22; font-weight: 600; }
 #titleBar QToolButton { background: transparent; border: none; border-radius: 0;
@@ -136,28 +134,6 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
 #framelessMaxButton { background: transparent; border: none; border-radius: 0; }
 #framelessMaxButton:hover { background: #ecedf1; }
-QTreeView#sidebar { background: #e2e4e9; border: none; outline: none;
-              selection-background-color: #d6d9e0; selection-color: #1c1d22; }
-QTreeView#sidebar::item { padding: 0; border: none; }
-QTreeView#sidebar::branch { background: #e2e4e9; }
-#filesTree { background: #f8f8fa; }
-#filesTree { border: none; outline: none; }
-#filesTree::item { padding: 3px 4px; }
-#filesTree::item:selected { background: #d6d9e0; color: #1c1d22; }
-QTreeView#localFilesTree { background: #f8f8fa; border: none; outline: none;
-              selection-background-color: #d6d9e0; selection-color: #1c1d22; }
-QTreeView#localFilesTree::branch:closed:has-children {
-              image: url(:/icons/chevron-right.svg); }
-QTreeView#localFilesTree::branch:open:has-children {
-              image: url(:/icons/chevron-down.svg); }
-#changesList { background: #f8f8fa; border: none; outline: none; }
-#changesList::item { padding: 3px 4px; }
-#changesList::item:selected { background: #d6d9e0; color: #1c1d22; }
-#diffView { background: #ffffff; border: none; border-top: 1px solid #d9dbe1;
-            selection-background-color: #d6d9e0; selection-color: #1c1d22; }
-#panelToolButton { background: transparent; border: none; border-radius: 0;
-                   padding: 3px 6px; color: #5f616b; }
-#panelToolButton:hover { background: #ecedf1; color: #1c1d22; }
 QSplitter::handle { background: #d9dbe1; }
 QSplitter::handle:horizontal { width: 1px; }
 QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
@@ -165,15 +141,23 @@ QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius:
                padding: 6px 14px; }
 QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
                border-bottom: 2px solid #00a66a; }
-#sessionTabs::pane { border: none; border-top: 1px solid #d9dbe1;
-               background: #f2f3f5; }
-#sessionTabs QTabBar::tab { padding: 5px 10px 5px 12px; }
+#sessionTabs::pane { border: none; background: #faf4ed; }
+#titleTabScroll, #titleTabViewport, #titleTabContent {
+               background: transparent; border: none; }
+#pickerPopup { background: #ffffff; border: 1px solid #cdd0d7; }
+#pickerEdit { background: #ffffff; border: none;
+              border-bottom: 1px solid #d9dbe1; border-radius: 0;
+              padding: 9px 12px; color: #1c1d22; }
+#pickerList { background: #ffffff; border: none; outline: none; }
+#pickerFooter { background: #f8f8fa; border-top: 1px solid #d9dbe1;
+                color: #8a8d99; font-size: 11px; padding: 4px 12px; }
 #paneHeader { background: #eceef2; border-bottom: 1px solid #d9dbe1; }
 #paneHeader QLabel { color: #5f616b; }
 #paneCloseButton { background: transparent; border: none; border-radius: 0;
                color: #5f616b; padding: 0 6px; font-size: 13px; }
 #paneCloseButton:hover { background: #e81123; color: #ffffff; }
-#emptyCenter { background: #f2f3f5; color: #8a8d99; }
+#emptyCenter { background: #faf4ed; }
+#emptyHint { color: #8a8d99; }
 QPushButton { background: #ffffff; border: 1px solid #c6c9d1; border-radius: 0;
               padding: 5px 14px; color: #1c1d22; }
 QPushButton:hover { background: #ecedf1; }
@@ -203,14 +187,7 @@ QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
 QDialog { background: #f8f8fa; }
 QLabel { background: transparent; }
-#plusButton { background: transparent; border: none; border-radius: 0;
-              color: #5f616b; font-size: 15px; padding: 0; }
-#plusButton:hover { background: #00a66a; color: #ffffff; }
 #newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
-#newPopup QLabel { color: #8a8d99; font-size: 11px; padding: 4px 14px 2px 14px; }
-#popupItem { background: transparent; border: none; border-radius: 0;
-             text-align: left; padding: 5px 14px; color: #1c1d22; }
-#popupItem:hover { background: #eef0f3; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
 #updateBanner { background: #e6f4ea; border-bottom: 1px solid #b7dfc2; }
 #updateBanner QLabel { background: transparent; color: #14532d; }
@@ -360,123 +337,6 @@ static QString slugify(const QString &name) {
     return out.left(32);
 }
 
-// Local Files tree proxy over QFileSystemModel: hides the .git
-// directory (noise, and watching it churns), sorts folders first,
-// and gives the two visible columns Chinese headers.
-class LocalFilesProxy : public QSortFilterProxyModel {
-public:
-    explicit LocalFilesProxy(QObject *parent = nullptr)
-        : QSortFilterProxyModel(parent) {}
-protected:
-    bool filterAcceptsRow(int row, const QModelIndex &parent) const override {
-        auto *model = static_cast<QFileSystemModel *>(sourceModel());
-        QModelIndex idx = model->index(row, 0, parent);
-        if (model->isDir(idx) && model->fileName(idx) == ".git")
-            return false;
-        return true;
-    }
-    bool lessThan(const QModelIndex &left,
-                  const QModelIndex &right) const override {
-        auto *model = static_cast<QFileSystemModel *>(sourceModel());
-        bool leftDir = model->isDir(left), rightDir = model->isDir(right);
-        if (leftDir != rightDir) return leftDir;
-        return QString::localeAwareCompare(model->fileName(left),
-                                           model->fileName(right)) < 0;
-    }
-    bool hasChildren(const QModelIndex &parent) const override {
-        // QFileSystemModel fetches lazily; without this the proxy
-        // reports no children and directories get no expand arrow.
-        if (!parent.isValid())
-            return QSortFilterProxyModel::hasChildren(parent);
-        auto *model = static_cast<QFileSystemModel *>(sourceModel());
-        return model->isDir(mapToSource(parent));
-    }
-    QVariant data(const QModelIndex &index, int role) const override {
-        // Guaranteed folder/file icons in the app's icon style;
-        // QFileSystemModel's shell icons are platform-dependent.
-        if (role == Qt::DecorationRole && index.column() == 0) {
-            auto *model = static_cast<QFileSystemModel *>(sourceModel());
-            return runnerIcon(model->isDir(mapToSource(index))
-                                  ? "folder.svg" : "file.svg");
-        }
-        return QSortFilterProxyModel::data(index, role);
-    }
-    QVariant headerData(int section, Qt::Orientation orientation,
-                        int role) const override {
-        if (orientation == Qt::Horizontal && role == Qt::DisplayRole) {
-            if (section == 0) return QStringLiteral("名称");
-            if (section == 1) return QStringLiteral("大小");
-        }
-        return QSortFilterProxyModel::headerData(section, orientation, role);
-    }
-};
-
-// Read-only unified-diff coloring (line kinds from changes_logic).
-class DiffHighlighter : public QSyntaxHighlighter {
-public:
-    explicit DiffHighlighter(QTextDocument *parent)
-        : QSyntaxHighlighter(parent) {}
-protected:
-    void highlightBlock(const QString &text) override {
-        QTextCharFormat format;
-        switch (changes_logic::diffLineKind(text.toStdString())) {
-        case changes_logic::DiffLine::Add:
-            format.setForeground(QColor(0x0a, 0x7d, 0x42));
-            format.setBackground(QColor(0xe6, 0xf4, 0xea));
-            break;
-        case changes_logic::DiffLine::Remove:
-            format.setForeground(QColor(0xb3, 0x26, 0x1e));
-            format.setBackground(QColor(0xfd, 0xec, 0xea));
-            break;
-        case changes_logic::DiffLine::Hunk:
-            format.setForeground(QColor(0x1a, 0x56, 0xdb));
-            format.setBackground(QColor(0xe8, 0xef, 0xfd));
-            break;
-        case changes_logic::DiffLine::Header:
-            format.setForeground(QColor(0x5f, 0x61, 0x6b));
-            format.setFontWeight(QFont::Bold);
-            break;
-        case changes_logic::DiffLine::Context:
-            return;
-        }
-        setFormat(0, text.length(), format);
-    }
-};
-
-// Run git in `cwd` asynchronously; callback(exitCode, stdout, stderr)
-// on the UI thread. GIT_OPTIONAL_LOCKS=0 keeps read-only status/diff
-// from contending for the index lock with the agent's own git work.
-// A missing git binary reports exitCode -1 with empty output.
-static void runGit(const QString &cwd, const QStringList &args,
-                   std::function<void(int, const QByteArray &,
-                                      const QByteArray &)> callback) {
-    auto *process = new QProcess;
-    process->setWorkingDirectory(cwd);
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert("GIT_OPTIONAL_LOCKS", "0");
-    process->setProcessEnvironment(env);
-    auto *timeout = new QTimer(process);
-    timeout->setSingleShot(true);
-    QObject::connect(timeout, &QTimer::timeout, process, [process] {
-        process->kill();
-    });
-    QObject::connect(process,
-        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-        process, [process, callback](int exitCode, QProcess::ExitStatus) {
-            callback(exitCode, process->readAllStandardOutput(),
-                     process->readAllStandardError());
-            process->deleteLater();
-        });
-    QObject::connect(process, &QProcess::errorOccurred, process,
-        [process, callback](QProcess::ProcessError error) {
-            if (error != QProcess::FailedToStart) return;
-            callback(-1, {}, {});
-            process->deleteLater();
-        });
-    process->start("git", args);
-    timeout->start(15000);
-}
-
 // One open session in the center area: a terminal plus, when its
 // tab is split, a header strip (status dot + title + close-pane
 // button). Every pane stays attached to its host session, including
@@ -578,7 +438,7 @@ inline constexpr int kPaletteHintRole = Qt::UserRole + 2;
 inline constexpr int kPaletteIndexRole = Qt::UserRole + 3;
 
 // Two-line palette rows (icon, title / subtitle, hint at right),
-// square selection like the sidebar.
+// square selection.
 class PaletteDelegate : public QStyledItemDelegate {
 public:
     explicit PaletteDelegate(QObject *parent = nullptr)
@@ -638,6 +498,129 @@ public:
     }
 };
 
+// + picker rows: node headers (name · route, + at right for new
+// session) and session rows (status icon, title, 已打开 marker).
+// Model/view: QStandardItemModel + this delegate; row identity in
+// roles so refreshes can rebuild without losing the query.
+inline constexpr int kPickerKindRole = Qt::UserRole + 11; // node|chat|empty
+inline constexpr int kPickerHostRole = Qt::UserRole + 12;
+inline constexpr int kPickerSessionRole = Qt::UserRole + 13;
+inline constexpr int kPickerOpenRole = Qt::UserRole + 14;
+inline constexpr int kPickerPlusRole = Qt::UserRole + 15; // node can create
+inline constexpr int kPickerRouteRole = Qt::UserRole + 16;
+inline constexpr int kPickerOnlineRole = Qt::UserRole + 17;
+
+class PickerDelegate : public QStyledItemDelegate {
+public:
+    bool flashOn = true;
+    explicit PickerDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent) {}
+    static QRect plusRect(const QRect &row) {
+        return QRect(row.right() - 36, row.center().y() - 13, 26, 26);
+    }
+    QSize sizeHint(const QStyleOptionViewItem &option,
+                   const QModelIndex &idx) const override {
+        bool node = idx.data(kPickerKindRole).toString() == "node";
+        return QSize(option.rect.width(), node ? 32 : 34);
+    }
+    void paint(QPainter *p, const QStyleOptionViewItem &option,
+               const QModelIndex &idx) const override {
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, idx);
+        const QRect r = opt.rect;
+        QString kind = idx.data(kPickerKindRole).toString();
+        if (opt.state & QStyle::State_Selected)
+            p->fillRect(r, QColor(0xe6, 0xf4, 0xea));
+        else if (opt.state & QStyle::State_MouseOver)
+            p->fillRect(r, QColor(0xee, 0xf0, 0xf3));
+        p->save();
+        QFont small = opt.font;
+        small.setPointSizeF(small.pointSizeF() * 0.85);
+        if (kind == "node") {
+            bool online = idx.data(kPickerOnlineRole).toBool();
+            QFont f = opt.font;
+            f.setBold(true);
+            p->setFont(f);
+            p->setPen(online ? QColor(0x1c, 0x1d, 0x22)
+                             : QColor(0x9a, 0x9d, 0xaa));
+            QString name = idx.data(Qt::DisplayRole).toString();
+            int w = r.width() - 12 - 44;
+            p->drawText(QRect(r.left() + 12, r.top(), w, r.height()),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(name, Qt::ElideRight,
+                                                    w));
+            QString route = idx.data(kPickerRouteRole).toString();
+            if (!route.isEmpty()) {
+                int x = r.left() + 12 +
+                        qMin(p->fontMetrics().horizontalAdvance(name), w) +
+                        8;
+                p->setFont(small);
+                p->setPen(route == QStringLiteral("直连")
+                              ? QColor(0x00, 0xa6, 0x6a)
+                              : QColor(0x8a, 0x8d, 0x99));
+                p->drawText(QRect(x, r.top(), 64, r.height()),
+                            Qt::AlignVCenter | Qt::AlignLeft,
+                            QStringLiteral("· ") + route);
+            }
+            if (idx.data(kPickerPlusRole).toBool()) {
+                QRect plus = plusRect(r);
+                bool hover = (opt.state & QStyle::State_MouseOver) &&
+                             plus.contains(hoverPos_);
+                if (hover) p->fillRect(plus, QColor(0x00, 0xa6, 0x6a));
+                p->setPen(hover ? Qt::white : QColor(0x5f, 0x61, 0x6b));
+                QFont pf = opt.font;
+                pf.setPointSize(15);
+                p->setFont(pf);
+                p->drawText(plus, Qt::AlignCenter, QStringLiteral("+"));
+            }
+        } else if (kind == "chat") {
+            bool open = idx.data(kPickerOpenRole).toBool();
+            QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
+            if (!icon.isNull())
+                icon.paint(p, QRect(r.left() + 18, r.center().y() - 8,
+                                    16, 16));
+            int x = r.left() + 42;
+            int hintW = open ? 52 : 0;
+            int w = qMax(0, r.width() - 42 - hintW - 12);
+            p->setFont(opt.font);
+            p->setPen(open ? QColor(0x8a, 0x8d, 0x99)
+                           : QColor(0x1c, 0x1d, 0x22));
+            p->drawText(QRect(x, r.top(), w, r.height()),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(
+                            idx.data(Qt::DisplayRole).toString(),
+                            Qt::ElideRight, w));
+            if (open) {
+                p->setFont(small);
+                p->setPen(QColor(0x00, 0xa6, 0x6a));
+                p->drawText(QRect(r.right() - hintW, r.top(), hintW - 12,
+                                  r.height()),
+                            Qt::AlignVCenter | Qt::AlignRight,
+                            QStringLiteral("已打开"));
+            }
+        } else { // empty / hint row
+            p->setFont(opt.font);
+            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->drawText(QRect(r.left() + 12, r.top(), r.width() - 24,
+                              r.height()),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        idx.data(Qt::DisplayRole).toString());
+        }
+        p->restore();
+    }
+    bool editorEvent(QEvent *event, QAbstractItemModel *,
+                     const QStyleOptionViewItem &option,
+                     const QModelIndex &idx) override {
+        if (event->type() == QEvent::MouseMove) {
+            hoverPos_ = static_cast<QMouseEvent *>(event)->pos();
+        }
+        return false;
+    }
+
+private:
+    QPoint hoverPos_{-1, -1};
+};
+
 class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
@@ -648,103 +631,46 @@ public:
         setWindowIcon(runnerIcon("app-icon.png"));
         frameless::apply(this);
 
-        splitter_ = new QSplitter(Qt::Horizontal, this);
-        splitter_->setHandleWidth(1);
-
-        sidebarModel_ = new SidebarModel(this);
-        tree_ = new QTreeView(splitter_);
-        tree_->setObjectName("sidebar");
-        tree_->setModel(sidebarModel_);
-        auto *delegate = new SidebarDelegate(sidebarModel_, tree_);
-        connect(delegate, &SidebarDelegate::hoverChanged, tree_,
-                [this](const QModelIndex &idx) { tree_->update(idx); });
-        delegate->plusClicked = [this](const QString &host,
-                                       const QPoint &globalTop) {
-            showNewPopup(host, globalTop);
-        };
-        tree_->setItemDelegate(delegate);
-        tree_->setHeaderHidden(true);
-        tree_->setIndentation(0);
-        tree_->setRootIsDecorated(false);
-        tree_->setUniformRowHeights(false);
-        tree_->setMouseTracking(true);
-        tree_->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(tree_, &QTreeView::clicked, this,
-                [this](const QModelIndex &idx) { onItemClicked(idx); });
-        connect(tree_, &QTreeView::activated, this,
-                [this](const QModelIndex &idx) { onItemClicked(idx); });
-        connect(tree_, &QTreeView::customContextMenuRequested, this,
-                [this](const QPoint &pos) { onContextMenu(pos); });
-        // Expand nodes as they first appear; user collapse is
-        // preserved because refreshes no longer rebuild the tree.
-        connect(sidebarModel_, &QAbstractItemModel::rowsInserted, this,
-                [this](const QModelIndex &parent, int first, int last) {
-                    if (parent.isValid()) return;
-                    for (int r = first; r <= last; ++r)
-                        tree_->expand(sidebarModel_->index(r, 0));
-                });
-
-        // Center: session tabs (each tab one pane, or two split
-        // panes) over an empty state. Terminal font/auto-copy are
-        // window-level settings applied to every pane as created.
+        // Full-window terminal area: session tab pages (each tab
+        // one pane, or two split panes) over an empty state. The
+        // visible tab strip lives in the titlebar (TitleTabBar);
+        // QTabWidget only owns the pages, its own bar stays hidden.
+        // Terminal font/auto-copy are window-level settings applied
+        // to every pane as created.
         termFont_ = QFont("Cascadia Mono", 11);
         autoCopy_ = QSettings().value("terminal/autoCopy", false).toBool();
-        centerStack_ = new QStackedWidget(splitter_);
-        auto *empty = new QLabel(
-            "未打开会话\n\n从左侧选择会话打开标签；右键会话可分屏打开。\n"
-            "Ctrl+Shift+P 命令面板，Ctrl+Shift+H 切换节点，"
-            "Ctrl+1…9 跳到第 1…9 个标签，\n"
-            "Ctrl+Tab / Ctrl+Shift+Tab 切换标签，Ctrl+W 关闭标签，\n"
-            "Ctrl+Shift+\\ 向右分屏，Ctrl+Shift+- 向下分屏，"
-            "Ctrl+Shift+W 关闭分屏。",
-            centerStack_);
+        centerStack_ = new QStackedWidget(this);
+        auto *empty = new QWidget(centerStack_);
         empty->setObjectName("emptyCenter");
-        empty->setAlignment(Qt::AlignCenter);
+        auto *emptyLayout = new QVBoxLayout(empty);
+        emptyLayout->addStretch();
+        auto *openBtn = new QPushButton("+ 打开会话", empty);
+        openBtn->setMinimumSize(190, 40);
+        connect(openBtn, &QPushButton::clicked, this,
+                [this] { showPicker(); });
+        auto *openRow = new QHBoxLayout;
+        openRow->addStretch();
+        openRow->addWidget(openBtn);
+        openRow->addStretch();
+        emptyLayout->addLayout(openRow);
+        auto *emptyHint = new QLabel(
+            "从节点选择已有会话，或在节点行 + 新建\n"
+            "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
+            "Ctrl+1…9 跳标签 · Ctrl+W 关闭标签\n"
+            "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
+            empty);
+        emptyHint->setObjectName("emptyHint");
+        emptyHint->setAlignment(Qt::AlignCenter);
+        emptyLayout->addSpacing(14);
+        emptyLayout->addWidget(emptyHint);
+        emptyLayout->addStretch();
         centerStack_->addWidget(empty);
         tabs_ = new QTabWidget(centerStack_);
         tabs_->setObjectName("sessionTabs");
         tabs_->setDocumentMode(true);
-        tabs_->setTabsClosable(true);
-        tabs_->setMovable(true); // drag to reorder
-        tabs_->tabBar()->setExpanding(false);
-        tabs_->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
-        // Tab-bar middle-click close: application event filter.
+        tabs_->tabBar()->hide(); // titlebar TitleTabBar is the strip
         connect(tabs_, &QTabWidget::currentChanged, this,
                 [this](int index) { onTabChanged(index); });
-        connect(tabs_, &QTabWidget::tabCloseRequested, this,
-                [this](int index) { closeTab(index); });
-        connect(tabs_->tabBar(), &QTabBar::tabMoved, this,
-                [this](int from, int to) {
-                    if (from >= 0 && from < tabPages_.size() &&
-                        to >= 0 && to < tabPages_.size())
-                        tabPages_.move(from, to);
-                    saveLayout();
-                });
-        connect(tabs_->tabBar(), &QWidget::customContextMenuRequested,
-                this, [this](const QPoint &pos) { onTabContextMenu(pos); });
-        // Split buttons at the tab bar's right end.
-        auto *corner = new QWidget(tabs_);
-        auto *cornerRow = new QHBoxLayout(corner);
-        cornerRow->setContentsMargins(2, 0, 4, 0);
-        cornerRow->setSpacing(0);
-        auto addCorner = [this, corner, cornerRow](const char *icon,
-                                                   const QString &tip,
-                                                   Qt::Orientation orient) {
-            auto *btn = new QToolButton(corner);
-            btn->setObjectName("panelToolButton");
-            btn->setIcon(runnerIcon(icon));
-            btn->setIconSize(QSize(16, 16));
-            btn->setToolTip(tip);
-            btn->setFocusPolicy(Qt::NoFocus);
-            connect(btn, &QToolButton::clicked, this,
-                    [this, orient] { splitCurrentWithChooser(orient); });
-            cornerRow->addWidget(btn);
-        };
-        addCorner("split-right.svg", "向右分屏 (Ctrl+Shift+\\)",
-                  Qt::Horizontal);
-        addCorner("split-down.svg", "向下分屏 (Ctrl+Shift+-)",
-                  Qt::Vertical);
-        tabs_->setCornerWidget(corner, Qt::TopRightCorner);
         centerStack_->addWidget(tabs_);
         centerStack_->setCurrentIndex(0);
         // Reserved shortcuts are dispatched centrally in
@@ -752,27 +678,9 @@ public:
         // so the terminal never swallows a reserved key and
         // non-reserved Ctrl+letter still reaches it untouched.
 
-        rightPanel_ = buildRightPanel(splitter_);
-        splitter_->setCollapsible(0, false);
-        splitter_->setCollapsible(1, false);
-        splitter_->setCollapsible(2, false);
-        tree_->setMinimumWidth(180);
-        centerStack_->setMinimumWidth(200);
-        rightPanel_->setMinimumWidth(200);
-        connect(splitter_, &QSplitter::splitterMoved, this, [this](int, int) {
-            QList<int> sizes = splitter_->sizes();
-            if (sizes.size() == 3) {
-                if (!tree_->isHidden() && sizes[0] > 0) leftWidth_ = sizes[0];
-                if (!rightPanel_->isHidden() && sizes[2] > 0) rightWidth_ = sizes[2];
-            }
-        });
-        splitter_->setStretchFactor(0, 0);
-        splitter_->setStretchFactor(1, 1);
-        splitter_->setStretchFactor(2, 0);
-        splitter_->setSizes({300, 740, 300});
         resize(1340, 840);
         restoreLayout();
-        buildTitleBar(splitter_);
+        buildTitleBar(centerStack_);
         // Restore open tabs/splits; panes attach (or get pruned)
         // when each host's overview arrives. Must run after
         // restoreLayout and before any saveLayout can overwrite
@@ -790,8 +698,8 @@ public:
         auto *flash = new QTimer(this);
         connect(flash, &QTimer::timeout, this, [this] {
             flashOn_ = !flashOn_;
-            sidebarModel_->setFlash(flashOn_);
-            // "starting" panes flash their tab icon/header dot too.
+            if (picker_) refreshPicker(); // starting icons flash
+            // "starting" panes flash their tab dot/header too.
             for (int i = 0; i < tabPages_.size(); ++i)
                 for (auto *pane : tabPages_[i]->panes)
                     if (pane->status == "starting") {
@@ -870,8 +778,7 @@ public:
             hostMessages_[host] = ev["message"].toString();
             hostRoutes_[host] = ev["route"].toString();
             hostRouteEndpoints_[host] = ev["endpoint"].toString();
-            syncSidebar();
-            updateTitleContext();
+            refreshSessionUi();
             refreshDirectTable();
             // Reconnected (route switch / drop): re-attach every
             // open pane of this host so all tabs resume. Overview
@@ -899,7 +806,7 @@ public:
                 }
             }
             presentNotifications(pending);
-            syncSidebar();
+            refreshSessionUi();
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 pane->status = ev["status"].toString();
                 pane->unread = ev["unread"].toBool();
@@ -909,10 +816,6 @@ public:
                 if (pane->status != "stopped" && !pane->attached &&
                     hostStates_.value(host) == "connected")
                     attachPane(pane);
-            }
-            if (host == currentHost_ && ev["session"].toString() == currentSession_) {
-                updateRightPanel();
-                updateTitleContext();
             }
         } else if (type == "snapshot") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
@@ -957,8 +860,6 @@ public:
                                  {"cols", newSessionCols()}, {"rows", newSessionRows()}});
                     pendingRoleHost_.clear(); pendingRoleHandle_.clear();
                 }
-            } else if (tag == "folders") {
-                onFolders(host, result);
             }
         } else if (type == "error") {
             QString tag = ev["tag"].toString();
@@ -987,9 +888,15 @@ protected:
             [this](const QPoint &pos) {
                 if (!titleBar_ || !titleBar_->geometry().contains(pos))
                     return frameless::Zone::Client;
-                QWidget *child = childAt(pos);
-                if (qobject_cast<QAbstractButton *>(child))
-                    return frameless::Zone::Client;
+                // Tabs and buttons are clickable client area;
+                // only the empty titlebar strip drags / double-
+                // click maximizes (Caption zone).
+                for (QWidget *w = childAt(pos); w && w != titleBar_;
+                     w = w->parentWidget()) {
+                    if (w == titleTabBar_ ||
+                        qobject_cast<QAbstractButton *>(w))
+                        return frameless::Zone::Client;
+                }
                 return frameless::Zone::Caption;
             });
     }
@@ -1021,6 +928,13 @@ protected:
                      ->preeditString()
                      .isEmpty();
         }
+        if (pickerEdit_ && watched == pickerEdit_ &&
+            event->type() == QEvent::InputMethod) {
+            pickerComposing_ =
+                !static_cast<QInputMethodEvent *>(event)
+                     ->preeditString()
+                     .isEmpty();
+        }
         if (event->type() == QEvent::KeyPress ||
             event->type() == QEvent::KeyRelease) {
             auto *key = static_cast<QKeyEvent *>(event);
@@ -1028,23 +942,15 @@ protected:
                 event->type() == QEvent::KeyPress &&
                 handleOverlayKey(key))
                 return true;
+            if (pickerEdit_ && watched == pickerEdit_ &&
+                event->type() == QEvent::KeyPress &&
+                handlePickerKey(key))
+                return true;
             if (handleShortcut(key))
                 return true;
         }
-        // Middle-click a session tab closes it (detach only).
-        if (tabs_ && watched == tabs_->tabBar() &&
-            event->type() == QEvent::MouseButtonRelease) {
-            auto *me = static_cast<QMouseEvent *>(event);
-            if (me->button() == Qt::MiddleButton) {
-                int index = tabs_->tabBar()->tabAt(me->pos());
-                if (index >= 0) {
-                    closeTab(index);
-                    return true;
-                }
-            }
-        }
         // Clicking/tabbing into a split pane makes it the focused
-        // pane (right panel, title, sidebar selection follow).
+        // pane (titlebar tab state follows).
         if (event->type() == QEvent::FocusIn) {
             if (SessionPane *pane = paneForTerminal(watched)) {
                 if (pane != focusedPane() ||
@@ -1056,12 +962,8 @@ protected:
     }
 
 private:
-    QSplitter *splitter_;
-    QWidget *rightPanel_;
-    QTreeView *tree_;
-    SidebarModel *sidebarModel_;
-    // Center session tabs/splits. tabPages_ parallels tabs_ order
-    // (kept in sync on drag-reorder via QTabBar::tabMoved).
+    // Session tab pages/splits. tabPages_ parallels tabs_ order
+    // and the titlebar strip (kept in sync on drag-reorder).
     QStackedWidget *centerStack_ = nullptr;
     QTabWidget *tabs_ = nullptr;
     QVector<TabPage *> tabPages_;
@@ -1070,45 +972,11 @@ private:
     bool layoutRestored_ = false; // saveLayout guard during startup
     bool switchingTabs_ = false;  // reentrancy guard
     QWidget *titleBar_ = nullptr;
-    QLabel *nodeContext_ = nullptr;
+    TitleTabBar *titleTabBar_ = nullptr;
+    QToolButton *plusButton_ = nullptr;
     QPushButton *maxButton_ = nullptr;
-    QAction *toggleLeft_ = nullptr;
-    QAction *toggleRight_ = nullptr;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
-    QTabWidget *rightTabs_ = nullptr;
-    // Files tab: local tree (same-machine node, direct fs read) and
-    // remote folder browser (companion Folders action) in a stack.
-    QStackedWidget *filesStack_ = nullptr;
-    QTreeView *localFilesTree_ = nullptr;
-    QFileSystemModel *localFilesModel_ = nullptr;
-    LocalFilesProxy *localFilesProxy_ = nullptr;
-    QListView *filesTree_ = nullptr;
-    QStandardItemModel *filesModel_ = nullptr;
-    QPushButton *filesUpButton_ = nullptr;
-    QPushButton *filesRefreshButton_ = nullptr;
-    QLabel *filesPath_ = nullptr;
-    QLabel *filesNote_ = nullptr;
-    // Changes tab: local git status list + diff, or an empty state
-    // (remote node / non-git cwd / no session) in a stack.
-    QLabel *changesBranch_ = nullptr;
-    QPushButton *changesRefreshButton_ = nullptr;
-    QStackedWidget *changesStack_ = nullptr;
-    QListView *changesList_ = nullptr;
-    QStandardItemModel *changesModel_ = nullptr;
-    QPlainTextEdit *diffView_ = nullptr;
-    QLabel *changesLabel_ = nullptr;
-    QLabel *infoLabel_ = nullptr;
-    QPushButton *resumeButton_ = nullptr;
-    // Right-panel state: which session/cwd it currently shows, so
-    // overview/status ticks do not reset expansion/selection/scroll.
-    QString panelKey_, panelCwd_, panelCommit_, panelStatus_;
-    bool panelLocal_ = false;
-    QSet<QString> localConfirmed_; // host|session|cwd probed local
-    QMap<QString, QString> localProbedCommit_; // key -> commit probed
-    int gitGen_ = 0;  // drops stale status results
-    int diffGen_ = 0; // drops stale diff results
-    QVector<changes_logic::Change> panelChanges_;
     frameless::Dialog *enrollDialog_ = nullptr;
     QLabel *enrollStatus_ = nullptr;
     // One button drives the whole enrollment flow; its label and
@@ -1117,8 +985,6 @@ private:
     QPushButton *enrollButton_ = nullptr;
     QString enrollUrl_;
     bool enrollWaiting_ = false; // code issued, approval pending
-    int leftWidth_ = panel_layout::kDefaultLeftWidth;
-    int rightWidth_ = panel_layout::kDefaultRightWidth;
     QJsonArray hosts_;
     QString selfId_, accountUser_;
     QMap<QString, QString> hostStates_, hostMessages_, hostNames_;
@@ -1137,7 +1003,6 @@ private:
     QString pendingOpenHost_, pendingOpenSession_;
     QString pendingRoleHost_, pendingRoleHandle_;
     QString pendingShellCommand_, pendingShellSession_;
-    QString filesHost_, filesPathValue_, filesParent_;
     bool flashOn_ = true;
     QSystemTrayIcon *tray_ = nullptr;
     bool notificationsEnabled_ = true;
@@ -1189,6 +1054,14 @@ private:
     QString overlayKind_; // "palette" | "host"
     QWidget *overlayReturnFocus_ = nullptr;
     bool overlayComposing_ = false; // IME preedit in overlay input
+    // + session picker popover (rebuilt per open, deleted on
+    // close; model rows are node headers + sessions).
+    QFrame *picker_ = nullptr;
+    QLineEdit *pickerEdit_ = nullptr;
+    QListView *pickerList_ = nullptr;
+    QStandardItemModel *pickerModel_ = nullptr;
+    QLabel *pickerFooter_ = nullptr;
+    bool pickerComposing_ = false;
 
     // ---- Windows notifications (tray balloon/toast) ----
     // Fed only by overview/status events already received; zero
@@ -1996,9 +1869,10 @@ private:
         }
     }
 
-    // ---- titlebar: green brand, context, panel toggles, settings,
-    // Windows-metric caption buttons. No create/refresh/register. ----
-    void buildTitleBar(QSplitter *splitter) {
+    // ---- titlebar: logo / chat tabs (horizontal scroll) / +
+    // fixed immediately left of settings / settings / Windows-
+    // metric caption buttons. Empty strip drags the window. ----
+    void buildTitleBar(QWidget *center) {
         auto *central = new QWidget(this);
         auto *layout = new QVBoxLayout(central);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -2012,51 +1886,63 @@ private:
         row->setSpacing(2);
         auto *brand = new QLabel(bar);
         brand->setPixmap(runnerIcon("brand-mark.svg").pixmap(20, 20));
+        brand->setToolTip("Runner");
         row->addWidget(brand);
-        auto *title = new QLabel("Runner", bar);
-        title->setObjectName("appTitle");
-        row->addWidget(title);
-        nodeContext_ = new QLabel("", bar);
-        nodeContext_->setSizePolicy(QSizePolicy::Ignored,
-                                    QSizePolicy::Preferred);
-        nodeContext_->setMinimumWidth(0);
-        row->addWidget(nodeContext_, 1);
-        auto addBtn = [this, bar, row](const char *icon, const QString &tip) {
-            auto *action = new QAction(runnerIcon(icon), "", this);
-            action->setToolTip(tip);
-            auto *btn = new QToolButton(bar);
-            btn->setDefaultAction(action);
-            btn->setIconSize(QSize(16, 16));
-            btn->setFocusPolicy(Qt::NoFocus);
-            row->addWidget(btn);
-            return action;
+        row->addSpacing(4);
+        titleTabBar_ = new TitleTabBar(bar);
+        titleTabBar_->setFixedHeight(38);
+        titleTabBar_->activated = [this](int index) {
+            if (index >= 0 && index < tabPages_.size())
+                tabs_->setCurrentIndex(index);
         };
-        toggleLeft_ = addBtn("panel-left-open.svg", "左栏 (Ctrl+B)");
-        toggleLeft_->setCheckable(true);
-        toggleLeft_->setChecked(!tree_->isHidden());
-        // Ctrl+B via handleShortcut, not an QAction shortcut.
-        connect(toggleLeft_, &QAction::toggled, this, [this](bool on) {
-            toggleLeft_->setIcon(runnerIcon(on ? "panel-left-open.svg"
-                                               : "panel-left-hidden.svg"));
-            setPanelVisible(tree_, on);
-        });
-        toggleRight_ = addBtn("panel-right-open.svg", "右栏 (Ctrl+Shift+B)");
-        toggleRight_->setCheckable(true);
-        toggleRight_->setChecked(!rightPanel_->isHidden());
-        // Ctrl+Shift+B via handleShortcut.
-        connect(toggleRight_, &QAction::toggled, this, [this](bool on) {
-            toggleRight_->setIcon(runnerIcon(on ? "panel-right-open.svg"
-                                                : "panel-right-hidden.svg"));
-            setPanelVisible(rightPanel_, on);
-        });
-        auto *settings = addBtn("settings.svg", "设置 (Ctrl+,)");
-        settingsAction_ = settings;
-        // Ctrl+, via handleShortcut.
-        connect(settings, &QAction::triggered, this, [this] { openSettings(); });
-        addAction(toggleLeft_);
-        addAction(toggleRight_);
-        addAction(settings);
-        row->addSpacing(6);
+        titleTabBar_->closeRequested = [this](int index) {
+            closeTab(index); // detach only, session keeps running
+        };
+        titleTabBar_->moved = [this](int from, int to) {
+            if (from < 0 || from >= tabPages_.size() || to < 0 ||
+                to >= tabPages_.size() || from == to)
+                return;
+            tabPages_.move(from, to);
+            QWidget *page = tabs_->widget(from);
+            QString text = tabs_->tabText(from);
+            QSignalBlocker blocker(tabs_);
+            tabs_->removeTab(from);
+            tabs_->insertTab(to, page, text);
+            tabs_->setCurrentIndex(to);
+            refreshTitleTabs();
+            saveLayout();
+        };
+        titleTabBar_->contextMenu = [this](int index,
+                                           const QPoint &global) {
+            onTabContextMenu(index, global);
+        };
+        row->addWidget(titleTabBar_, 1);
+        // + is fixed here, left of settings, however many tabs
+        // overflow the scrolling strip.
+        plusButton_ = new QToolButton(bar);
+        plusButton_->setObjectName("titlePlusButton");
+        plusButton_->setIcon(runnerIcon("plus.svg"));
+        plusButton_->setIconSize(QSize(16, 16));
+        plusButton_->setFixedSize(36, 38);
+        plusButton_->setToolTip("打开会话");
+        plusButton_->setFocusPolicy(Qt::NoFocus);
+        connect(plusButton_, &QToolButton::clicked, this,
+                [this] { showPicker(); });
+        row->addWidget(plusButton_);
+        auto *settingsAction = new QAction(runnerIcon("settings.svg"),
+                                           "", this);
+        settingsAction->setToolTip("设置 (Ctrl+,)");
+        settingsAction_ = settingsAction;
+        auto *settingsBtn = new QToolButton(bar);
+        settingsBtn->setDefaultAction(settingsAction);
+        settingsBtn->setIconSize(QSize(16, 16));
+        settingsBtn->setFixedSize(36, 38);
+        settingsBtn->setFocusPolicy(Qt::NoFocus);
+        row->addWidget(settingsBtn);
+        // Ctrl+, via handleShortcut, not an QAction shortcut.
+        connect(settingsAction, &QAction::triggered, this,
+                [this] { openSettings(); });
+        addAction(settingsAction);
 
         // Windows caption metrics: 46px cells, Segoe MDL2 glyphs.
         auto caption = [bar, row](const QString &glyph, const char *name) {
@@ -2115,623 +2001,23 @@ private:
         bannerRow->addWidget(bannerClose);
         updateBanner_->hide();
         layout->addWidget(updateBanner_);
-        layout->addWidget(splitter, 1);
+        layout->addWidget(center, 1);
         setCentralWidget(central);
     }
 
-    void updateTitleContext() {
-        const ChatInfo *chat = findChat(currentHost_, currentSession_);
-        if (chat)
-            nodeContext_->setText(QString("  %1 · %2")
-                .arg(hostNames_.value(chat->host), chat->title));
-        else
-            nodeContext_->clear();
-    }
-    // Right sidebar: Files / Changes tabs like upstream.
-    // The companion protocol has no file-list/diff request
-    // (yicheng47/runner#1778), so:
-    // - same-machine node: read the local filesystem/git directly
-    //   (real file tree, real git status + diff, read-only);
-    // - remote node: Files keeps the Folders-action directory
-    //   browse, Changes shows branch/commit + an honest empty
-    //   state. No hub request beyond the desktop/iOS scope.
-    QWidget *buildRightPanel(QSplitter *splitter) {
-        auto *panel = new QWidget(splitter);
-        auto *layout = new QVBoxLayout(panel);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(0);
-        rightTabs_ = new QTabWidget(panel);
-        rightTabs_->setDocumentMode(true);
-
-        // ---- Files tab ----
-        auto *filesPage = new QWidget(rightTabs_);
-        auto *filesLayout = new QVBoxLayout(filesPage);
-        filesLayout->setContentsMargins(8, 8, 8, 8);
-        filesLayout->setSpacing(6);
-        auto *pathRow = new QHBoxLayout;
-        pathRow->setSpacing(2);
-        filesUpButton_ = new QPushButton("↑ 上级", filesPage);
-        filesUpButton_->setObjectName("panelToolButton");
-        filesUpButton_->setEnabled(false);
-        filesUpButton_->hide(); // remote mode only
-        connect(filesUpButton_, &QPushButton::clicked, this, [this] {
-            if (!filesParent_.isEmpty() && !filesHost_.isEmpty())
-                requestFolders(filesHost_, filesParent_);
-        });
-        pathRow->addWidget(filesUpButton_);
-        filesPath_ = new QLabel("未选择会话", filesPage);
-        filesPath_->setWordWrap(true);
-        filesPath_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        pathRow->addWidget(filesPath_, 1);
-        filesRefreshButton_ = new QPushButton(
-            runnerIcon("refresh-cw.svg"), "", filesPage);
-        filesRefreshButton_->setObjectName("panelToolButton");
-        filesRefreshButton_->setToolTip("刷新目录");
-        filesRefreshButton_->hide(); // remote mode only; local auto-watches
-        connect(filesRefreshButton_, &QPushButton::clicked, this, [this] {
-            if (!filesHost_.isEmpty())
-                requestFolders(filesHost_, filesPathValue_);
-        });
-        pathRow->addWidget(filesRefreshButton_);
-        filesLayout->addLayout(pathRow);
-
-        filesStack_ = new QStackedWidget(filesPage);
-        // Page 0: local file tree (QFileSystemModel, lazy + watched).
-        localFilesModel_ = new QFileSystemModel(filesPage);
-        localFilesModel_->setReadOnly(true);
-        localFilesModel_->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot |
-                                    QDir::Hidden);
-        localFilesProxy_ = new LocalFilesProxy(filesPage);
-        localFilesProxy_->setDynamicSortFilter(true);
-        localFilesProxy_->setSourceModel(localFilesModel_);
-        localFilesTree_ = new QTreeView(filesStack_);
-        localFilesTree_->setObjectName("localFilesTree");
-        localFilesTree_->setModel(localFilesProxy_);
-        localFilesTree_->setSortingEnabled(true);
-        localFilesTree_->sortByColumn(0, Qt::AscendingOrder);
-        localFilesTree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        localFilesTree_->setContextMenuPolicy(Qt::CustomContextMenu);
-        localFilesTree_->header()->setStretchLastSection(false);
-        localFilesTree_->header()->setSectionResizeMode(
-            0, QHeaderView::Stretch);
-        localFilesTree_->header()->setSectionResizeMode(
-            1, QHeaderView::ResizeToContents);
-        localFilesTree_->hideColumn(2); // type
-        localFilesTree_->hideColumn(3); // date modified
-        connect(localFilesTree_, &QTreeView::doubleClicked, this,
-                [this](const QModelIndex &idx) {
-                    QString path = localFilePath(idx);
-                    if (!path.isEmpty() && QFileInfo(path).isFile())
-                        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
-                });
-        connect(localFilesTree_, &QTreeView::customContextMenuRequested,
-                this, [this](const QPoint &pos) { onLocalFileMenu(pos); });
-        filesStack_->addWidget(localFilesTree_);
-        // Page 1: remote folder browser (Folders action).
-        filesModel_ = new QStandardItemModel(filesPage);
-        filesTree_ = new QListView(filesStack_);
-        filesTree_->setObjectName("filesTree");
-        filesTree_->setModel(filesModel_);
-        filesTree_->setIconSize(QSize(16, 16));
-        filesTree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        connect(filesTree_, &QListView::doubleClicked, this,
-                [this](const QModelIndex &idx) {
-                    QString path = idx.data(Qt::UserRole).toString();
-                    if (!path.isEmpty() && !filesHost_.isEmpty())
-                        requestFolders(filesHost_, path);
-                });
-        filesStack_->addWidget(filesTree_);
-        filesStack_->setCurrentIndex(1);
-        filesLayout->addWidget(filesStack_, 1);
-        filesNote_ = new QLabel("选择左侧会话后，这里显示其工作目录。",
-                                filesPage);
-        filesNote_->setWordWrap(true);
-        filesLayout->addWidget(filesNote_);
-        rightTabs_->addTab(filesPage, runnerIcon("files.svg"), "Files");
-
-        // ---- Changes tab ----
-        auto *changesPage = new QWidget(rightTabs_);
-        auto *changesLayout = new QVBoxLayout(changesPage);
-        changesLayout->setContentsMargins(8, 8, 8, 8);
-        changesLayout->setSpacing(6);
-        auto *branchRow = new QHBoxLayout;
-        branchRow->setSpacing(2);
-        changesBranch_ = new QLabel("未选择会话", changesPage);
-        changesBranch_->setWordWrap(true);
-        branchRow->addWidget(changesBranch_, 1);
-        changesRefreshButton_ = new QPushButton(
-            runnerIcon("refresh-cw.svg"), "", changesPage);
-        changesRefreshButton_->setObjectName("panelToolButton");
-        changesRefreshButton_->setToolTip("刷新 git 状态");
-        changesRefreshButton_->hide(); // local git mode only
-        connect(changesRefreshButton_, &QPushButton::clicked, this,
-                [this] { refreshLocalChanges(); });
-        branchRow->addWidget(changesRefreshButton_);
-        changesLayout->addLayout(branchRow);
-
-        changesStack_ = new QStackedWidget(changesPage);
-        // Page 0: changed-file list over read-only diff.
-        auto *changesSplitter = new QSplitter(Qt::Vertical, changesStack_);
-        changesSplitter->setHandleWidth(1);
-        changesModel_ = new QStandardItemModel(changesPage);
-        changesList_ = new QListView(changesSplitter);
-        changesList_->setObjectName("changesList");
-        changesList_->setModel(changesModel_);
-        changesList_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        connect(changesList_->selectionModel(),
-                &QItemSelectionModel::currentChanged, this,
-                [this](const QModelIndex &idx) { onChangeSelected(idx); });
-        changesSplitter->addWidget(changesList_);
-        diffView_ = new QPlainTextEdit(changesSplitter);
-        diffView_->setObjectName("diffView");
-        diffView_->setReadOnly(true);
-        diffView_->setLineWrapMode(QPlainTextEdit::NoWrap);
-        diffView_->setPlaceholderText("选择上方文件查看 diff（只读）");
-        QFont diffFont("Cascadia Mono", 10);
-        diffFont.setStyleHint(QFont::Monospace);
-        diffView_->setFont(diffFont);
-        new DiffHighlighter(diffView_->document());
-        changesSplitter->addWidget(diffView_);
-        changesSplitter->setStretchFactor(0, 1);
-        changesSplitter->setStretchFactor(1, 2);
-        changesStack_->addWidget(changesSplitter);
-        // Page 1: empty state (remote / non-git / no session).
-        changesLabel_ = new QLabel("未选择会话", changesStack_);
-        changesLabel_->setWordWrap(true);
-        changesLabel_->setAlignment(Qt::AlignTop);
-        changesLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        changesStack_->addWidget(changesLabel_);
-        changesStack_->setCurrentIndex(1);
-        changesLayout->addWidget(changesStack_, 1);
-
-        infoLabel_ = new QLabel("", changesPage);
-        infoLabel_->setWordWrap(true);
-        infoLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        changesLayout->addWidget(infoLabel_);
-        resumeButton_ = new QPushButton(runnerIcon("play.svg"), "恢复会话",
-                                        changesPage);
-        resumeButton_->hide();
-        connect(resumeButton_, &QPushButton::clicked, this, [this] {
-            sendCommand({{"cmd", "resumeSession"}, {"host", currentHost_},
-                         {"session", currentSession_},
-                         {"cols", newSessionCols()},
-                         {"rows", newSessionRows()}});
-        });
-        changesLayout->addWidget(resumeButton_);
-        rightTabs_->addTab(changesPage, runnerIcon("git-compare.svg"),
-                           "Changes");
-
-        layout->addWidget(rightTabs_);
-        return panel;
-    }
-
-    QString localFilePath(const QModelIndex &proxyIndex) const {
-        if (!proxyIndex.isValid()) return QString();
-        return localFilesModel_->filePath(
-            localFilesProxy_->mapToSource(proxyIndex));
-    }
-
-    void onLocalFileMenu(const QPoint &pos) {
-        QModelIndex idx = localFilesTree_->indexAt(pos);
-        QString path = localFilePath(idx);
-        if (path.isEmpty()) return;
-        bool isDir = QFileInfo(path).isDir();
-        QMenu menu(this);
-        menu.addAction(isDir ? "打开文件夹" : "打开", this, [path] {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
-        });
-#ifdef Q_OS_WIN
-        menu.addAction("在资源管理器中显示", this, [path] {
-            QProcess::startDetached(
-                "explorer.exe",
-                {"/select," + QDir::toNativeSeparators(path)});
-        });
-#endif
-        menu.addAction("复制路径", this, [path] {
-            QApplication::clipboard()->setText(
-                QDir::toNativeSeparators(path));
-        });
-        menu.exec(localFilesTree_->viewport()->mapToGlobal(pos));
-    }
-
-    void requestFolders(const QString &host, const QString &path) {
-        filesHost_ = host;
-        QJsonObject cmd{{"cmd", "folders"}, {"host", host}};
-        if (!path.isEmpty()) cmd["path"] = path;
-        sendCommand(cmd);
-        filesPath_->setText(path.isEmpty() ? "加载中…" : path);
-    }
-
-    void onFolders(const QString &host, const QJsonObject &result) {
-        if (host != filesHost_ || panelLocal_) return;
-        filesPathValue_ = result["path"].toString();
-        filesParent_ = result["parent"].toString();
-        filesPath_->setText(filesPathValue_);
-        filesUpButton_->setEnabled(!filesParent_.isEmpty());
-        filesModel_->clear();
-        QString sep = filesPathValue_.contains('\\') ? "\\" : "/";
-        QString base = filesPathValue_;
-        if (!base.endsWith(sep)) base += sep;
-        for (const auto &value : result["drives"].toArray()) {
-            auto *item = new QStandardItem(runnerIcon("monitor.svg"),
-                                           value.toString());
-            item->setData(value.toString(), Qt::UserRole);
-            filesModel_->appendRow(item);
-        }
-        for (const auto &value : result["folders"].toArray()) {
-            QString name = value.toString();
-            auto *item = new QStandardItem(runnerIcon("folder.svg"), name);
-            item->setData(base + name, Qt::UserRole);
-            filesModel_->appendRow(item);
-        }
-        if (filesModel_->rowCount() == 0) {
-            auto *item = new QStandardItem("（无子目录）");
-            item->setEnabled(false);
-            filesModel_->appendRow(item);
-        }
-    }
-
-    // Is this session's host this very machine? Signals, strongest
-    // first: node name == hostname, direct endpoint is one of this
-    // machine's addresses, or the cwd exists locally and its git
-    // HEAD matches the overview commit (async probe, cached). The
-    // cwd must exist locally in every case — otherwise there is
-    // nothing truthful to read and the remote view is shown.
-    bool isLocalSession(const ChatInfo &chat) {
-        if (chat.cwd.isEmpty() || !QDir(chat.cwd).exists()) return false;
-        if (changes_logic::sameMachineName(
-                hostNames_.value(chat.host).toStdString(),
-                QSysInfo::machineHostName().toStdString()))
-            return true;
-        QString endpoint = hostRouteEndpoints_.value(chat.host);
-        if (!endpoint.isEmpty()) {
-            // display form: "ip:port", "[v6]:port" or "host:port"
-            // (manual MagicDNS name).
-            QString address = endpoint;
-            if (address.startsWith('[')) {
-                int close = address.indexOf(']');
-                if (close > 0) address = address.mid(1, close - 1);
-            } else {
-                int colon = address.lastIndexOf(':');
-                if (colon > 0) address = address.left(colon);
-            }
-            if (changes_logic::sameMachineName(
-                    address.toStdString(),
-                    QSysInfo::machineHostName().toStdString()))
-                return true;
-            for (const QHostAddress &addr : QNetworkInterface::allAddresses())
-                if (addr.toString() == address) return true;
-        }
-        QString key = chat.host + "|" + chat.session + "|" + chat.cwd;
-        if (localConfirmed_.contains(key)) return true;
-        if (chat.commit.isEmpty() ||
-            localProbedCommit_.value(key) == chat.commit)
-            return false;
-        // Probe once per overview commit; until it answers the
-        // remote view shows, then updateRightPanel re-runs and
-        // switches if it matched.
-        localProbedCommit_[key] = chat.commit;
-        QString commit = chat.commit;
-        runGit(chat.cwd, {"rev-parse", "HEAD"},
-               [this, key, commit](int exitCode, const QByteArray &out,
-                                   const QByteArray &) {
-                   bool match = exitCode == 0 &&
-                       changes_logic::commitMatches(
-                           commit.toStdString(),
-                           QString::fromUtf8(out).trimmed().toStdString());
-                   if (match) {
-                       localConfirmed_.insert(key);
-                       updateRightPanel();
-                   }
-               });
-        return false;
-    }
-
-    void updateRightPanel() {
-        const ChatInfo *found = findChat(currentHost_, currentSession_);
-        if (!found) {
-            panelKey_.clear();
-            panelLocal_ = false;
-            filesPath_->setText("未选择会话");
-            filesStack_->setCurrentIndex(1);
-            filesModel_->clear();
-            filesUpButton_->hide();
-            filesRefreshButton_->hide();
-            filesNote_->setText("选择左侧会话后，这里显示其工作目录。");
-            changesBranch_->setText("未选择会话");
-            changesRefreshButton_->hide();
-            changesStack_->setCurrentIndex(1);
-            changesLabel_->setText("选择左侧会话后，这里显示其 git 变更。");
-            infoLabel_->clear();
-            resumeButton_->hide();
-            return;
-        }
-        ChatInfo chat = *found;
-        infoLabel_->setText(
-            QString("标题：%1\n节点：%2\n状态：%3\n类型：%4 %5\n项目：%6\n目录：%7")
-                .arg(chat.title, hostNames_.value(chat.host), chat.status,
-                     chat.kind, chat.runtime, chat.project, chat.cwd));
-        resumeButton_->setVisible(chat.status == "stopped");
-
-        QString key = chat.host + "|" + chat.session;
-        bool local = isLocalSession(chat);
-        bool samePanel = key == panelKey_ && chat.cwd == panelCwd_ &&
-                         local == panelLocal_;
-        if (samePanel) {
-            // Overview/status tick for the session already shown:
-            // keep expansion/selection/scroll. Only a new commit
-            // (agent committed) or a finished turn refreshes git.
-            if (local && chat.commit != panelCommit_) {
-                panelCommit_ = chat.commit;
-                refreshLocalChanges();
-            } else if (local && chat.status != panelStatus_ &&
-                       (chat.status == "idle" || chat.status == "needsYou" ||
-                        chat.status == "error")) {
-                refreshLocalChanges();
-            }
-            panelStatus_ = chat.status;
-            return;
-        }
-        panelKey_ = key;
-        panelCwd_ = chat.cwd;
-        panelCommit_ = chat.commit;
-        panelStatus_ = chat.status;
-        panelLocal_ = local;
-        ++gitGen_;
-        ++diffGen_;
-
-        if (local) {
-            // Files: real tree rooted at the session cwd.
-            filesStack_->setCurrentIndex(0);
-            filesUpButton_->hide();
-            filesRefreshButton_->hide();
-            filesPath_->setText(chat.cwd);
-            filesNote_->setText(
-                "本机节点：直读本地文件系统（自动刷新）；双击打开文件，"
-                "右键可在资源管理器中显示。");
-            localFilesModel_->setRootPath(chat.cwd);
-            localFilesTree_->setRootIndex(localFilesProxy_->mapFromSource(
-                localFilesModel_->index(chat.cwd)));
-            // Changes: real git status + diff.
-            changesRefreshButton_->show();
-            changesBranch_->setText("⎇ 读取 git 状态…");
-            refreshLocalChanges();
-        } else {
-            // Remote node: Folders browse + honest Changes empty state.
-            filesStack_->setCurrentIndex(1);
-            filesUpButton_->show();
-            filesRefreshButton_->show();
-            filesNote_->setText(
-                "远程节点：companion 协议仅提供目录名（Folders），无文件"
-                "列表；双击进入子目录。已向上游请求文件/变更接口"
-                "（yicheng47/runner#1778）。");
-            filesModel_->clear();
-            filesUpButton_->setEnabled(false);
-            requestFolders(chat.host, chat.cwd);
-            changesRefreshButton_->hide();
-            if (chat.branch.isEmpty() && chat.checkoutTop.isEmpty()) {
-                changesBranch_->setText("远程节点");
-                changesLabel_->setText(
-                    "非 git 工作目录，或主机未提供 checkout 信息。\n\n"
-                    "companion 协议暂无 changes/diff 请求，远程节点无法"
-                    "列出文件变更（已请求：yicheng47/runner#1778）。"
-                    "同机节点的会话可直读本地 git。");
-            } else {
-                changesBranch_->setText(
-                    QString("⎇ %1%2")
-                        .arg(chat.branch.isEmpty() ? "(detached)" : chat.branch,
-                             chat.commit.isEmpty()
-                                 ? ""
-                                 : " @ " + chat.commit.left(8)));
-                changesLabel_->setText(
-                    QString("%1\n\ncompanion 协议暂无 changes/diff 请求，"
-                            "远程节点无法列出文件变更（已请求："
-                            "yicheng47/runner#1778）。同机节点的会话可"
-                            "直读本地 git。")
-                        .arg(chat.checkoutTop));
-            }
-            changesStack_->setCurrentIndex(1);
-        }
-    }
-
-    // One git spawn per refresh (porcelain v2 carries branch, oid,
-    // upstream ahead/behind and every change). Async; a generation
-    // counter drops results for a session no longer shown.
-    void refreshLocalChanges() {
-        if (!panelLocal_ || panelCwd_.isEmpty()) return;
-        int gen = ++gitGen_;
-        QString cwd = panelCwd_;
-        runGit(cwd,
-               {"-c", "core.quotepath=false", "status", "--porcelain=v2",
-                "--branch", "-z", "--untracked-files=all"},
-               [this, gen, cwd](int exitCode, const QByteArray &out,
-                                const QByteArray &err) {
-                   if (gen != gitGen_ || !panelLocal_ || cwd != panelCwd_)
-                       return;
-                   if (exitCode != 0) {
-                       changesStack_->setCurrentIndex(1);
-                       if (exitCode == -1) {
-                           changesBranch_->setText("本机节点");
-                           changesLabel_->setText(
-                               "未找到 git：请安装 Git for Windows 并确认 "
-                               "git 在 PATH 中，然后点右上角刷新。");
-                       } else if (QString::fromUtf8(err).contains(
-                                      "not a git repository")) {
-                           changesBranch_->setText("本机节点");
-                           changesLabel_->setText(
-                               QString("%1\n\n非 git 工作目录，无变更可列。")
-                                   .arg(cwd));
-                       } else {
-                           changesBranch_->setText("本机节点");
-                           changesLabel_->setText(
-                               "git status 失败：\n" +
-                               QString::fromUtf8(err).trimmed());
-                       }
-                       return;
-                   }
-                   showLocalChanges(changes_logic::parseStatus(
-                       std::string(out.constData(), out.size())));
-               });
-    }
-
-    void showLocalChanges(const changes_logic::Status &status) {
-        panelChanges_ =
-            QVector<changes_logic::Change>(status.changes.begin(),
-                                           status.changes.end());
-        QString branch = status.branch.empty()
-                             ? QStringLiteral("(detached)")
-                             : QString::fromStdString(status.branch);
-        QString text = "⎇ " + branch;
-        if (!status.oid.empty())
-            text += " @ " + QString::fromStdString(status.oid).left(8);
-        if (!status.upstream.empty() &&
-            (status.ahead > 0 || status.behind > 0))
-            text += QString("（↑%1 ↓%2）").arg(status.ahead).arg(status.behind);
-        text += QString(" · %1 个变更").arg(panelChanges_.size());
-        changesBranch_->setText(text);
-
-        // Preserve the selected file across refreshes when possible.
-        QString selectedPath;
-        QModelIndex current = changesList_->currentIndex();
-        if (current.isValid())
-            selectedPath = current.data(Qt::UserRole).toString();
-        {
-            QSignalBlocker blocker(changesList_->selectionModel());
-            changesModel_->clear();
-            for (const auto &change : panelChanges_) {
-                QString badge =
-                    QString::fromStdString(changes_logic::badge(change));
-                QString path = QString::fromStdString(change.path);
-                auto *item = new QStandardItem(badge + "  " + path);
-                item->setData(path, Qt::UserRole);
-                item->setToolTip(
-                    QString::fromStdString(changes_logic::label(change)) +
-                    (change.origPath.empty()
-                         ? QString()
-                         : "\n原路径：" +
-                               QString::fromStdString(change.origPath)));
-                QColor color = change.untracked()   ? QColor(0x8a, 0x8d, 0x99)
-                               : change.conflicted() ? QColor(0xd3, 0x2f, 0x2f)
-                               : change.index != '.' && change.worktree == '.'
-                                   ? QColor(0x0a, 0x7d, 0x42)
-                                   : QColor(0xe0, 0x7b, 0x00);
-                item->setForeground(color);
-                changesModel_->appendRow(item);
-            }
-            if (changesModel_->rowCount() == 0) {
-                auto *item = new QStandardItem("工作区干净，无变更");
-                item->setEnabled(false);
-                changesModel_->appendRow(item);
-            }
-        }
-        changesStack_->setCurrentIndex(0);
-        int row = -1;
-        for (int i = 0; i < panelChanges_.size(); ++i)
-            if (QString::fromStdString(panelChanges_[i].path) == selectedPath)
-                row = i;
-        if (row < 0 && !panelChanges_.isEmpty()) row = 0;
-        if (row >= 0)
-            changesList_->setCurrentIndex(changesModel_->index(row, 0));
-        else
-            diffView_->clear();
-    }
-
-    void onChangeSelected(const QModelIndex &idx) {
-        if (!idx.isValid() || idx.row() >= panelChanges_.size()) return;
-        const changes_logic::Change change = panelChanges_[idx.row()];
-        int gen = ++diffGen_;
-        QString cwd = panelCwd_;
-        QString path = QString::fromStdString(change.path);
-        diffView_->setPlainText("加载 diff…");
-        QStringList args;
-        if (change.untracked()) {
-            // No index entry to diff against: compare with /dev/null
-            // (git special-cases it on Windows too). Exit code 1
-            // simply means "differences found".
-            args = {"-c", "core.quotepath=false", "diff", "--no-index",
-                    "--", "/dev/null", path};
-        } else {
-            args = {"-c", "core.quotepath=false", "diff", "HEAD", "--",
-                    path};
-            if (!change.origPath.empty())
-                args.append(QString::fromStdString(change.origPath));
-        }
-        runGit(cwd, args,
-               [this, gen](int exitCode, const QByteArray &out,
-                           const QByteArray &err) {
-                   if (gen != diffGen_) return;
-                   if (exitCode != 0 && exitCode != 1) {
-                       diffView_->setPlainText(
-                           exitCode == -1
-                               ? "未找到 git。"
-                               : "git diff 失败：\n" +
-                                     QString::fromUtf8(err).trimmed());
-                       return;
-                   }
-                   const int kCap = 512 * 1024;
-                   QByteArray text = out.left(kCap);
-                   QString shown = QString::fromUtf8(text);
-                   if (out.size() > kCap)
-                       shown += "\n…（diff 过大，已截断显示前 512 KB）";
-                   if (shown.trimmed().isEmpty())
-                       shown = "（无 diff：文件内容与 HEAD 一致，或仅模式变更）";
-                   diffView_->setPlainText(shown);
-                   diffView_->moveCursor(QTextCursor::Start);
-               });
-    }
-
-    void applyPanelSizes() {
-        panel_layout::Sizes sizes = panel_layout::compute(
-            splitter_->width(), !tree_->isHidden(), leftWidth_,
-            !rightPanel_->isHidden(), rightWidth_);
-        splitter_->setSizes({sizes.left, sizes.center, sizes.right});
-    }
-
-    void setPanelVisible(QWidget *panel, bool visible) {
-        if (panel->isHidden() == !visible) {
-            if (visible) applyPanelSizes();
-            return;
-        }
-        if (!visible) {
-            QList<int> sizes = splitter_->sizes();
-            if (sizes.size() == 3) {
-                if (panel == tree_ && sizes[0] > 0) leftWidth_ = sizes[0];
-                if (panel == rightPanel_ && sizes[2] > 0) rightWidth_ = sizes[2];
-            }
-        }
-        panel->setVisible(visible);
-        applyPanelSizes();
-        saveLayout();
-    }
-
+    // Window geometry + open tabs persist; tab pages/splits are
+    // (de)serialized by tabsLayoutJson/restoreTabs.
     void restoreLayout() {
-        QSettings settings;
-        QByteArray geometry = settings.value("window/geometry").toByteArray();
+        QByteArray geometry =
+            QSettings().value("window/geometry").toByteArray();
         if (!geometry.isEmpty()) restoreGeometry(geometry);
-        leftWidth_ = panel_layout::saneWidth(
-            settings.value("window/leftWidth", 0).toInt(),
-            panel_layout::kDefaultLeftWidth);
-        rightWidth_ = panel_layout::saneWidth(
-            settings.value("window/rightWidth", 0).toInt(),
-            panel_layout::kDefaultRightWidth);
-        tree_->setVisible(settings.value("window/leftVisible", true).toBool());
-        rightPanel_->setVisible(settings.value("window/rightVisible", true).toBool());
-        applyPanelSizes();
     }
-
     void saveLayout() {
         if (!layoutRestored_) return; // startup: don't clobber tabs
         QSettings settings;
         settings.setValue("tabs/layout", tabsLayoutJson());
         settings.setValue("window/geometry", saveGeometry());
-        settings.setValue("window/leftVisible", !tree_->isHidden());
-        settings.setValue("window/rightVisible", !rightPanel_->isHidden());
-        settings.setValue("window/leftWidth",
-                          panel_layout::saneWidth(leftWidth_, panel_layout::kDefaultLeftWidth));
-        settings.setValue("window/rightWidth",
-                          panel_layout::saneWidth(rightWidth_, panel_layout::kDefaultRightWidth));
     }
-
 
     // Refresh the Settings 连接 table (current route + endpoints)
     // from core events while the dialog is open. Signals blocked:
@@ -2768,6 +2054,7 @@ private:
 
     // ---- settings: frameless, Runner-style nav + pages ----
     void openSettings(int page = 0) {
+        if (picker_) closePicker(false);
         frameless::Dialog dialog(this, "设置");
         dialog.resize(760, 520);
         auto *body = new QWidget(&dialog);
@@ -3205,16 +2492,15 @@ private:
             {"Ctrl+Shift+-", "向下分屏（选择会话）"},
             {"Ctrl+Shift+W", "关闭当前分屏（仅分离）"},
             {"Ctrl+Shift+[ / Ctrl+Shift+]", "上一个 / 下一个分屏焦点"},
-            {"Ctrl+B", "显示 / 隐藏左栏"},
-            {"Ctrl+Shift+B", "显示 / 隐藏右栏"},
             {"Ctrl+,", "设置"},
             {"Ctrl+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
             {"Ctrl+Shift+C / Ctrl+Shift+V", "终端复制 / 粘贴"},
             {"Ctrl+Shift+A", "终端全选"},
             {"Shift+PageUp / Shift+PageDown", "终端本地滚动回溯"},
             {"Ctrl+点击", "打开终端中的链接"},
-            {"↑ / ↓ 或 Ctrl+N / Ctrl+P", "命令面板 / 节点切换中移动选择"},
-            {"Enter / Esc", "命令面板 / 节点切换中确认 / 关闭；侧栏 Enter 打开选中会话"},
+            {"↑ / ↓ 或 Ctrl+N / Ctrl+P", "命令面板 / 节点切换 / 会话选择器中移动选择"},
+            {"Enter / Esc", "命令面板 / 节点切换 / 会话选择器中确认 / 关闭"},
+            {"拖动标签", "重新排序标签；标签横向滚动，+ 固定在设置左侧"},
             {"中键点击标签", "关闭该标签（仅分离）"},
         };
         auto *shortcutTable = new QTableWidget(
@@ -3241,7 +2527,7 @@ private:
             "除上表保留键外，普通 Ctrl+字母（如 Ctrl+C 中断、Ctrl+D、"
             "Ctrl+L、Ctrl+P 历史）原样发送到终端。在可编辑文本框"
             "（查找框、设置输入框等）中，Ctrl+W、Ctrl+1…9 等编辑相关"
-            "保留键不拦截；Ctrl+Shift+P / H、Ctrl+B、Ctrl+, 仍生效。"
+            "保留键不拦截；Ctrl+Shift+P / H、Ctrl+, 仍生效。Ctrl+B 不保留，原样发给终端。"
             "设置等模态对话框打开时，主窗口快捷键不生效。", about);
         shortcutNote->setWordWrap(true);
         aboutLayout->addWidget(shortcutNote);
@@ -3278,6 +2564,7 @@ private:
         settings.setValue("font/termSize", termFont.pointSize());
         QApplication::setFont(uiFont);
         applyTerminalFont(termFont);
+        refreshTitleTabs(); // tab widths follow the UI font
 
         auto cell = [](QTableWidget *t, int r, int c) {
             auto *item = t->item(r, c);
@@ -3326,7 +2613,7 @@ private:
                 sendCommand({{"cmd", "connect"}, {"host", id},
                              {"name", host["name"].toString()}});
         }
-        syncSidebar();
+        refreshSessionUi();
     }
 
     static QStringList paneSessions(const QJsonObject &pane) {
@@ -3387,8 +2674,7 @@ private:
         // Update/prune/attach this host's panes (restored tabs
         // validate here; archived sessions lose their pane).
         syncPanesWithOverview(host, chats);
-        syncSidebar();
-        if (host == currentHost_) { updateRightPanel(); updateTitleContext(); }
+        refreshSessionUi();
         if (host == pendingOpenHost_) {
             for (const auto &chat : chats) {
                 if (chat.session == pendingOpenSession_) {
@@ -3401,57 +2687,372 @@ private:
         }
     }
 
-    // ---- left sidebar (model/view, incremental sync) ----
-    // Nodes: local, online+paired, online unpaired, offline
-    // (stable). Sessions flat under node, status priority order.
-    // The model diffs; no full rebuild on refresh/status ticks.
-    void syncSidebar() {
-        QVector<SidebarNode> nodes;
-        for (const QJsonObject &host : orderedHosts()) {
-            SidebarNode node;
-            node.id = host["id"].toString();
-            node.name = host["name"].toString();
-            node.online = host["online"].toBool();
-            node.isSelf = host["self"].toBool() || node.id == selfId_;
-            node.paired = pairedIds_.contains(node.id);
-            node.route = hostRoutes_.value(node.id);
-            node.routeEndpoint = hostRouteEndpoints_.value(node.id);
-            node.sessions = sessionsOf(node.id);
-            nodes.append(node);
+    // ---- session UI refresh (titlebar tabs + picker) ----
+    // Called on nodes/overview/status/hostState ticks. Tabs are
+    // rebuilt from tabPages_ (cheap, shape-preserving in
+    // TitleTabBar); an open picker rebuilds its model keeping the
+    // query and selection.
+    void refreshSessionUi() {
+        refreshTitleTabs();
+        if (picker_) refreshPicker();
+    }
+
+    void refreshTitleTabs() {
+        if (!titleTabBar_) return;
+        QVector<TitleTabInfo> infos;
+        for (int i = 0; i < tabPages_.size(); ++i) {
+            TabPage *tab = tabPages_[i];
+            if (tab->panes.isEmpty()) continue;
+            SessionPane *worst = tab->panes.first();
+            for (auto *pane : tab->panes)
+                if (tabs_logic::statusPriority(
+                        pane->status.toStdString(), pane->unread) >
+                    tabs_logic::statusPriority(
+                        worst->status.toStdString(), worst->unread))
+                    worst = pane;
+            SessionPane *focused =
+                tab->panes.value(qBound(0, tab->focused,
+                                        int(tab->panes.size()) - 1));
+            TitleTabInfo info;
+            info.title = focused->title;
+            if (tab->panes.size() == 2)
+                info.title += " | " + tab->panes[1 - tab->focused]->title;
+            info.node = hostNames_.value(focused->host);
+            info.color = statusColor(worst->status, worst->unread,
+                                     flashOn_);
+            info.active = i == tabs_->currentIndex();
+            info.bold = worst->unread || worst->status == "needsYou";
+            QStringList tips;
+            for (auto *pane : tab->panes) {
+                QString tip = hostNames_.value(pane->host) + " · " +
+                              pane->title + "（" +
+                              statusLabel(pane->status, pane->unread) +
+                              "）";
+                QString route = routeTooltip(
+                    hostRoutes_.value(pane->host),
+                    hostRouteEndpoints_.value(pane->host));
+                if (!route.isEmpty()) tip += "\n" + route;
+                tips.append(tip);
+            }
+            info.tooltip = tips.join("\n");
+            infos.append(info);
         }
-        sidebarModel_->sync(nodes);
-        // Keep the open session selected without disturbing an
-        // existing selection/scroll position.
-        if (!currentHost_.isEmpty() && !currentSession_.isEmpty()) {
-            QModelIndex idx = sidebarModel_->indexForSession(
-                currentHost_, currentSession_);
-            if (idx.isValid() && tree_->currentIndex() != idx)
-                tree_->setCurrentIndex(idx);
+        titleTabBar_->setTabs(infos);
+    }
+
+    // ---- + session picker ----
+    // Right-aligned popover under the fixed titlebar +: search,
+    // nodes grouped 本机 -> online paired -> online unpaired ->
+    // offline, sessions status-sorted, already-open marked.
+    // Node-row + opens the new-session menu. Model/view list;
+    // keyboard: arrows/Ctrl+N/P, Enter, Esc.
+    void showPicker() {
+        if (picker_) {
+            closePicker(true);
+            return;
+        }
+        if (overlay_) closeOverlay(false);
+        auto *frame = new QFrame(this, Qt::Popup |
+                                           Qt::FramelessWindowHint);
+        picker_ = frame;
+        frame->setObjectName("pickerPopup");
+        frame->setAttribute(Qt::WA_DeleteOnClose);
+        frame->setFocusPolicy(Qt::NoFocus);
+        auto *layout = new QVBoxLayout(frame);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        pickerEdit_ = new QLineEdit(frame);
+        pickerEdit_->setObjectName("pickerEdit");
+        pickerEdit_->setPlaceholderText("搜索会话…");
+        pickerEdit_->setClearButtonEnabled(true);
+        layout->addWidget(pickerEdit_);
+        pickerModel_ = new QStandardItemModel(frame);
+        pickerList_ = new QListView(frame);
+        pickerList_->setObjectName("pickerList");
+        pickerList_->setModel(pickerModel_);
+        auto *delegate = new PickerDelegate(pickerList_);
+        delegate->flashOn = flashOn_;
+        pickerList_->setItemDelegate(delegate);
+        pickerList_->setFocusPolicy(Qt::NoFocus);
+        pickerList_->setMouseTracking(true);
+        pickerList_->setSelectionMode(
+            QAbstractItemView::SingleSelection);
+        pickerList_->setHorizontalScrollBarPolicy(
+            Qt::ScrollBarAlwaysOff);
+        pickerList_->setContextMenuPolicy(Qt::CustomContextMenu);
+        layout->addWidget(pickerList_);
+        pickerFooter_ = new QLabel(frame);
+        pickerFooter_->setObjectName("pickerFooter");
+        pickerFooter_->setText(
+            "↑↓ 选择 · Enter 打开 · 节点行 + 新建 · Esc 关闭");
+        layout->addWidget(pickerFooter_);
+        connect(pickerEdit_, &QLineEdit::textChanged, this,
+                [this] { refreshPicker(); });
+        connect(pickerList_, &QListView::clicked, this,
+                [this](const QModelIndex &idx) {
+                    QRect row = pickerList_->visualRect(idx);
+                    QPoint pos = pickerList_->viewport()->mapFromGlobal(
+                        QCursor::pos());
+                    bool plus = idx.data(kPickerKindRole).toString() ==
+                                    "node" &&
+                                PickerDelegate::plusRect(row).contains(pos);
+                    activatePickerRow(idx, plus);
+                });
+        connect(pickerList_, &QAbstractItemView::entered, this,
+                [this](const QModelIndex &idx) {
+                    pickerList_->setCurrentIndex(idx);
+                    pickerList_->viewport()->update();
+                });
+        connect(pickerList_, &QWidget::customContextMenuRequested,
+                this, [this](const QPoint &pos) {
+                    QModelIndex idx = pickerList_->indexAt(pos);
+                    if (!idx.isValid() ||
+                        idx.data(kPickerKindRole).toString() != "chat")
+                        return;
+                    const ChatInfo *chat = findChat(
+                        idx.data(kPickerHostRole).toString(),
+                        idx.data(kPickerSessionRole).toString());
+                    if (chat)
+                        showSessionContextMenu(
+                            *chat,
+                            pickerList_->viewport()->mapToGlobal(pos));
+                });
+        connect(frame, &QObject::destroyed, this, [this, frame] {
+            if (picker_ != frame) return;
+            picker_ = nullptr;
+            pickerEdit_ = nullptr;
+            pickerList_ = nullptr;
+            pickerModel_ = nullptr;
+            pickerFooter_ = nullptr;
+            QTimer::singleShot(0, this, [this] {
+                if (picker_ || overlay_ ||
+                    QApplication::activeModalWidget())
+                    return;
+                QWidget *focus = QApplication::focusWidget();
+                if ((!focus || focus == this) && focusedPane())
+                    focusedPane()->term->setFocus();
+            });
+        });
+        refreshPicker();
+        int width = qBound(340, 430, qMax(340, this->width() - 24));
+        frame->resize(width, pickerHeight());
+        QPoint anchor = plusButton_
+            ? plusButton_->mapToGlobal(
+                  QPoint(plusButton_->width(), plusButton_->height()))
+            : mapToGlobal(QPoint(this->width(), 38));
+        int x = qMax(0, anchor.x() - width);
+        frame->move(x, anchor.y());
+        frame->show();
+        pickerEdit_->setFocus();
+    }
+    void closePicker(bool restoreFocus) {
+        if (!picker_) return;
+        QFrame *frame = picker_;
+        picker_ = nullptr;
+        pickerEdit_ = nullptr;
+        pickerList_ = nullptr;
+        pickerModel_ = nullptr;
+        pickerFooter_ = nullptr;
+        frame->close();
+        if (restoreFocus && focusedPane() &&
+            !QApplication::activeModalWidget())
+            focusedPane()->term->setFocus();
+    }
+    int pickerHeight() {
+        int rows = 0;
+        if (pickerModel_)
+            for (int r = 0; r < pickerModel_->rowCount(); ++r)
+                rows += pickerModel_->item(r)
+                                ->data(kPickerKindRole)
+                                .toString() == "node"
+                            ? 32
+                            : 34;
+        int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
+        int footer =
+            pickerFooter_ ? pickerFooter_->sizeHint().height() : 24;
+        int maxH = qMax(200, height() - 70);
+        return qMin(edit + rows + footer + 2, maxH);
+    }
+    void refreshPicker() {
+        if (!pickerModel_ || !pickerList_) return;
+        QString query = pickerEdit_ ? pickerEdit_->text().trimmed()
+                                    : QString();
+        // Preserve selection across rebuilds (status ticks).
+        QString selKey;
+        QModelIndex cur = pickerList_->currentIndex();
+        if (cur.isValid())
+            selKey = cur.data(kPickerKindRole).toString() + "|" +
+                     cur.data(kPickerHostRole).toString() + "|" +
+                     cur.data(kPickerSessionRole).toString();
+        pickerModel_->clear();
+        auto matches = [&query](const QString &hay) {
+            return query.isEmpty() ||
+                   hay.contains(query, Qt::CaseInsensitive);
+        };
+        int sessionCount = 0;
+        for (const QJsonObject &host : orderedHosts()) {
+            QString id = host["id"].toString();
+            QString name = host["name"].toString();
+            bool self = hostIsSelf(host);
+            bool online = host["online"].toBool() || self;
+            QVector<ChatInfo> sessions = sessionsOf(id);
+            QVector<ChatInfo> shown;
+            bool nodeMatches = matches(name);
+            for (const ChatInfo &chat : sessions)
+                if (nodeMatches ||
+                    matches(chat.title + " " + chat.project + " " +
+                            chat.cwd + " " + chat.runtime + " " + name))
+                    shown.append(chat);
+            if (!query.isEmpty() && shown.isEmpty() && !nodeMatches)
+                continue;
+            QString route = routeShortLabel(hostRoutes_.value(id));
+            if (route.isEmpty())
+                route = !online ? QStringLiteral("离线")
+                        : self  ? QStringLiteral("本机")
+                        : !pairedIds_.contains(id)
+                            ? QStringLiteral("未配对")
+                            : QStringLiteral("在线");
+            auto *nodeRow = new QStandardItem(name);
+            nodeRow->setData("node", kPickerKindRole);
+            nodeRow->setData(id, kPickerHostRole);
+            nodeRow->setData(online, kPickerPlusRole);
+            nodeRow->setData(route, kPickerRouteRole);
+            nodeRow->setData(online, kPickerOnlineRole);
+            QString tip = routeTooltip(hostRoutes_.value(id),
+                                       hostRouteEndpoints_.value(id));
+            if (!tip.isEmpty()) nodeRow->setToolTip(tip);
+            nodeRow->setEditable(false);
+            pickerModel_->appendRow(nodeRow);
+            for (const ChatInfo &chat : shown) {
+                ++sessionCount;
+                bool open = paneFor(chat.host, chat.session) != nullptr;
+                auto *row = new QStandardItem(
+                    QIcon(tintedPixmap(
+                        chat.isShell() ? "terminal.svg" : "bot.svg",
+                        statusColor(chat.status, chat.unread, flashOn_))),
+                    chat.title);
+                row->setData("chat", kPickerKindRole);
+                row->setData(chat.host, kPickerHostRole);
+                row->setData(chat.session, kPickerSessionRole);
+                row->setData(open, kPickerOpenRole);
+                QStringList tipParts{name,
+                                     statusLabel(chat.status,
+                                                 chat.unread)};
+                if (!chat.project.isEmpty()) tipParts << chat.project;
+                if (!chat.cwd.isEmpty()) tipParts << chat.cwd;
+                row->setToolTip(tipParts.join(" · "));
+                row->setEditable(false);
+                pickerModel_->appendRow(row);
+            }
+        }
+        if (pickerModel_->rowCount() == 0) {
+            auto *row = new QStandardItem(
+                query.isEmpty() ? "暂无节点（列表尚未到达）"
+                                : "无匹配会话");
+            row->setData("empty", kPickerKindRole);
+            row->setEnabled(false);
+            row->setEditable(false);
+            pickerModel_->appendRow(row);
+        }
+        // Restore selection, else first session row, else first row.
+        int select = -1, firstChat = -1;
+        for (int r = 0; r < pickerModel_->rowCount(); ++r) {
+            QStandardItem *item = pickerModel_->item(r);
+            QString key = item->data(kPickerKindRole).toString() + "|" +
+                          item->data(kPickerHostRole).toString() + "|" +
+                          item->data(kPickerSessionRole).toString();
+            if (!selKey.isEmpty() && key == selKey) select = r;
+            if (firstChat < 0 &&
+                item->data(kPickerKindRole).toString() == "chat")
+                firstChat = r;
+        }
+        if (select < 0) select = firstChat >= 0 ? firstChat : 0;
+        pickerList_->setCurrentIndex(pickerModel_->index(select, 0));
+        if (picker_ && picker_->isVisible())
+            picker_->resize(picker_->width(), pickerHeight());
+    }
+    bool handlePickerKey(QKeyEvent *key) {
+        if (!picker_ || !pickerList_ || !pickerModel_) return false;
+        if (pickerComposing_) return false; // IME owns keys
+        int count = pickerModel_->rowCount();
+        auto move = [this, count](int delta) {
+            if (count <= 0) return;
+            int cur = pickerList_->currentIndex().row();
+            int next = cur < 0 ? 0 : (cur + delta) % count;
+            if (next < 0) next += count;
+            QModelIndex idx = pickerModel_->index(next, 0);
+            pickerList_->setCurrentIndex(idx);
+            pickerList_->scrollTo(idx);
+        };
+        bool ctrl = key->modifiers() & Qt::ControlModifier;
+        switch (key->key()) {
+        case Qt::Key_Escape: closePicker(true); return true;
+        case Qt::Key_Return:
+        case Qt::Key_Enter: {
+            QModelIndex idx = pickerList_->currentIndex();
+            bool plus = idx.data(kPickerKindRole).toString() == "node" &&
+                        idx.data(kPickerPlusRole).toBool();
+            activatePickerRow(idx, plus);
+            return true;
+        }
+        case Qt::Key_Down: move(1); return true;
+        case Qt::Key_Up: move(-1); return true;
+        case Qt::Key_N:
+            if (ctrl) { move(1); return true; }
+            return false;
+        case Qt::Key_P:
+            if (ctrl && !(key->modifiers() & Qt::ShiftModifier)) {
+                move(-1);
+                return true;
+            }
+            return false;
+        default: return false;
+        }
+    }
+    void activatePickerRow(const QModelIndex &idx, bool plusClicked) {
+        if (!idx.isValid()) return;
+        QString kind = idx.data(kPickerKindRole).toString();
+        QString host = idx.data(kPickerHostRole).toString();
+        if (kind == "chat") {
+            const ChatInfo *chat = findChat(
+                host, idx.data(kPickerSessionRole).toString());
+            if (!chat) return;
+            ChatInfo copy = *chat;
+            closePicker(false);
+            QTimer::singleShot(0, this,
+                               [this, copy] { openChat(copy); });
+        } else if (kind == "node") {
+            if (plusClicked && idx.data(kPickerPlusRole).toBool()) {
+                QRect row = pickerList_->visualRect(idx);
+                QPoint topRight = pickerList_->viewport()->mapToGlobal(
+                    QPoint(row.left(), row.top()));
+                showNewPopup(host, topRight);
+            } else if (host != selfId_ &&
+                       hostStates_.value(host) != "connected") {
+                ensureConnected(host); // connect / PIN pairing
+            }
         }
     }
 
-    // + popup: left edge aligned with sidebar right border, top at
-    // clicked node row, floating over center; + stays visible.
+    // New-session menu for one node, flown out to the left of the
+    // picker at the node row. Built-ins + Settings-defined custom
+    // agents/terminals listed directly.
     void showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
-        auto *popup = new QFrame(this, Qt::Popup);
-        popup->setObjectName("newPopup");
-        popup->setAttribute(Qt::WA_DeleteOnClose);
-        auto *layout = new QVBoxLayout(popup);
-        layout->setContentsMargins(0, 6, 0, 6);
-        layout->setSpacing(0);
-        layout->addWidget(new QLabel(
-            "在 " + hostNames_.value(host) + " 上新建 Agent", popup));
-        auto addItem = [this, popup, layout, host](const QString &text,
-                                                   const char *icon,
-                                                   std::function<void()> fn) {
-            auto *btn = new QPushButton(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a)),
-                                        text, popup);
-            btn->setObjectName("popupItem");
-            connect(btn, &QPushButton::clicked, popup, [popup, fn] {
-                popup->close();
-                fn();
-            });
-            layout->addWidget(btn);
+        QMenu menu(picker_ ? static_cast<QWidget *>(picker_)
+                           : static_cast<QWidget *>(this));
+        menu.setObjectName("newPopup");
+        QAction *header = menu.addAction(
+            "在 " + hostNames_.value(host) + " 新建");
+        header->setEnabled(false);
+        auto addItem = [this, &menu, host](const QString &text,
+                                           const char *icon,
+                                           std::function<void()> fn) {
+            menu.addAction(
+                QIcon(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a))),
+                text, this, [this, fn] {
+                    closePicker(false);
+                    fn();
+                });
         };
         addItem("pi", "bot.svg", [this, host] { createAgent(host, "pi", {}); });
         addItem("Codex", "bot.svg", [this, host] { createAgent(host, "codex", {}); });
@@ -3460,11 +3061,7 @@ private:
         for (const auto &a : loadCustomAgents())
             addItem(a.name + "（自定义）", "bot.svg",
                     [this, host, a] { createCustomAgent(host, a); });
-        auto *sep = new QFrame(popup);
-        sep->setFrameShape(QFrame::HLine);
-        sep->setStyleSheet("color:#e6e8ee;");
-        layout->addWidget(sep);
-        layout->addWidget(new QLabel("新建终端", popup));
+        menu.addSeparator();
         addItem("PowerShell", "terminal.svg",
                 [this, host] { createTerminal(host, ""); });
         addItem("cmd", "terminal.svg",
@@ -3474,13 +3071,9 @@ private:
             addItem(t.name + "（自定义）", "terminal.svg",
                     [this, host, command] { createTerminal(host, command); });
         }
-        popup->setFixedWidth(220);
-        popup->adjustSize();
-        // Align left edge to sidebar right border (global), top to
-        // the clicked node row.
-        QPoint sidebarRight = tree_->mapToGlobal(QPoint(tree_->width(), 0));
-        popup->move(sidebarRight.x(), rowGlobalTop.y() - 4);
-        popup->show();
+        QSize hint = menu.sizeHint();
+        menu.exec(QPoint(qMax(0, rowGlobalTop.x() - hint.width()),
+                         rowGlobalTop.y()));
     }
 
     bool ensureConnected(const QString &host) {
@@ -3566,20 +3159,6 @@ private:
         return nullptr;
     }
 
-    void onItemClicked(const QModelIndex &idx) {
-        QString host = idx.data(SidebarModel::NodeIdRole).toString();
-        QString kind = idx.data(SidebarModel::KindRole).toString();
-        if (kind == "node") {
-            if (host != selfId_ && hostOnline_.value(host) &&
-                hostStates_.value(host) != "connected")
-                ensureConnected(host);
-            return;
-        }
-        if (kind != "chat") return;
-        const ChatInfo *chat = findChat(host, idx.data(SidebarModel::SessionRole).toString());
-        if (chat) openChat(*chat);
-    }
-
     // ---- session tabs & split view ----
     // Each tab holds one pane, or two in a splitter. All panes stay
     // attached (background tabs keep receiving output); closing a
@@ -3592,8 +3171,8 @@ private:
     // are dispatched in handleShortcut above.
     // ---- command palette, host switcher, reserved shortcuts ----
     // Ctrl+Shift+P: fuzzy palette over every session (all nodes)
-    // plus actions. Ctrl+Shift+H: host switcher in sidebar node
-    // order （本机 -> 在线已配对 -> 在线未配对 -> 离线）. Ctrl+1..9
+    // plus actions. Ctrl+Shift+H: host switcher in node order
+    // （本机 -> 在线已配对 -> 在线未配对 -> 离线）. Ctrl+1..9
     // jumps to the tab with that 1-based index.
     //
     // Reserved keys are dispatched here from the application
@@ -3601,11 +3180,12 @@ private:
     // terminal cannot swallow them; every non-reserved key
     // (plain Ctrl+letter included: Ctrl+C/D/L/P, Ctrl+[, ...)
     // passes through untouched and reaches the terminal encoder.
-    // Reserved set: Ctrl+Shift+P/H, Ctrl+B, Ctrl+Shift+B, Ctrl+,,
-    // Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+W, Ctrl+Shift+W,
-    // Ctrl+Shift+\ / - / [ / ], Ctrl+F, Ctrl+1..9. In an editable
-    // text field only the global ones (palette/host/panels/
-    // settings) fire, so Ctrl+W in the find bar still edits text;
+    // Reserved set: Ctrl+Shift+P/H, Ctrl+,, Ctrl+Tab /
+    // Ctrl+Shift+Tab, Ctrl+W, Ctrl+Shift+W, Ctrl+Shift+\ / - /
+    // [ / ], Ctrl+F, Ctrl+1..9. (Ctrl+B is NOT reserved: it
+    // reaches the terminal, e.g. tmux prefix.) In an editable
+    // text field only the global ones (palette/host/settings)
+    // fire, so Ctrl+W in the find bar still edits text;
     // a modal dialog (Settings, PIN, ...) disables them all.
     // The full list is documented in Settings -> 关于.
     QVector<QJsonObject> orderedHosts() {
@@ -3627,13 +3207,11 @@ private:
         return host["self"].toBool() ||
                host["id"].toString() == selfId_;
     }
-    // Sessions of one node in sidebar order: overall status
+    // Sessions of one node in picker order: overall status
     // priority (needsYou/unread, working/starting, idle, error,
     // stopped last), agents before terminals and title only as
     // tie-breaks inside one status group, so refreshes don't
-    // reshuffle rows whose status didn't change. The sidebar
-    // model diffs incrementally (moveRows), preserving expansion,
-    // selection and scroll.
+    // reshuffle rows whose status didn't change.
     QVector<ChatInfo> sessionsOf(const QString &host) {
         QVector<ChatInfo> chats = chatsByHost_.value(host);
         std::stable_sort(chats.begin(), chats.end(),
@@ -3665,8 +3243,6 @@ private:
         ShortcutNone = 0,
         ShortcutPalette,
         ShortcutHost,
-        ShortcutToggleLeft,
-        ShortcutToggleRight,
         ShortcutSettings,
         ShortcutNextTab,
         ShortcutPrevTab,
@@ -3689,8 +3265,6 @@ private:
         switch (key->key()) {
         case Qt::Key_P: return shift ? ShortcutPalette : ShortcutNone;
         case Qt::Key_H: return shift ? ShortcutHost : ShortcutNone;
-        case Qt::Key_B:
-            return shift ? ShortcutToggleRight : ShortcutToggleLeft;
         case Qt::Key_Comma: return shift ? ShortcutNone : ShortcutSettings;
         case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
         case Qt::Key_Backtab: return ShortcutPrevTab;
@@ -3735,23 +3309,15 @@ private:
                                                       : "host");
             return true;
         }
-        if (overlay_) return false; // keys belong to the overlay input
+        if (overlay_ || picker_) return false; // keys belong to inputs
         if (QApplication::activeModalWidget() || !isVisible())
             return false;
-        bool global = shortcut == ShortcutToggleLeft ||
-                      shortcut == ShortcutToggleRight ||
-                      shortcut == ShortcutSettings;
+        bool global = shortcut == ShortcutSettings;
         if (!global && focusInEditableText()) return false;
         // Reserved keys never reach the terminal, press or release
         // (the release would otherwise hit the Kitty encoder).
         if (key->type() == QEvent::KeyRelease) return true;
         switch (shortcut) {
-        case ShortcutToggleLeft:
-            if (toggleLeft_) toggleLeft_->toggle();
-            break;
-        case ShortcutToggleRight:
-            if (toggleRight_) toggleRight_->toggle();
-            break;
         case ShortcutSettings:
             if (!key->isAutoRepeat()) openSettings();
             break;
@@ -3803,6 +3369,7 @@ private:
     // type to fuzzy-filter, arrows/Ctrl+N/P move, Enter runs,
     // Esc closes, click-outside closes (Qt::Popup).
     void showOverlay(const QString &kind) {
+        if (picker_) closePicker(false);
         QWidget *returnFocus = overlay_ ? overlayReturnFocus_
                                         : QApplication::focusWidget();
         if (overlay_) closeOverlay(false);
@@ -4093,51 +3660,27 @@ private:
         return items;
     }
 
-    // Enter in the host switcher: expand the node in the sidebar
-    // and focus its active/open session, else the session most
-    // needing attention (palette_logic::pickSessionIndex). The
-    // sidebar is only forced open when there is no session to
-    // focus (offline / unpaired / empty / this machine), so
-    // switching works with the sidebar hidden.
+    // Enter in the host switcher: focus the node's active/open
+    // session, else the session most needing attention
+    // (palette_logic::pickSessionIndex). Offline / unpaired /
+    // empty nodes toast (and start connect/PIN where applicable).
     void selectNode(const QString &host) {
-        QModelIndex nodeIdx = sidebarModel_->indexForNode(host);
-        if (nodeIdx.isValid()) tree_->expand(nodeIdx);
-        auto revealSidebar = [this] {
-            if (!tree_->isHidden()) return;
-            if (toggleLeft_ && !toggleLeft_->isChecked())
-                toggleLeft_->setChecked(true);
-            else
-                setPanelVisible(tree_, true);
-        };
-        auto selectRow = [this](const QModelIndex &idx) {
-            if (!idx.isValid()) return;
-            tree_->setCurrentIndex(idx);
-            if (!tree_->isHidden()) tree_->scrollTo(idx);
-        };
         QString name = hostNames_.value(host);
         if (host == selfId_) {
-            revealSidebar();
-            selectRow(nodeIdx);
             showToast("本机不作为主机，无会话列表");
             return;
         }
         if (!hostOnline_.value(host)) {
-            revealSidebar();
-            selectRow(nodeIdx);
             showToast("节点离线：" + name);
             return;
         }
         if (hostStates_.value(host) != "connected") {
-            revealSidebar();
-            selectRow(nodeIdx);
             ensureConnected(host); // connect / PIN pairing flow
             return;
         }
         QVector<ChatInfo> sessions = sessionsOf(host);
         if (sessions.isEmpty()) {
-            revealSidebar();
-            selectRow(nodeIdx);
-            showToast(name + " 暂无会话，可用节点行 + 新建");
+            showToast(name + " 暂无会话，可在 + 选择器节点行新建");
             return;
         }
         SessionPane *pane = nullptr;
@@ -4151,8 +3694,6 @@ private:
             }
         if (pane) {
             focusPane(pane, true);
-            selectRow(sidebarModel_->indexForSession(host,
-                                                     pane->session));
             return;
         }
         std::vector<palette_logic::SessionState> states;
@@ -4161,13 +3702,11 @@ private:
         int pick = palette_logic::pickSessionIndex(states);
         if (pick < 0) pick = 0;
         openChat(sessions[pick]);
-        selectRow(sidebarModel_->indexForSession(
-            host, sessions[pick].session));
     }
 
     QVector<PaletteItem> buildPaletteItems() {
         QVector<PaletteItem> items;
-        // Sessions first (all nodes, sidebar order), then actions.
+        // Sessions first (all nodes, picker order), then actions.
         for (const QJsonObject &host : orderedHosts()) {
             QString hostId = host["id"].toString();
             QString hostName = host["name"].toString();
@@ -4309,16 +3848,9 @@ private:
                     }
                 });
         }
-        add(tree_->isHidden() ? "显示左栏" : "隐藏左栏",
-            "操作 · 节点与会话列表", "Ctrl+B",
-            runnerIcon("panel-left-open.svg"),
-            "toggle left panel sidebar 左栏",
-            [this] { if (toggleLeft_) toggleLeft_->toggle(); });
-        add(rightPanel_->isHidden() ? "显示右栏" : "隐藏右栏",
-            "操作 · Files / Changes", "Ctrl+Shift+B",
-            runnerIcon("panel-right-open.svg"),
-            "toggle right panel 右栏",
-            [this] { if (toggleRight_) toggleRight_->toggle(); });
+        add("打开会话…", "操作 · 节点与会话选择器", "",
+            runnerIcon("plus.svg"), "open session picker 打开会话",
+            [this] { showPicker(); });
         add("打开设置", "操作", "Ctrl+,", runnerIcon("settings.svg"),
             "settings preferences 设置", [this] { openSettings(); });
         add("查看快捷键一览", "操作 · 设置 → 关于", "",
@@ -4480,30 +4012,12 @@ private:
     void refreshTab(int index) {
         if (index < 0 || index >= tabPages_.size()) return;
         TabPage *tab = tabPages_[index];
-        if (tab->panes.isEmpty()) return;
-        QStringList titles;
-        QStringList tips;
-        SessionPane *worst = tab->panes.first();
         for (auto *pane : tab->panes) {
-            titles.append(pane->title);
-            QString hostName = hostNames_.value(pane->host);
-            tips.append((hostName.isEmpty() ? QString() : hostName + " · ") +
-                        pane->title + "（" + pane->status + "）");
-            if (tabs_logic::statusPriority(pane->status.toStdString(),
-                                           pane->unread) >
-                tabs_logic::statusPriority(worst->status.toStdString(),
-                                           worst->unread))
-                worst = pane;
             pane->refreshHeader(flashOn_);
             pane->setVisualState(tab->panes.size() == 2,
                                  tab->panes.indexOf(pane) == tab->focused);
         }
-        tabs_->setTabText(index, titles.join(" | "));
-        tabs_->setTabToolTip(index, tips.join("\n"));
-        tabs_->setTabIcon(index,
-            QIcon(tintedPixmap(worst->isShell ? "terminal.svg" : "bot.svg",
-                               statusColor(worst->status, worst->unread,
-                                           flashOn_))));
+        refreshTitleTabs();
     }
     void refreshAllTabs() {
         for (int i = 0; i < tabPages_.size(); ++i) refreshTab(i);
@@ -4521,8 +4035,8 @@ private:
         return tab;
     }
 
-    // Make `pane` the focused pane of its tab (activating the tab),
-    // and sync current session / right panel / title / sidebar.
+    // Make `pane` the focused pane of its tab (activating the tab)
+    // and sync current session + titlebar tab state.
     void focusPane(SessionPane *pane, bool grabFocus) {
         int index = tabIndexOfPane(pane);
         if (index < 0) return;
@@ -4537,12 +4051,6 @@ private:
         currentHost_ = pane->host;
         currentSession_ = pane->session;
         refreshTab(index);
-        updateRightPanel();
-        updateTitleContext();
-        QModelIndex idx = sidebarModel_->indexForSession(pane->host,
-                                                         pane->session);
-        if (idx.isValid() && tree_->currentIndex() != idx)
-            tree_->setCurrentIndex(idx);
         // Visible panes may have resized while hidden: re-send
         // their viewports once layout settles.
         QTimer::singleShot(0, this, [this, index] {
@@ -4584,7 +4092,7 @@ private:
         focusPane(tab->panes[next], true);
     }
 
-    // Sidebar / tray / notification entry: open a tab for the
+    // Picker / tray / notification entry: open a tab for the
     // session, or focus its existing pane.
     void openChat(const ChatInfo &chat) {
         if (!pendingShellCommand_.isEmpty())
@@ -4596,7 +4104,7 @@ private:
                 attachPane(pane);
             focusPane(pane, true);
             if (chat.status == "stopped")
-                showToast("会话已停止，可在右侧 Changes 恢复");
+                showToast("会话已停止，右键标签可恢复");
             return;
         }
         if (int(tabPages_.size()) >= tabs_logic::kMaxTabs) {
@@ -4610,9 +4118,9 @@ private:
         pane->isShell = chat.isShell();
         addTab(pane);
         if (chat.status == "stopped") {
-            pane->showPlaceholder("会话已停止，可在右侧 Changes 恢复。");
+            pane->showPlaceholder("会话已停止，右键标签可恢复。");
             focusPane(pane, true);
-            showToast("会话已停止，可在右侧 Changes 恢复");
+            showToast("会话已停止，右键标签可恢复");
             return;
         }
         attachPane(pane);
@@ -4642,7 +4150,7 @@ private:
         pane->isShell = chat.isShell();
         insertPaneIntoSplit(tab, pane, orientation);
         if (chat.status == "stopped")
-            pane->showPlaceholder("会话已停止，可在右侧 Changes 恢复。");
+            pane->showPlaceholder("会话已停止，右键标签可恢复。");
         else
             attachPane(pane);
         focusPane(pane, true);
@@ -4655,7 +4163,7 @@ private:
             detachPane(victim);
             tab->panes.removeOne(victim);
             victim->deleteLater();
-            showToast("已替换未聚焦分屏（原会话仍在运行，可从侧栏重开）");
+            showToast("已替换未聚焦分屏（原会话仍在运行，可从 + 选择器重开）");
         }
         tab->orientation = orientation;
         tab->panes.append(pane);
@@ -4689,8 +4197,7 @@ private:
                 currentHost_.clear();
                 currentSession_.clear();
                 centerStack_->setCurrentIndex(0);
-                updateRightPanel();
-                updateTitleContext();
+                refreshTitleTabs();
             } else if (wasActive && neighbor >= 0) {
                 // removeTab may already have switched; focusPane
                 // re-syncs current session either way.
@@ -4708,6 +4215,7 @@ private:
             if (wasActive)
                 focusPane(tab->panes[tab->focused], hadFocus);
         }
+        refreshTitleTabs();
         saveLayout();
     }
 
@@ -4736,7 +4244,7 @@ private:
     // in other tabs are moved into the split.
     void splitCurrentWithChooser(Qt::Orientation orientation) {
         if (!activeTab()) {
-            showToast("先从左侧打开一个会话，再分屏");
+            showToast("先打开一个会话，再分屏");
             return;
         }
         QMenu menu(this);
@@ -4772,25 +4280,59 @@ private:
             }
         }
         if (!any) {
-            QAction *none = menu.addAction("无其他会话（先在侧栏新建）");
+            QAction *none = menu.addAction("无其他会话（先在 + 选择器新建）");
             none->setEnabled(false);
         }
-        QPoint pos = tabs_->tabBar()->mapToGlobal(
-            QPoint(qMax(0, tabs_->tabBar()->width() - 220),
-                   tabs_->tabBar()->height()));
+        QPoint pos = mapToGlobal(QPoint(qMax(0, width() - 260), 38));
         menu.exec(pos);
     }
 
-    void onTabContextMenu(const QPoint &pos) {
-        int index = tabs_->tabBar()->tabAt(pos);
+    void onTabContextMenu(int index, const QPoint &global) {
         if (index < 0 || index >= tabPages_.size()) return;
         tabs_->setCurrentIndex(index);
         QMenu menu(this);
+        TabPage *tab = tabPages_[index];
+        SessionPane *pane = tab->panes.value(
+            qBound(0, tab->focused, int(tab->panes.size()) - 1));
+        const ChatInfo *found =
+            pane ? findChat(pane->host, pane->session) : nullptr;
+        if (found) {
+            ChatInfo chat = *found;
+            if (chat.status == "stopped")
+                menu.addAction(runnerIcon("play.svg"), "恢复会话",
+                               this, [this, chat] {
+                    sendCommand({{"cmd", "resumeSession"},
+                                 {"host", chat.host},
+                                 {"session", chat.session},
+                                 {"cols", newSessionCols()},
+                                 {"rows", newSessionRows()}});
+                });
+            menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
+                           [this, chat] {
+                bool ok = false;
+                QString name = framelessInput(this, "重命名", "新名称：",
+                                              chat.title, &ok);
+                if (ok && !name.trimmed().isEmpty())
+                    sendCommand({{"cmd", "renameChat"},
+                                 {"host", chat.host},
+                                 {"tab", chat.tab},
+                                 {"name", name.trimmed()}});
+            });
+            menu.addAction("删除（归档）…", this, [this, chat] {
+                if (framelessMessage(this, "删除",
+                        "归档「" + chat.title + "」？",
+                        {"归档", "取消"}) == 0)
+                    sendCommand({{"cmd", "deleteChat"},
+                                 {"host", chat.host},
+                                 {"tab", chat.tab}});
+            });
+            menu.addSeparator();
+        }
         menu.addAction("向右分屏…", this,
                        [this] { splitCurrentWithChooser(Qt::Horizontal); });
         menu.addAction("向下分屏…", this,
                        [this] { splitCurrentWithChooser(Qt::Vertical); });
-        if (tabPages_[index]->panes.size() == 2)
+        if (tab->panes.size() == 2)
             menu.addAction("取消分屏（保留聚焦分屏）", this,
                            [this, index] { unsplitTab(index); });
         menu.addSeparator();
@@ -4801,7 +4343,7 @@ private:
                 for (int i = int(tabPages_.size()) - 1; i >= 0; --i)
                     if (i != index) closeTab(i);
             });
-        menu.exec(tabs_->tabBar()->mapToGlobal(pos));
+        menu.exec(global);
     }
 
     // Overview is authoritative for a host: update its panes'
@@ -4934,57 +4476,49 @@ private:
                          {"name", hostNames_.value(host)}, {"pin", pin.trimmed()}});
     }
 
-    void onContextMenu(const QPoint &pos) {
-        QModelIndex idx = tree_->indexAt(pos);
-        if (!idx.isValid()) return;
-        QString host = idx.data(SidebarModel::NodeIdRole).toString();
-        QString kind = idx.data(SidebarModel::KindRole).toString();
+    void showSessionContextMenu(const ChatInfo &chat,
+                                const QPoint &global) {
         QMenu menu(this);
-        if (kind == "node") {
-            if (host == selfId_ || hostOnline_.value(host))
-            menu.addAction("新建会话…", this, [this, host, pos] {
-                showNewPopup(host, tree_->viewport()->mapToGlobal(pos));
+        menu.addAction("打开", this, [this, chat] {
+            closePicker(false);
+            openChat(chat);
+        });
+        menu.addAction(runnerIcon("split-right.svg"),
+                       "在右侧分屏打开", this, [this, chat] {
+                           closePicker(false);
+                           openInSplit(chat, Qt::Horizontal);
+                       });
+        menu.addAction(runnerIcon("split-down.svg"),
+                       "在下方分屏打开", this, [this, chat] {
+                           closePicker(false);
+                           openInSplit(chat, Qt::Vertical);
+                       });
+        if (chat.status == "stopped")
+            menu.addAction(runnerIcon("play.svg"), "恢复会话", this,
+                           [this, chat] {
+                sendCommand({{"cmd", "resumeSession"},
+                             {"host", chat.host},
+                             {"session", chat.session},
+                             {"cols", newSessionCols()},
+                             {"rows", newSessionRows()}});
             });
-            if (host != selfId_)
-                menu.addAction("连接/配对", this, [this, host] {
-                    ensureConnected(host);
-                });
-        } else if (kind == "chat") {
-            const ChatInfo *found = findChat(host, idx.data(SidebarModel::SessionRole).toString());
-            if (!found) return;
-            ChatInfo chat = *found;
-            menu.addAction("打开", this, [this, chat] { openChat(chat); });
-            menu.addAction(runnerIcon("split-right.svg"),
-                           "在右侧分屏打开", this, [this, chat] {
-                               openInSplit(chat, Qt::Horizontal);
-                           });
-            menu.addAction(runnerIcon("split-down.svg"),
-                           "在下方分屏打开", this, [this, chat] {
-                               openInSplit(chat, Qt::Vertical);
-                           });
-            if (chat.status == "stopped")
-                menu.addAction(runnerIcon("play.svg"), "恢复会话", this, [this, chat] {
-                    sendCommand({{"cmd", "resumeSession"}, {"host", chat.host},
-                                 {"session", chat.session},
-                                 {"cols", newSessionCols()}, {"rows", newSessionRows()}});
-                });
-            menu.addAction(runnerIcon("pencil.svg"), "重命名…", this, [this, chat] {
-                bool ok = false;
-                QString name = framelessInput(this, "重命名", "新名称：", chat.title, &ok);
-                if (ok && !name.trimmed().isEmpty())
-                    sendCommand({{"cmd", "renameChat"}, {"host", chat.host},
-                                 {"tab", chat.tab}, {"name", name.trimmed()}});
-            });
-            menu.addAction("删除（归档）…", this, [this, chat] {
-                if (framelessMessage(this, "删除",
-                        "归档「" + chat.title + "」？", {"归档", "取消"}) == 0)
-                    sendCommand({{"cmd", "deleteChat"}, {"host", chat.host},
-                                 {"tab", chat.tab}});
-            });
-        } else {
-            return;
-        }
-        menu.exec(tree_->viewport()->mapToGlobal(pos));
+        menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
+                       [this, chat] {
+            bool ok = false;
+            QString name = framelessInput(this, "重命名", "新名称：",
+                                          chat.title, &ok);
+            if (ok && !name.trimmed().isEmpty())
+                sendCommand({{"cmd", "renameChat"}, {"host", chat.host},
+                             {"tab", chat.tab},
+                             {"name", name.trimmed()}});
+        });
+        menu.addAction("删除（归档）…", this, [this, chat] {
+            if (framelessMessage(this, "删除",
+                    "归档「" + chat.title + "」？", {"归档", "取消"}) == 0)
+                sendCommand({{"cmd", "deleteChat"}, {"host", chat.host},
+                             {"tab", chat.tab}});
+        });
+        menu.exec(global);
     }
 };
 
