@@ -62,7 +62,7 @@ struct SidebarNode {
     // Current connection route: "lan" | "tailscale" | "relay" | ""
     // (not connected), plus the direct endpoint when direct.
     QString route, routeEndpoint;
-    QVector<ChatInfo> sessions; // agents first, then terminals
+    QVector<ChatInfo> sessions; // status priority order (see sessionsOf)
     bool sameHeader(const SidebarNode &o) const {
         return id == o.id && name == o.name && online == o.online &&
                isSelf == o.isSelf && paired == o.paired &&

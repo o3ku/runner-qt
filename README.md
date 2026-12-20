@@ -228,7 +228,7 @@ tarball).
 ## UI (confirmed design, 2026-12-16)
 
 - Left: nodes sorted local → online → offline; sessions flat under
-  node (agents first, then terminals, icon distinguishes), two-line
+  node (status priority: needsYou/unread, working/starting, idle, error/stopped last; icon distinguishes agent/terminal), two-line
   rows (name / project · path), status by icon color (iOS scheme).
   Node row `+` opens a new-session popup aligned to the sidebar's
   right border: pi / Codex / Claude Code + custom agents,

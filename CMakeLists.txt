@@ -78,6 +78,11 @@ add_executable(update-logic-test tests/update_logic_test.cpp)
 target_include_directories(update-logic-test PRIVATE app)
 add_test(NAME update-logic COMMAND update-logic-test)
 
+# Pure-logic test for sidebar session status ordering (no Qt needed).
+add_executable(session-sort-logic-test tests/session_sort_logic_test.cpp)
+target_include_directories(session-sort-logic-test PRIVATE app)
+add_test(NAME session-sort-logic COMMAND session-sort-logic-test)
+
 # Pure-logic test for notification transition detection (no Qt needed).
 add_executable(notify-logic-test tests/notify_logic_test.cpp)
 target_include_directories(notify-logic-test PRIVATE app)

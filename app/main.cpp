@@ -88,6 +88,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "changes_logic.h"
 #include "notify_logic.h"
 #include "palette_logic.h"
+#include "session_sort_logic.h"
 #include "panel_layout.h"
 #include "tabs_logic.h"
 #include "terminal.h"
@@ -3402,7 +3403,7 @@ private:
 
     // ---- left sidebar (model/view, incremental sync) ----
     // Nodes: local, online+paired, online unpaired, offline
-    // (stable). Sessions flat under node, agents then terminals.
+    // (stable). Sessions flat under node, status priority order.
     // The model diffs; no full rebuild on refresh/status ticks.
     void syncSidebar() {
         QVector<SidebarNode> nodes;
@@ -3626,11 +3627,28 @@ private:
         return host["self"].toBool() ||
                host["id"].toString() == selfId_;
     }
-    // Sessions of one node, agents before terminals (sidebar order).
+    // Sessions of one node in sidebar order: overall status
+    // priority (needsYou/unread, working/starting, idle, error,
+    // stopped last), agents before terminals and title only as
+    // tie-breaks inside one status group, so refreshes don't
+    // reshuffle rows whose status didn't change. The sidebar
+    // model diffs incrementally (moveRows), preserving expansion,
+    // selection and scroll.
     QVector<ChatInfo> sessionsOf(const QString &host) {
         QVector<ChatInfo> chats = chatsByHost_.value(host);
-        std::stable_partition(chats.begin(), chats.end(),
-                              [](const ChatInfo &c) { return !c.isShell(); });
+        std::stable_sort(chats.begin(), chats.end(),
+                         [](const ChatInfo &a, const ChatInfo &b) {
+            int ra = session_sort_logic::statusRank(
+                a.status.toStdString(), a.unread);
+            int rb = session_sort_logic::statusRank(
+                b.status.toStdString(), b.unread);
+            if (ra != rb) return ra < rb;
+            if (a.isShell() != b.isShell()) return !a.isShell();
+            int byTitle = QString::compare(a.title, b.title,
+                                           Qt::CaseInsensitive);
+            if (byTitle != 0) return byTitle < 0;
+            return a.session < b.session;
+        });
         return chats;
     }
     static QString statusLabel(const QString &status, bool unread) {
