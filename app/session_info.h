@@ -3,19 +3,42 @@
 #pragma once
 
 #include <QColor>
+#include <QFile>
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
 #include <QString>
+#include <QSvgRenderer>
 
 inline QIcon runnerIcon(const char *name) {
     return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
 }
 // Tint an SVG icon to a status color (icons are stroke paths;
-// recolor by painting alpha mask).
+// recolor by painting alpha mask). strokeWidth > 0 re-renders the
+// SVG with a thicker stroke (picker icons carry status by colour
+// alone, no backing chip, so the stroke itself must read).
 inline QPixmap tintedPixmap(const char *name, const QColor &color,
-                            int size = 16) {
-    QPixmap src = runnerIcon(name).pixmap(size, size);
+                            int size = 16, qreal strokeWidth = 0) {
+    QPixmap src(size, size);
+    src.fill(Qt::transparent);
+    bool rendered = false;
+    if (strokeWidth > 0) {
+        QFile f(QStringLiteral(":/icons/") + QLatin1String(name));
+        if (f.open(QIODevice::ReadOnly)) {
+            QString svg = QString::fromUtf8(f.readAll());
+            svg.replace(QStringLiteral("stroke-width=\"2\""),
+                        QStringLiteral("stroke-width=\"%1\"")
+                            .arg(strokeWidth));
+            QSvgRenderer renderer(svg.toUtf8());
+            if (renderer.isValid()) {
+                QPainter rp(&src);
+                renderer.render(&rp, QRectF(0, 0, size, size));
+                rendered = true;
+            }
+        }
+    }
+    if (!rendered)
+        src = runnerIcon(name).pixmap(size, size);
     QPixmap out(src.size());
     out.fill(Qt::transparent);
     QPainter p(&out);
