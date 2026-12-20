@@ -150,7 +150,8 @@ protected:
             if (dragTarget_ > dragFrom_) ix += widths_[dragTarget_] - 2;
             p.fillRect(QRect(ix, 0, 2, height()), QColor(0x00, 0xa6, 0x6a));
         }
-        // Thin overlay scrollbar when tabs overflow.
+        // Thin overlay scrollbar when tabs overflow (sits above
+        // the bottom separator line).
         int total = totalWidth();
         if (total > width() && width() > 0) {
             int thumbW = qMax(32, width() * width() / total);
@@ -158,8 +159,35 @@ protected:
             int thumbX = maxOff > 0
                              ? (width() - thumbW) * offset_ / maxOff
                              : 0;
-            p.fillRect(QRect(thumbX, height() - 3, thumbW, 3),
+            p.fillRect(QRect(thumbX, height() - 4, thumbW, 3),
                        QColor(0xb9, 0xbc, 0xc6));
+        }
+        // One long separator along the titlebar bottom (matching
+        // #titleBar border-bottom outside the strip), interrupted
+        // only under the current tab: its highlighted background
+        // runs to the bottom edge and meets the terminal cleanly.
+        {
+            int activeLeft = -1, activeRight = -1, ax = -offset_;
+            for (int i = 0; i < tabs_.size(); ++i) {
+                if (tabs_[i].active) {
+                    activeLeft = ax;
+                    activeRight = ax + widths_[i];
+                }
+                ax += widths_[i];
+            }
+            const QColor line(0xd9, 0xdb, 0xe1);
+            int y = height() - 1;
+            if (activeLeft < 0) {
+                p.fillRect(QRect(0, y, width(), 1), line);
+            } else {
+                if (activeLeft > 0)
+                    p.fillRect(QRect(0, y, qMin(activeLeft, width()), 1),
+                               line);
+                if (activeRight < width())
+                    p.fillRect(QRect(qMax(activeRight, 0), y,
+                                     width() - qMax(activeRight, 0), 1),
+                               line);
+            }
         }
     }
 
@@ -307,10 +335,9 @@ private:
     void paintTab(QPainter &p, const QRect &r,
                   const TitleTabInfo &info, int index) {
         if (info.active) {
-            // Terminal background + accent top line.
+            // Highlighted background only (terminal colour, so the
+            // tab merges into the terminal below); no accent line.
             p.fillRect(r, QColor(0xfa, 0xf4, 0xed));
-            p.fillRect(QRect(r.left(), r.top(), r.width(), 2),
-                       QColor(0x00, 0xa6, 0x6a));
         } else if (index == hover_) {
             p.fillRect(r, QColor(0xec, 0xed, 0xf1));
         }
