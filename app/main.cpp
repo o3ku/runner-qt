@@ -515,6 +515,7 @@ inline constexpr int kPickerOpenRole = Qt::UserRole + 14;
 inline constexpr int kPickerPlusRole = Qt::UserRole + 15; // node can create
 inline constexpr int kPickerRouteRole = Qt::UserRole + 16;
 inline constexpr int kPickerOnlineRole = Qt::UserRole + 17;
+inline constexpr int kPickerColorRole = Qt::UserRole + 18; // status
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -581,10 +582,25 @@ public:
             }
         } else if (kind == "chat") {
             bool open = idx.data(kPickerOpenRole).toBool();
+            // Status-coloured chip behind the agent/terminal icon:
+            // the 16px tinted stroke alone was too faint to read
+            // status at a glance. Square corners; colour stays at
+            // full strength on already-open rows (only the title
+            // greys) so status remains scannable.
+            QColor color = idx.data(kPickerColorRole).value<QColor>();
+            QRect chip(r.left() + 14, r.center().y() - 11, 22, 22);
+            if (color.isValid()) {
+                QColor fill = color;
+                fill.setAlpha(30);
+                p->fillRect(chip, fill);
+                QColor border = color;
+                border.setAlpha(110);
+                p->setPen(border);
+                p->drawRect(chip.adjusted(0, 0, -1, -1));
+            }
             QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
             if (!icon.isNull())
-                icon.paint(p, QRect(r.left() + 18, r.center().y() - 8,
-                                    16, 16));
+                icon.paint(p, chip.adjusted(2, 2, -2, -2));
             int x = r.left() + 42;
             int hintW = open ? 52 : 0;
             int w = qMax(0, r.width() - 42 - hintW - 12);
@@ -3143,11 +3159,14 @@ private:
             for (const ChatInfo &chat : shown) {
                 ++sessionCount;
                 bool open = paneFor(chat.host, chat.session) != nullptr;
+                QColor color =
+                    statusColor(chat.status, chat.unread, flashOn_);
                 auto *row = new QStandardItem(
                     QIcon(tintedPixmap(
                         chat.isShell() ? "terminal.svg" : "bot.svg",
-                        statusColor(chat.status, chat.unread, flashOn_))),
+                        color)),
                     chat.title);
+                row->setData(color, kPickerColorRole);
                 row->setData("chat", kPickerKindRole);
                 row->setData(chat.host, kPickerHostRole);
                 row->setData(chat.session, kPickerSessionRole);
