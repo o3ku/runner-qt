@@ -24,6 +24,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
 #include <QFontComboBox>
 #include <QFormLayout>
@@ -84,6 +85,11 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <utility>
 
 #include "FramelessWin.h"
+#ifdef Q_OS_WIN
+// Undocumented but stable user32 export (the Alt-Tab activation
+// path); used only as a last resort in tryBringToFrontWin.
+extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
+#endif
 #include "runner_qt_core.h"
 #include "notify_logic.h"
 #include "palette_logic.h"
@@ -1187,34 +1193,136 @@ private:
     }
 
     // Bring `w` to the foreground and give it keyboard focus.
-    // Qt's raise()/activateWindow() alone are silently refused by
-    // the Windows foreground lock when another app is active
-    // (clicking a toast does not grant this process foreground
-    // rights), so on Windows go through Win32: restore if
-    // minimized, attach to the foreground thread's input queue
-    // (which lifts the lock), then SetForegroundWindow. If that
-    // still fails, flash the taskbar button as a fallback.
-    static void bringToFront(QWidget *w) {
-        if (w->isMinimized()) w->showNormal(); else w->show();
+    //
+    // Why this is hard: notifications here are tray balloons
+    // (QSystemTrayIcon::showMessage / Shell_NotifyIcon), not WinRT
+    // toasts with a COM activator, so clicking one grants this
+    // process NO foreground rights -- the shell stays foreground
+    // and SetForegroundWindow is refused by the foreground lock
+    // (boss device v0.11.1-v0.11.5: taskbar button flashed, i.e.
+    // our FlashWindowEx fallback ran, window never came front).
+    // AllowSetForegroundWindow cannot help: only the current
+    // foreground process may grant rights, and that is the shell.
+    //
+    // Reliable combination, in order:
+    //  1. Restore via WM_SYSCOMMAND/SC_RESTORE if iconic (the
+    //     taskbar-click path), else SW_SHOW.
+    //  2. Simulated Alt press (SendInput VK_MENU): a process that
+    //     just received/sent menu-key input is treated as having
+    //     user input, which lifts the foreground lock. Long-
+    //     standing workaround; harmless if Alt is already down.
+    //  3. AttachThreadInput(foregroundThread -> ourThread): share
+    //     the foreground thread's input queue so SetForeground-
+    //     Window/SetActiveWindow/SetFocus are honoured. NOTE the
+    //     direction -- foreground thread attaches TO ours; the
+    //     previous code attached the reverse way.
+    //  4. BringWindowToTop + SetForegroundWindow (return value
+    //     checked and logged).
+    //  5. If still not foreground: SetWindowPos HWND_TOPMOST then
+    //     HWND_NOTOPMOST toggle (forces Z-order front), retry
+    //     SetForegroundWindow, then SwitchToThisWindow (the
+    //     Alt-Tab path, undocumented but stable in user32).
+    //  6. Delayed retries (150/400/900 ms): the click races the
+    //     shell's toast-dismissal animation, during which the
+    //     shell may re-take foreground after we win it. Flash the
+    //     taskbar only after the last retry still fails.
+    // Every attempt is appended to <AppData>/foreground.log so a
+    // device failure can be diagnosed from evidence, not guesses.
+    static void logForeground(const QString &line) {
+        QString dir = QStandardPaths::writableLocation(
+            QStandardPaths::AppDataLocation);
+        if (dir.isEmpty()) return;
+        QDir().mkpath(dir);
+        QFile file(dir + "/foreground.log");
+        if (file.size() > 64 * 1024) file.remove();
+        if (file.open(QIODevice::Append | QIODevice::Text)) {
+            file.write(QDateTime::currentDateTime()
+                           .toString(Qt::ISODate)
+                           .toUtf8());
+            file.write(" ");
+            file.write(line.toUtf8());
+            file.write("\n");
+        }
+    }
+
 #ifdef Q_OS_WIN
-        HWND hwnd = reinterpret_cast<HWND>(w->winId());
-        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-        else ShowWindow(hwnd, SW_SHOW);
+    static bool tryBringToFrontWin(HWND hwnd, const char *phase) {
+        const bool iconic = IsIconic(hwnd);
+        const bool visible = IsWindowVisible(hwnd);
+        HWND fgBefore = GetForegroundWindow();
+        if (iconic)
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        else
+            ShowWindow(hwnd, SW_SHOW);
+
+        INPUT altDown{};
+        altDown.type = INPUT_KEYBOARD;
+        altDown.ki.wVk = VK_MENU;
+        INPUT altUp = altDown;
+        altUp.ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(1, &altDown, sizeof(INPUT));
+
         DWORD fgThread = 0;
         if (HWND fg = GetForegroundWindow())
             fgThread = GetWindowThreadProcessId(fg, nullptr);
         const DWORD curThread = GetCurrentThreadId();
         const bool attached = fgThread && fgThread != curThread &&
-            AttachThreadInput(curThread, fgThread, TRUE);
+            AttachThreadInput(fgThread, curThread, TRUE);
         BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
+        BOOL sfw = SetForegroundWindow(hwnd);
         SetActiveWindow(hwnd);
         SetFocus(hwnd);
-        if (attached) AttachThreadInput(curThread, fgThread, FALSE);
+        if (attached) AttachThreadInput(fgThread, curThread, FALSE);
+        SendInput(1, &altUp, sizeof(INPUT));
+
         if (GetForegroundWindow() != hwnd) {
-            FLASHWINFO flash{sizeof(flash), hwnd,
-                             FLASHW_ALL | FLASHW_TIMERNOFG, 3, 0};
-            FlashWindowEx(&flash);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            sfw = SetForegroundWindow(hwnd);
+        }
+        if (GetForegroundWindow() != hwnd)
+            SwitchToThisWindow(hwnd, TRUE);
+
+        HWND fgAfter = GetForegroundWindow();
+        logForeground(QString("%1 iconic=%2 visible=%3 fgBefore=%4 "
+                              "attached=%5 sfw=%6 fgAfter=%7 ok=%8")
+                          .arg(phase)
+                          .arg(iconic)
+                          .arg(visible)
+                          .arg(reinterpret_cast<quintptr>(fgBefore), 0, 16)
+                          .arg(attached)
+                          .arg(sfw)
+                          .arg(reinterpret_cast<quintptr>(fgAfter), 0, 16)
+                          .arg(fgAfter == hwnd));
+        return fgAfter == hwnd;
+    }
+#endif
+
+    static void bringToFront(QWidget *w) {
+        if (w->isMinimized()) w->showNormal(); else w->show();
+#ifdef Q_OS_WIN
+        HWND hwnd = reinterpret_cast<HWND>(w->winId());
+        if (!tryBringToFrontWin(hwnd, "immediate")) {
+            QPointer<QWidget> guard(w);
+            const int delays[] = {150, 400, 900};
+            for (int i = 0; i < 3; ++i) {
+                const bool last = i == 2;
+                QTimer::singleShot(delays[i], w, [guard, hwnd, last] {
+                    if (!guard || !IsWindow(hwnd)) return;
+                    if (GetForegroundWindow() == hwnd) return;
+                    if (tryBringToFrontWin(hwnd, "retry")) {
+                        guard->raise();
+                        guard->activateWindow();
+                    } else if (last) {
+                        FLASHWINFO flash{sizeof(flash), hwnd,
+                                         FLASHW_ALL | FLASHW_TIMERNOFG,
+                                         3, 0};
+                        FlashWindowEx(&flash);
+                    }
+                });
+            }
         }
 #endif
         w->raise();
