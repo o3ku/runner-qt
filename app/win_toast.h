@@ -2,8 +2,8 @@
 // Windows toast notifications for the unpackaged single exe.
 //
 // Identity: a Start Menu shortcut (RunnerQt.lnk) carrying
-// System.AppUserModel.ID = kAppUserModelId, created on first run
-// (and repaired from Settings -> 关于 if deleted / the exe moved),
+// System.AppUserModel.ID = kAppUserModelId, created / repaired
+// automatically on startup (v0.21.0; no Settings button),
 // plus SetCurrentProcessExplicitAppUserModelID. That shortcut is
 // the ONLY shell state we write: no registry keys, no COM activator
 // registration. Toasts therefore land in Action Center under
@@ -34,7 +34,7 @@ bool ensureIdentity(QString *shortcutPath = nullptr);
 // Cheap half of ensureIdentity: set the process AUMID only (no
 // shortcut file IO / COM). Startup calls this so taskbar
 // grouping is right from the first window; the shortcut itself
-// is ensured lazily before the first toast (v0.20.0 startup).
+// is ensured just after startup, off the ctor path (v0.21.0).
 void setProcessAumid();
 
 // True when the shortcut currently exists (Settings status line).

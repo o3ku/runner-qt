@@ -66,6 +66,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QSplitter>
 #include <QStyleFactory>
 #include <QStandardPaths>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
@@ -113,6 +114,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "perf_log.h"
 #include "overview_diff.h"
 #include "single_instance.h"
+#include "settings_logic.h"
 #include <QThread>
 
 // UI font with a sane fallback chain: the chosen family first
@@ -1443,10 +1445,18 @@ private:
         notifyError_ = ns.value("notifications/error", true).toBool();
         notifySound_ = ns.value("notifications/sound", true).toBool();
         // WinRT toast identity: set the process AUMID now (cheap,
-        // taskbar grouping), but defer the Start Menu shortcut
-        // check/creation (COM + file IO) to the first toast --
-        // see showWinToast. Failure just means in-app fallback.
+        // taskbar grouping); the Start Menu shortcut is created /
+        // repaired automatically shortly after startup (v0.21.0:
+        // no Settings button for it any more), deferred past the
+        // first paint so COM + file IO stays off the ctor path.
+        // ensureIdentity is idempotent and skips the rewrite when
+        // the shortcut already targets this exe; the first toast
+        // re-ensures as a fallback. Failure = in-app fallback.
         win_toast::setProcessAumid();
+        QTimer::singleShot(0, this, [this] {
+            win_toast::ensureIdentity();
+            toastIdentityEnsured_ = true;
+        });
     }
 
     void openNotifiedSession(const QString &host, const QString &session) {
@@ -2630,9 +2640,13 @@ private:
         navGroup->setExclusive(true);
         // Official Runner shape: Remote access lives inside
         // the account page, not as its own category.
-        QStringList categories = {"外观", "终端", "通知", "Agents",
-                                  "终端类型", "账户", "关于"};
-        if (updateAvailable_) categories[6] += " ●"; // update badge
+        // v0.21.0: 7 -> 5 pages (外观 into 终端 top, Agents +
+        // 终端类型 merged); shape lives in settings_logic.h.
+        QStringList categories;
+        for (const auto &c : settings_logic::categories())
+            categories.append(QString::fromUtf8(c.c_str()));
+        if (updateAvailable_)
+            categories[settings_logic::kAboutPage] += " ●";
         for (int i = 0; i < categories.size(); ++i) {
             auto *btn = new QPushButton(categories[i], nav);
             btn->setObjectName("settingsNavButton");
@@ -2656,14 +2670,38 @@ private:
             s.setValue(key, value);
             s.sync();
         };
-        // 外观
-        auto *appearance = new QWidget(pages);
-        auto *aForm = new QFormLayout(appearance);
-        aForm->setContentsMargins(20, 16, 20, 16);
-        auto *uiFamily = new QFontComboBox(appearance);
+        // Merged pages can outgrow the dialog: wrap content in a
+        // flat scroll area (square corners, no frame).
+        auto makeScrollPage = [pages](QWidget *content) {
+            auto *scroll = new QScrollArea(pages);
+            scroll->setWidgetResizable(true);
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setHorizontalScrollBarPolicy(
+                Qt::ScrollBarAlwaysOff);
+            scroll->setWidget(content);
+            pages->addWidget(scroll);
+            return scroll;
+        };
+        auto sectionHeading = [](const QString &text, QWidget *parent) {
+            auto *label = new QLabel(text, parent);
+            QFont f = label->font();
+            f.setBold(true);
+            label->setFont(f);
+            return label;
+        };
+        // 终端 page, with 外观 merged into its top (v0.21.0).
+        // One scrollable content widget: 外观 section, then 终端.
+        auto *termContent = new QWidget(pages);
+        auto *termLayout = new QVBoxLayout(termContent);
+        termLayout->setContentsMargins(20, 16, 20, 16);
+        termLayout->addWidget(sectionHeading("外观", termContent));
+        auto *aForm = new QFormLayout;
+        aForm->setContentsMargins(0, 0, 0, 0);
+        termLayout->addLayout(aForm);
+        auto *uiFamily = new QFontComboBox(termContent);
         uiFamily->setFixedWidth(240);
         uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
-        auto *uiSize = new QSpinBox(appearance);
+        auto *uiSize = new QSpinBox(termContent);
         uiSize->setFixedWidth(240);
         uiSize->setRange(8, 24);
         uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
@@ -2681,7 +2719,7 @@ private:
                 [applyUiFont](int) { applyUiFont(); });
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
-        auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", appearance);
+        auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", termContent);
         restoreCheck->setChecked(
             settings.value("window/restoreTabs", true).toBool());
         connect(restoreCheck, &QCheckBox::toggled, this,
@@ -2689,11 +2727,13 @@ private:
                     saveSetting("window/restoreTabs", on);
                 });
         aForm->addRow(restoreCheck);
-        pages->addWidget(appearance);
-        // 终端
-        auto *termPage = new QWidget(pages);
-        auto *tForm = new QFormLayout(termPage);
-        tForm->setContentsMargins(20, 16, 20, 16);
+        termLayout->addSpacing(10);
+        termLayout->addWidget(sectionHeading("终端", termContent));
+        auto *termPage = termContent;
+        auto *tForm = new QFormLayout;
+        tForm->setContentsMargins(0, 0, 0, 0);
+        termLayout->addLayout(tForm);
+        termLayout->addStretch(1);
         auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFixedWidth(240);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
@@ -2813,7 +2853,7 @@ private:
         addTermCheck("中键粘贴", termSettings_.middleClickPaste,
                      "terminal/middleClickPaste",
                      [this](bool on) { termSettings_.middleClickPaste = on; });
-        pages->addWidget(termPage);
+        makeScrollPage(termContent);
         // 通知
         auto *notifyPage = new QWidget(pages);
         auto *nLayout = new QVBoxLayout(notifyPage);
@@ -2854,11 +2894,6 @@ private:
         connect(testNotify, &QPushButton::clicked, this,
                 [this] { sendTestNotification(); });
         testRow->addWidget(testNotify);
-        auto *sysNotify = new QPushButton("Windows 通知设置", notifyPage);
-        connect(sysNotify, &QPushButton::clicked, this, [] {
-            QDesktopServices::openUrl(QUrl("ms-settings:notifications"));
-        });
-        testRow->addWidget(sysNotify);
         testRow->addStretch();
         nLayout->addLayout(testRow);
         nLayout->addStretch();
@@ -2990,13 +3025,23 @@ private:
         unpairRow->addStretch();
         dLayout->addLayout(unpairRow);
 
-        // Agents / 终端类型 CRUD tables
-        auto makeCrudPage = [pages](const QStringList &headers,
-                                    QTableWidget **tableOut) {
-            auto *page = new QWidget(pages);
+        // Agents + 终端类型 on one scrollable page (v0.21.0):
+        // detected agents, custom agents, terminal types -- all
+        // three tables and their CRUD kept.
+        auto *agentsContent = new QWidget(pages);
+        auto *agentsLayout = new QVBoxLayout(agentsContent);
+        agentsLayout->setContentsMargins(20, 16, 20, 16);
+        auto makeCrudSection = [agentsContent, agentsLayout,
+                                sectionHeading](
+                                   const QString &title,
+                                   const QStringList &headers,
+                                   QTableWidget **tableOut) {
+            auto *page = new QWidget(agentsContent);
             auto *v = new QVBoxLayout(page);
-            v->setContentsMargins(20, 16, 20, 16);
+            v->setContentsMargins(0, 0, 0, 0);
+            v->addWidget(sectionHeading(title, page));
             auto *table = new QTableWidget(0, headers.size(), page);
+            table->setMinimumHeight(150);
             table->setHorizontalHeaderLabels(headers);
             table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
             table->verticalHeader()->hide();
@@ -3029,19 +3074,20 @@ private:
             row->addWidget(del);
             row->addStretch();
             v->addLayout(row);
-            pages->addWidget(page);
+            agentsLayout->addWidget(page);
             *tableOut = table;
             return page;
         };
         QTableWidget *agentTable = nullptr, *termTable = nullptr;
-        makeCrudPage({"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
-                     &agentTable);
+        makeCrudSection("自定义 Agent",
+                        {"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
+                        &agentTable);
         // Detected agents (official catalog, this machine's PATH +
         // known install dirs), refreshed on every Settings open.
         // Enable toggles use official disabled_agents semantics.
         {
-            auto *page = agentTable->parentWidget();
-            auto *v = static_cast<QVBoxLayout *>(page->layout());
+            auto *page = agentsContent;
+            auto *v = agentsLayout;
             auto *detected = new QTableWidget(0, 4, page);
             detected->setHorizontalHeaderLabels(
                 {"Agent", "状态", "路径", "启用"});
@@ -3102,10 +3148,7 @@ private:
                     [refreshDetected] { refreshDetected(); });
             headRow->addWidget(refreshBtn);
             v->insertLayout(0, headRow);
-            v->insertWidget(1, detected, 1);
-            auto *customLabel = new QLabel("自定义 Agent", page);
-            customLabel->setFont(headFont);
-            v->insertWidget(2, customLabel);
+            v->insertWidget(1, detected);
         }
         auto addBuiltinRow = [](QTableWidget *table, const QStringList &cells) {
             int r = table->rowCount();
@@ -3118,7 +3161,10 @@ private:
                 table->setItem(r, c, item);
             }
         };
-        makeCrudPage({"名称", "路径/脚本/命令", "参数"}, &termTable);
+        makeCrudSection("终端类型", {"名称", "路径/脚本/命令", "参数"},
+                        &termTable);
+        agentsLayout->addStretch(1);
+        makeScrollPage(agentsContent);
         addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
         addBuiltinRow(termTable, {"cmd（内置）", "cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
@@ -3192,7 +3238,7 @@ private:
         directPage->setParent(account);
         accLayout->addWidget(directPage, 1);
         pages->addWidget(account);
-        // 关于 (version + the full shortcut list)
+        // 关于 (version + common shortcuts; full table in README)
         auto *about = new QWidget(pages);
         auto *aboutLayout = new QVBoxLayout(about);
         aboutLayout->setContentsMargins(20, 16, 20, 16);
@@ -3264,20 +3310,8 @@ private:
             about);
         identityLabel->setToolTip(shortcutPath);
         aboutLayout->addWidget(identityLabel);
-        auto *identityBtn = new QPushButton("创建/修复通知快捷方式", about);
-        connect(identityBtn, &QPushButton::clicked, this,
-                [this, identityLabel] {
-                    bool ok = win_toast::ensureIdentity();
-                    identityLabel->setText(
-                        QString("通知身份：%1（开始菜单快捷方式 %2）")
-                            .arg(QString::fromLatin1(
-                                     win_toast::appUserModelId()),
-                                 ok ? "已创建" : "创建失败"));
-                });
-        auto *identityRow = new QHBoxLayout;
-        identityRow->addWidget(identityBtn);
-        identityRow->addStretch();
-        aboutLayout->addLayout(identityRow);
+        // No repair button (v0.21.0): the shortcut is created /
+        // repaired automatically on startup (initNotifications).
         // Hidden perf instrumentation (perf_log.h): off by
         // default, zero overhead while off. Env RUNNER_QT_PERF
         // overrides this checkbox for the current run.
@@ -3304,28 +3338,10 @@ private:
         shortcutFont.setBold(true);
         shortcutTitle->setFont(shortcutFont);
         aboutLayout->addWidget(shortcutTitle);
-        const QVector<QPair<QString, QString>> shortcuts = {
-            {"Ctrl+Shift+P", "命令面板（菜单：切换会话 / Computers / Chats / 设置 / 新建）"},
-            {"Ctrl+Shift+K", "切换会话（全部电脑）"},
-            {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
-            {"Alt+1…9 / Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
-            {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
-            {"Alt+F", "关闭当前标签（仅分离，不结束会话）"},
-            {"Ctrl+Shift+\\", "向右分屏（选择会话）"},
-            {"Ctrl+Shift+-", "向下分屏（选择会话）"},
-            {"Ctrl+Shift+W", "关闭当前分屏（仅分离）"},
-            {"Ctrl+Shift+[ / Ctrl+Shift+]", "上一个 / 下一个分屏焦点"},
-            {"Ctrl+,", "设置"},
-            {"Ctrl+Shift+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
-            {"Ctrl+Shift+C / Ctrl+Shift+V", "终端复制 / 粘贴"},
-            {"Ctrl+Shift+A", "终端全选"},
-            {"Shift+PageUp / Shift+PageDown", "终端本地滚动回溯"},
-            {"Ctrl+点击", "打开终端中的链接"},
-            {"↑ / ↓ 或 Ctrl+N / Ctrl+P", "命令面板 / 节点切换 / 会话选择器中移动选择"},
-            {"Enter / Esc", "命令面板 / 节点切换 / 会话选择器中确认 / 关闭"},
-            {"拖动标签", "重新排序标签；标签横向滚动，+ 固定在设置左侧"},
-            {"中键点击标签", "关闭该标签（仅分离）"},
-        };
+        QVector<QPair<QString, QString>> shortcuts;
+        for (const auto &kv : settings_logic::commonShortcuts())
+            shortcuts.append({QString::fromUtf8(kv.first.c_str()),
+                              QString::fromUtf8(kv.second.c_str())});
         auto *shortcutTable = new QTableWidget(
             int(shortcuts.size()), 2, about);
         shortcutTable->setHorizontalHeaderLabels({"快捷键", "功能"});
@@ -3346,9 +3362,14 @@ private:
                 r, 1, new QTableWidgetItem(shortcuts[r].second));
         }
         aboutLayout->addWidget(shortcutTable, 1);
+        auto *fullShortcuts = new QLabel(
+            "<a href=\"https://github.com/syrr/runner-qt#shortcuts\">"
+            "完整快捷键表见 README</a>", about);
+        fullShortcuts->setOpenExternalLinks(true);
+        aboutLayout->addWidget(fullShortcuts);
         pages->addWidget(about);
 
-        int startPage = qBound(0, page, int(categories.size()) - 1);
+        int startPage = settings_logic::resolvePage(page);
         navGroup->button(startPage)->setChecked(true);
         pages->setCurrentIndex(startPage);
         auto *outer = new QVBoxLayout;
@@ -4755,8 +4776,9 @@ private:
     }
     QVector<PaletteItem> buildSettingsItems() {
         QVector<PaletteItem> items;
-        const QStringList cats = {"外观", "终端", "通知", "Agents",
-                                  "终端类型", "账户", "关于"};
+        QStringList cats;
+        for (const auto &c : settings_logic::categories())
+            cats.append(QString::fromUtf8(c.c_str()));
         for (int i = 0; i < cats.size(); ++i) {
             PaletteItem item;
             item.title = "设置：" + cats[i];
@@ -5135,7 +5157,7 @@ private:
                 "computers hosts nodes 电脑 节点");
         addMenu("Chats…", "菜单 · 全部会话", "", "bot.svg",
                 "palette-chats", "chats sessions 会话");
-        addMenu("设置…", "菜单 · 外观 / 终端 / 通知 / Agents / 账户",
+        addMenu("设置…", "菜单 · 终端 / 通知 / Agents 与终端类型 / 账户",
                 "Ctrl+,", "settings.svg", "palette-settings",
                 "settings preferences 设置");
         addMenu("新建…", "菜单 · 在各电脑新建 Agent / 终端", "",
@@ -5260,7 +5282,7 @@ private:
             "settings preferences 设置", [this] { openSettings(); });
         add("查看快捷键一览", "操作 · 设置 → 关于", "",
             runnerIcon("settings.svg"), "shortcuts keys 快捷键",
-            [this] { openSettings(6); });
+            [this] { openSettings(settings_logic::kAboutPage); });
         add("发送测试通知", "操作 · Windows 通知", "",
             runnerIcon("message-square.svg"),
             "test notification 通知",

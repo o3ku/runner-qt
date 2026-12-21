@@ -14,9 +14,21 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.20.0)
+## Status (prototype 0.21.0)
 
 Working (pending device verification on Windows):
+- Settings simplification (v0.21.0): nav 7 -> 5 pages --
+  Appearance merged into the top of the Terminal page,
+  Agents (detected + custom) and terminal types merged into
+  one "Agents 与终端类型" page; both merged pages scroll.
+  The low-frequency "Windows 通知设置" and "创建/修复通知
+  快捷方式" buttons are gone: the WinRT toast shortcut is
+  created/repaired automatically just after startup
+  (idempotent, off the ctor path; first toast re-ensures).
+  About shows only common shortcuts and links the full
+  table below (## Shortcuts). Nav shape is data in
+  app/settings_logic.h, unit-tested; palette settings
+  entries follow the same list.
 - Exe slim + overview/startup/resize/single-instance (v0.20.0):
   no UPX (proved 0xc0000142); instead MSVC /GL+/LTCG with
   /Gy /Gw + /OPT:REF,ICF for the shipped exe, Rust fat LTO +
@@ -462,8 +474,36 @@ custom agents/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
 `Ctrl+Shift+]` switch pane focus, `Ctrl+Shift+F` terminal find.
 `Ctrl+W` / `Ctrl+F` pass through to the VT.
-Full list in Settings -> 关于. Window geometry and the
+Settings -> 关于 shows the common ones; the full table is
+below. Window geometry and the
 tab/split layout persist across restarts.
+
+## Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+Shift+P | 命令面板（菜单：切换会话 / Computers / Chats / 设置 / 新建） |
+| Ctrl+Shift+K | 切换会话（全部电脑） |
+| Ctrl+Shift+H | 切换节点（本机 → 在线已配对 → 在线未配对 → 离线） |
+| Alt+1…9 / Ctrl+1…9 | 跳到第 1…9 个标签（按标签顺序，9 是第九个） |
+| Ctrl+Tab / Ctrl+Shift+Tab | 下一个 / 上一个标签 |
+| Alt+F | 关闭当前标签（仅分离，不结束会话） |
+| Ctrl+Shift+\\ | 向右分屏（选择会话） |
+| Ctrl+Shift+- | 向下分屏（选择会话） |
+| Ctrl+Shift+W | 关闭当前分屏（仅分离） |
+| Ctrl+Shift+[ / Ctrl+Shift+] | 上一个 / 下一个分屏焦点 |
+| Ctrl+, | 设置 |
+| Ctrl+Shift+F | 终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭） |
+| Ctrl+Shift+C / Ctrl+Shift+V | 终端复制 / 粘贴 |
+| Ctrl+Shift+A | 终端全选 |
+| Shift+PageUp / Shift+PageDown | 终端本地滚动回溯 |
+| Ctrl+点击 | 打开终端中的链接 |
+| ↑ / ↓ 或 Ctrl+N / Ctrl+P | 命令面板 / 节点切换 / 会话选择器中移动选择 |
+| Enter / Esc | 命令面板 / 节点切换 / 会话选择器中确认 / 关闭 |
+| 拖动标签 | 重新排序标签；标签横向滚动，+ 固定在设置左侧 |
+| 中键点击标签 | 关闭该标签（仅分离） |
+
+`Ctrl+W` / `Ctrl+F` pass through to the VT (VT-first).
 
 ## Attribution
 

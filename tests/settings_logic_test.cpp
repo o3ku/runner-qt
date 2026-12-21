@@ -1,0 +1,52 @@
+// Settings nav shape (v0.21.0): 5 pages, Appearance folded into
+// Terminal, Agents + terminal types on one page, About last;
+// common-shortcut list stays short.
+#include <cstdio>
+#include <string>
+
+#include "settings_logic.h"
+
+using namespace settings_logic;
+
+static int failures = 0;
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);  \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+int main() {
+    auto cats = categories();
+    CHECK(cats.size() == 5);
+    CHECK(cats[kTerminalPage] == "终端");
+    CHECK(cats[kNotifyPage] == "通知");
+    CHECK(cats[kAgentsPage].find("Agents") != std::string::npos);
+    CHECK(cats[kAgentsPage].find("终端类型") != std::string::npos);
+    CHECK(cats[kAccountPage] == "账户");
+    CHECK(cats[kAboutPage] == "关于");
+    // No standalone Appearance / terminal-types page any more.
+    for (const auto &c : cats) {
+        CHECK(c != "外观");
+        CHECK(c != "终端类型");
+    }
+    // Page resolution clamps, incl. stale 7-page indices.
+    CHECK(resolvePage(0) == 0);
+    CHECK(resolvePage(kAboutPage) == kAboutPage);
+    CHECK(resolvePage(6) == kAboutPage);
+    CHECK(resolvePage(-1) == 0);
+    // About shortcut list: common only, palette/settings present.
+    auto shortcuts = commonShortcuts();
+    CHECK(shortcuts.size() >= 5 && shortcuts.size() <= 10);
+    bool palette = false, settings = false;
+    for (const auto &s : shortcuts) {
+        if (s.first == "Ctrl+Shift+P") palette = true;
+        if (s.first == "Ctrl+,") settings = true;
+        CHECK(!s.first.empty() && !s.second.empty());
+    }
+    CHECK(palette && settings);
+    if (failures == 0)
+        std::printf("settings_logic_test: all checks passed\n");
+    return failures == 0 ? 0 : 1;
+}

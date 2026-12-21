@@ -130,6 +130,11 @@ endif()
 
 enable_testing()
 
+# Settings nav shape (v0.21.0): 5 pages, merged sections.
+add_executable(settings-logic-test tests/settings_logic_test.cpp)
+target_include_directories(settings-logic-test PRIVATE app)
+add_test(NAME settings-logic COMMAND settings-logic-test)
+
 # Pure-logic test for tab/split layout math (no Qt needed).
 add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
 target_include_directories(tabs-logic-test PRIVATE app)
