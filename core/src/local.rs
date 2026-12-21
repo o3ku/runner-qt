@@ -388,6 +388,29 @@ fn emit_error(tag: &str, message: &str) {
                        "code":"local","message":message}));
 }
 
+/// Capped diagnostic log for local attach failures (boss blank
+/// pane): %APPDATA%\syrr\RunnerQt\local-attach.log on Windows.
+/// Best-effort; never blocks the protocol path on failure.
+pub fn diag(message: &str) {
+    let dir = std::env::var("APPDATA")
+        .map(|d| format!("{d}\\syrr\\RunnerQt"))
+        .unwrap_or_else(|_| format!("{}/.local/share/syrr/RunnerQt",
+            std::env::var("HOME").unwrap_or_else(|_| ".".into())));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = format!("{dir}/local-attach.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 128 * 1024)
+        .unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{secs} {message}");
+    }
+}
+
 struct Attach {
     session: String,
     subscriber: u64,
@@ -519,7 +542,9 @@ impl Session {
             output_buf: Vec::new(),
         });
         self.attach_by_session.insert(session.to_string(), id);
+        diag(&format!("attach session={session} id={id} cols={cols} rows={rows}"));
         if self.send(&frame).is_err() {
+            diag(&format!("attach send failed session={session}"));
             self.attaches.remove(&id);
             self.attach_by_session.remove(session);
         }
@@ -753,6 +778,11 @@ impl Session {
                         if let Some(mut meta) = attach.snapshot_meta.take() {
                             meta["event"] = json!("snapshot");
                             meta["host"] = json!(LOCAL_HOST);
+                            diag(&format!("snapshot session={} format={} unavailable={} bytes={}",
+                                attach.session,
+                                meta["format"].as_str().unwrap_or("?"),
+                                meta["unavailable"].as_bool().unwrap_or(false),
+                                attach.snapshot_buf.len()));
                             meta["data"] = json!(B64.encode(&attach.snapshot_buf));
                             attach.snapshot_buf.clear();
                             crate::emit(meta);
@@ -814,6 +844,7 @@ impl Session {
                 if let Some(attach) = self.attaches.remove(&id) {
                     self.attach_by_session.remove(&attach.session);
                 }
+                diag(&format!("attach error: {message}"));
                 emit_error("attach", &message);
             }
             _ => {
@@ -1003,7 +1034,8 @@ impl Session {
 }
 
 fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
-                 enabled: &mut bool) -> io::Result<()> {
+                 enabled: &mut bool,
+                 pending_attaches: &mut Vec<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
         stream.try_clone().map_err(|e| e)?));
     // Handshake first (blocking, short): HELLO -> WELCOME/MISMATCH.
@@ -1068,6 +1100,14 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     };
     let _ = session.request("app_version", json!({}), "appVersion");
     session.request_overview();
+    // Replay attaches queued while disconnected (restored tabs
+    // open before the pipe connects; dropping them left panes
+    // blank forever because Qt had marked them attached).
+    for cmd in pending_attaches.drain(..) {
+        diag(&format!("replay queued attach session={}",
+            cmd["session"].as_str().unwrap_or("")));
+        session.handle_cmd(&cmd);
+    }
 
     loop {
         // Drain commands.
@@ -1126,6 +1166,9 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
 /// disconnect; we reconnect and Qt re-attaches open panes.
 pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
     let mut announced_down = false;
+    // openSession commands received while disconnected, replayed
+    // on connect (latest per session wins; closeSession cancels).
+    let mut pending_attaches: Vec<Value> = Vec::new();
     loop {
         if !enabled {
             match cmd_rx.recv() {
@@ -1143,7 +1186,8 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
         match connect_stream() {
             Ok(stream) => {
                 announced_down = false;
-                match run_connected(stream, &cmd_rx, &mut enabled) {
+                match run_connected(stream, &cmd_rx, &mut enabled,
+                                    &mut pending_attaches) {
                     Ok(()) => {}
                     Err(_) => {
                         if enabled {
@@ -1171,8 +1215,26 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
                     announced_down = false;
                     break;
                 }
-                Ok(LocalCmd::Cmd(_)) => {
-                    emit_error("", "本地 Runner 未运行，请打开官方 Runner");
+                Ok(LocalCmd::Cmd(cmd)) => {
+                    match cmd["cmd"].as_str().unwrap_or("") {
+                        "openSession" => {
+                            let session = cmd["session"].as_str()
+                                .unwrap_or("").to_string();
+                            pending_attaches.retain(|c|
+                                c["session"].as_str() != Some(&session));
+                            diag(&format!(
+                                "queue attach while down session={session}"));
+                            pending_attaches.push(cmd);
+                        }
+                        "closeSession" => {
+                            let session = cmd["session"].as_str()
+                                .unwrap_or("");
+                            pending_attaches.retain(|c|
+                                c["session"].as_str() != Some(session));
+                        }
+                        _ => emit_error("",
+                            "本地 Runner 未运行，请打开官方 Runner"),
+                    }
                 }
                 Err(_) => break,
             }

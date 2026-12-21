@@ -251,6 +251,8 @@ struct SessionPane : QWidget {
     QString host, session, title, status = "idle";
     bool unread = false, isShell = false;
     bool attached = false;  // attach sent to the host
+    bool snapshotSeen = false; // snapshot/output actually arrived
+    qint64 attachSentAt = 0;   // ms epoch of last attach attempt
     TerminalWidget *term = nullptr;
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;
@@ -866,8 +868,7 @@ public:
             if (ev["state"].toString() == "connected") {
                 for (auto *tab : tabPages_)
                     for (auto *pane : tab->panes)
-                        if (pane->host == host &&
-                            findChat(host, pane->session))
+                        if (pane->host == host)
                             attachPane(pane);
             }
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
@@ -910,9 +911,21 @@ public:
                 int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
                 pane->term->syncGrid();
                 if (ev["format"].toString() == "ghostty" &&
-                    !ev["unavailable"].toBool() &&
-                    pane->term->restoreGhosttySnapshot(data)) {
+                    (ev["unavailable"].toBool() ||
+                     !pane->term->restoreGhosttySnapshot(data))) {
+                    // Never feed GhosttyBinary as VT (blank pane).
+                    // Mark unattached; overview sync retries.
+                    pane->attached = false;
+                    pane->snapshotSeen = false;
+                    pane->attachSentAt =
+                        QDateTime::currentMSecsSinceEpoch() - 4000;
+                    pane->showPlaceholder(
+                        "会话内容加载失败，正在重试…");
+                    return;
+                }
+                if (ev["format"].toString() == "ghostty") {
                     pane->attached = true;
+                    pane->snapshotSeen = true;
                     resendViewport(pane);
                     if (pane == focusedPane() && isVisible() && isActiveWindow())
                         pane->term->setFocus();
@@ -925,6 +938,7 @@ public:
                 if (unfinished > 0) pane->term->feed(data.right(unfinished));
                 pane->term->scrollToBottom();
                 pane->attached = true;
+                pane->snapshotSeen = true;
                 resendViewport(pane);
                 // Only the focused pane grabs keyboard focus; a
                 // background tab attaching must not steal typing.
@@ -939,8 +953,10 @@ public:
                 pane->term->setGridSize(ev["cols"].toInt(),
                                         ev["rows"].toInt());
         } else if (type == "output") {
-            if (SessionPane *pane = paneFor(host, ev["session"].toString()))
+            if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+                pane->snapshotSeen = true;
                 pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
+            }
         } else if (type == "closed") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 pane->attached = false;
@@ -5154,6 +5170,8 @@ private:
                      {"cols", pane->term->cols()},
                      {"rows", pane->term->rows()}});
         pane->attached = true;
+        pane->snapshotSeen = false;
+        pane->attachSentAt = QDateTime::currentMSecsSinceEpoch();
     }
     void detachPane(SessionPane *pane) {
         if (!pane->attached) return;
@@ -5556,7 +5574,15 @@ private:
             pane->term->setPathContext(pane->host == "local", chat->cwd,
                                        chat->title, chat->runtime,
                                        chat->isShell());
-            if (chat->status != "stopped" && !pane->attached)
+            // Attached-but-no-snapshot means the attach was lost
+            // (sent before the local pipe connected) or the
+            // snapshot failed: retry throttled instead of leaving
+            // a blank pane forever.
+            if (chat->status != "stopped" &&
+                (!pane->attached ||
+                 (!pane->snapshotSeen &&
+                  QDateTime::currentMSecsSinceEpoch() -
+                          pane->attachSentAt > 5000)))
                 attachPane(pane);
             if (chat->status == "stopped") pane->attached = false;
         }
