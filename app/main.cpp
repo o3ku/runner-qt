@@ -68,7 +68,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
 #include <QSysInfo>
-#include <QSystemTrayIcon>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextCursor>
@@ -876,7 +875,7 @@ public:
                     }
         });
         flash->start(600);
-        buildTray();
+        initNotifications();
         net_ = new QNetworkAccessManager(this);
         // Auto-update check: delayed so startup/enrollment settles
         // first; throttled to once a day inside maybeAutoCheckUpdate.
@@ -1304,7 +1303,6 @@ private:
     QString pendingRoleHost_, pendingRoleHandle_;
     QString pendingShellCommand_, pendingShellSession_;
     bool flashOn_ = true;
-    QSystemTrayIcon *tray_ = nullptr;
     bool notificationsEnabled_ = true;
     bool notifyCompleted_ = true, notifyNeedsYou_ = true,
          notifyError_ = true, notifySound_ = true;
@@ -1367,14 +1365,12 @@ private:
     QLabel *pickerFooter_ = nullptr;
     bool pickerComposing_ = false;
 
-    // ---- Windows notifications (WinRT toast, tray fallback) ----
+    // ---- Windows notifications (WinRT toast, no tray icon) ----
     // Fed only by overview/status events already received; zero
     // extra hub requests. WinRT toasts (Action Center, click opens
-    // the session) are primary; the tray icon stays for the
-    // balloon fallback and as a restore/quit entry.
-    // Closing the window still quits (quitOnLastWindowClosed), and
-    // the icon is a child of the window, so no orphan icon remains.
-    void buildTray() {
+    // the session); no tray icon (boss ruling), WinRT failure
+    // falls back to an in-app toast. Closing quits as before.
+    void initNotifications() {
         QSettings ns;
         notificationsEnabled_ = ns.value("notifications/enabled", true).toBool();
         notifyCompleted_ = ns.value("notifications/completed", true).toBool();
@@ -1383,28 +1379,8 @@ private:
         notifySound_ = ns.value("notifications/sound", true).toBool();
         // WinRT toast identity: Start Menu shortcut with AUMID
         // (first run creates it; see win_toast.h). Failure just
-        // means tray-balloon fallback.
+        // means in-app toast fallback.
         win_toast::ensureIdentity();
-        tray_ = new QSystemTrayIcon(runnerIcon("app-icon.png"), this);
-        tray_->setToolTip("Runner");
-        auto *menu = new QMenu(this);
-        menu->addAction("打开 Runner", this, [this] { focusWindow(); });
-        menu->addSeparator();
-        menu->addAction("退出", this, [this] {
-            saveLayout();
-            QApplication::quit();
-        });
-        tray_->setContextMenu(menu);
-        connect(tray_, &QSystemTrayIcon::activated, this,
-                [this](QSystemTrayIcon::ActivationReason reason) {
-                    if (reason == QSystemTrayIcon::Trigger ||
-                        reason == QSystemTrayIcon::DoubleClick)
-                        focusWindow();
-                });
-        connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
-            openNotifiedSession(notifyHost_, notifySession_);
-        });
-        tray_->show();
     }
 
     void openNotifiedSession(const QString &host, const QString &session) {
@@ -1416,7 +1392,7 @@ private:
     }
 
     // One notification through WinRT toast; false = caller falls
-    // back to the tray balloon.
+    // back to an in-app toast.
     bool showWinToast(const QString &title, const QString &body,
                       const QString &host, const QString &session) {
         return win_toast::show(
@@ -1437,12 +1413,7 @@ private:
         if (showWinToast("Runner 测试通知", "通知可用。点击通知可打开对应会话。",
                          QString(), QString()))
             return;
-        if (tray_ && tray_->supportsMessages())
-            tray_->showMessage("Runner 测试通知",
-                               "通知可用。点击通知可打开对应会话。",
-                               QSystemTrayIcon::Information, 8000);
-        else
-            showToast("系统不支持通知");
+        showToast("WinRT 通知不可用");
     }
 
     // Bring `w` to the foreground and give it keyboard focus.
@@ -1635,7 +1606,7 @@ private:
             if (on) items.append(item);
         }
         if (items.isEmpty() || !notificationsEnabled_) return;
-        // WinRT toast first (Action Center); tray balloon fallback.
+        // WinRT toast (Action Center); in-app toast fallback.
         {
             QString title, body;
             if (items.size() == 1) {
@@ -1661,38 +1632,13 @@ private:
                              items.first().session))
                 return;
         }
-        if (!tray_ || !tray_->supportsMessages()) return;
-        notifyHost_ = items.first().host;
-        notifySession_ = items.first().session;
-        if (items.size() == 1) {
-            const auto &item = items.first();
-            QString hostName = hostNames_.value(item.host);
-            tray_->showMessage(
-                notifyLabel(item.kind) + "：" + item.title,
-                hostName.isEmpty() ? "点击打开会话"
-                                   : hostName + " · 点击打开会话",
-                item.kind == notify_logic::Kind::Error
-                    ? QSystemTrayIcon::Critical
-                : item.kind == notify_logic::Kind::NeedsYou
-                    ? QSystemTrayIcon::Warning
-                    : QSystemTrayIcon::Information,
-                8000);
-            return;
-        }
-        // One overview can carry several transitions; a single
-        // summary toast instead of a burst. Click opens the first.
-        QStringList lines;
-        for (int i = 0; i < items.size() && i < 5; ++i) {
-            QString hostName = hostNames_.value(items[i].host);
-            lines.append("· " + notifyLabel(items[i].kind) + "：" +
-                         items[i].title +
-                         (hostName.isEmpty() ? "" : "（" + hostName + "）"));
-        }
-        if (items.size() > 5)
-            lines.append(QString("…等 %1 个会话").arg(items.size()));
-        tray_->showMessage(
-            QString("Runner：%1 个会话有更新").arg(items.size()),
-            lines.join('\n'), QSystemTrayIcon::Information, 8000);
+        // No tray icon (boss ruling): WinRT is the only system
+        // notification path; fallback is an in-app toast.
+        showToast(items.size() == 1
+                      ? notifyLabel(items.first().kind) + "：" +
+                            items.first().title
+                      : QString("Runner：%1 个会话有更新")
+                            .arg(items.size()));
     }
 
     // ---- auto-update: GitHub Releases check / download / apply ----
@@ -5334,7 +5280,7 @@ private:
         focusPane(tab->panes[next], true);
     }
 
-    // Picker / tray / notification entry: open a tab for the
+    // Picker / notification entry: open a tab for the
     // session, or focus its existing pane.
     void openChat(const ChatInfo &chat) {
         if (!pendingShellCommand_.isEmpty())

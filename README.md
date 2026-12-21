@@ -37,8 +37,7 @@ Working (pending device verification on Windows):
   only shell state written (no registry keys, no COM activator, so
   clicking a toast after the app exited launches the exe without a
   session argument). Clicking while running foregrounds the window
-  and opens the session; any WinRT failure falls back to the tray
-  balloon. Settings now apply instantly everywhere (no OK/Cancel,
+  and opens the session; any WinRT failure falls back to an in-app toast. Settings now apply instantly everywhere (no OK/Cancel,
   no hint paragraphs) and mirror the official options in scope:
   terminal font/size, line height, cursor style/blink (program
   DECSCUSR still wins until reset), scrollback presets, bell
@@ -233,7 +232,7 @@ Working (pending device verification on Windows):
   it asks, then replaces the exe (old kept as
   runner-qt.exe.old-v<version> for manual rollback; any failure
   before the new exe runs renames it back) and restarts
-- Windows notifications (WinRT toast, tray fallback) on session transitions across
+- Windows notifications (WinRT toast, no tray icon) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status
   events only (no extra hub requests); first sight is baseline (no
