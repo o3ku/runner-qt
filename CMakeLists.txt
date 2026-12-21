@@ -321,3 +321,14 @@ add_test(NAME cursor-blink COMMAND cursor-blink-test)
 add_executable(unread-logic-test tests/unread_logic_test.cpp)
 target_include_directories(unread-logic-test PRIVATE app)
 add_test(NAME unread-logic COMMAND unread-logic-test)
+
+# Lazy attach decision logic (no Qt needed).
+add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
+target_include_directories(lazy-attach-logic-test PRIVATE app)
+add_test(NAME lazy-attach-logic COMMAND lazy-attach-logic-test)
+
+# Perf toggle parsing + capped log rotation (QtCore only).
+add_executable(perf-log-test tests/perf_log_test.cpp)
+target_include_directories(perf-log-test PRIVATE app)
+target_link_libraries(perf-log-test PRIVATE Qt6::Core)
+add_test(NAME perf-log COMMAND perf-log-test)

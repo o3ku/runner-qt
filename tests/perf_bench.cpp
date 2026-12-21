@@ -11,6 +11,9 @@
 //    chunks (attach/replay shape).
 //  D attach: 1 hidden pane fed 512 KiB in one feed() (snapshot-ish
 //    VT replay; GhosttyBinary restore itself is library decode).
+//  F lazy: memory estimate with all panes holding scrollback vs
+//    background panes reset to placeholders (v0.17.0 lazy attach).
+//  G perf off: feed/paint counters stay zero (zero-overhead gate).
 // Rates are extrapolated to "% of one core at N chunks/s/pane".
 #include <QApplication>
 #include <QElapsedTimer>
@@ -21,6 +24,7 @@
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
+#include "perf_log.h"
 #include "terminal.h"
 
 // One pi-like streaming chunk: spinner/status line rewritten in
@@ -95,6 +99,9 @@ static TerminalWidget::PerfStats sumStats(QVector<TerminalWidget *> terms) {
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    // Counters/timings accumulate only while perf is enabled
+    // (zero overhead when off, as in the shipped app).
+    perf_log::setEnabled(true);
     const int kPanes = 8, kChunks = 600; // 600 = 30 s at 20 chunks/s
     QTabWidget tabs;
     tabs.resize(1100, 700);
@@ -180,5 +187,36 @@ int main(int argc, char **argv) {
         report("D attach 512KiB x1", wall.elapsed(), 1, dump.size(),
                terms[1]->perfStats(), 1);
     }
-    return 0;
+    // F: lazy attach memory. All 8 panes hold scrollback (the
+    // pre-v0.17.0 all-attached state); backgrounding 7 resets
+    // them to placeholders, as detachBackgroundPanes does.
+    {
+        qint64 before = 0;
+        for (auto *t : terms) before += t->estimatedMemoryBytes();
+        QElapsedTimer wall; wall.start();
+        for (int i = 1; i < kPanes; ++i) {
+            terms[i]->resetTerminal();
+            terms[i]->feed("\r\n  pane\r\n  lazy placeholder\r\n",
+                           false);
+        }
+        const double resetMs = wall.elapsed();
+        qint64 after = 0;
+        for (auto *t : terms) after += t->estimatedMemoryBytes();
+        std::printf(
+            "F lazy placeholders x7       memEst %.2f -> %.2f MiB "
+            "(saved %.2f MiB, reset %.1f ms); startup attach "
+            "panes 8 -> 1 (split: 2)\n",
+            before / 1048576.0, after / 1048576.0,
+            (before - after) / 1048576.0, resetMs);
+    }
+    // G: perf off = no counters, no timing (zero overhead gate).
+    perf_log::setEnabled(false);
+    terms[0]->resetPerfStats();
+    terms[0]->feed(piChunk(1));
+    terms[0]->repaint();
+    auto off = terms[0]->perfStats();
+    std::printf("G perf off counters          feedCalls %lld "
+                "paintCalls %lld (want 0/0)\n",
+                (long long)off.feedCalls, (long long)off.paintCalls);
+    return (off.feedCalls == 0 && off.paintCalls == 0) ? 0 : 1;
 }

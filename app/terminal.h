@@ -50,7 +50,7 @@ class TerminalWidget : public QWidget {
 public:
     explicit TerminalWidget(QWidget *parent = nullptr);
     ~TerminalWidget() override;
-    void feed(const QByteArray &data);
+    void feed(const QByteArray &data, bool countPerf = true);
     void resetTerminal();
     // Restore a GhosttyBinary snapshot (local runnerd attach):
     // decode via libghostty-vt snapshot decoder and swap the
@@ -121,8 +121,10 @@ public:
     int cellWidthPx() const { return cellW_; }
     int cellHeightPx() const { return cellH_; }
     bool autoCopy() const { return autoCopy_; }
-    // Lightweight perf diagnostics (batch B item 7): always-on
-    // counters, read by tests/perf_bench.cpp; no UI surface.
+    // Perf diagnostics: counters/timings accumulated only while
+    // perf instrumentation is enabled (perf_log.h; zero overhead
+    // when off). Read by the perf summary logger and
+    // tests/perf_bench.cpp; no UI surface.
     struct PerfStats {
         qint64 feedCalls = 0, feedBytes = 0, feedNs = 0;
         qint64 paintCalls = 0, paintNs = 0;
@@ -130,6 +132,13 @@ public:
     };
     PerfStats perfStats() const { return perf_; }
     void resetPerfStats() { perf_ = PerfStats(); }
+    // Resident memory estimate for this pane: libghostty-vt
+    // primary+alternate resident + image bytes, plus decoded
+    // inline/Kitty images held Qt-side. A placeholder (reset)
+    // pane reports near-empty, which is the lazy-attach saving.
+    qint64 estimatedMemoryBytes() const;
+    // Scrollable rows currently held (scrollback + screen).
+    qint64 scrollbackRows() const;
 signals:
     void inputBytes(const QByteArray &data);
     void gridSizeChanged(int cols, int rows);

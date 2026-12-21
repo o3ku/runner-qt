@@ -36,6 +36,7 @@
 #include <mutex>
 
 #include "box_drawing.h"
+#include "perf_log.h"
 #include "url_detect.h"
 
 #ifndef GHOSTTY_STATIC
@@ -501,6 +502,35 @@ void TerminalWidget::resetTerminal() {
     update();
 }
 
+qint64 TerminalWidget::estimatedMemoryBytes() const {
+    qint64 bytes = 0;
+    if (term_) {
+        GhosttyTerminalMemoryUsage usage{};
+        usage.size = sizeof(usage);
+        if (ghostty_terminal_get(term_,
+                                 GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,
+                                 &usage) == GHOSTTY_SUCCESS)
+            bytes += qint64(usage.primary_resident_bytes +
+                            usage.primary_image_bytes +
+                            usage.alternate_resident_bytes +
+                            usage.alternate_image_bytes);
+    }
+    for (const InlinePlacement &pl : inlineImages_)
+        bytes += pl.image.sizeInBytes();
+    for (const QImage &img : kittyCache_)
+        bytes += img.sizeInBytes();
+    return bytes;
+}
+
+qint64 TerminalWidget::scrollbackRows() const {
+    if (!term_) return 0;
+    GhosttyTerminalScrollbar sb{};
+    if (ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                             &sb) != GHOSTTY_SUCCESS)
+        return 0;
+    return qint64(sb.total);
+}
+
 bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     if (data.isEmpty()) return false;
     GhosttySnapshotDecoder decoder = nullptr;
@@ -596,12 +626,15 @@ void TerminalWidget::setTerminalFont(const QFont &font) {
     update();
 }
 
-void TerminalWidget::feed(const QByteArray &data) {
+void TerminalWidget::feed(const QByteArray &data, bool countPerf) {
     if (data.isEmpty()) return;
+    const bool perf = countPerf && perf_log::enabled();
     QElapsedTimer perfTimer;
-    perfTimer.start();
-    ++perf_.feedCalls;
-    perf_.feedBytes += data.size();
+    if (perf) {
+        perfTimer.start();
+        ++perf_.feedCalls;
+        perf_.feedBytes += data.size();
+    }
     // Track program cursor-style requests (DECSCUSR CSI Ps SP q):
     // while one is in force it wins over the user's cursor style
     // (not blink — that setting is authoritative, see paint);
@@ -635,9 +668,9 @@ void TerminalWidget::feed(const QByteArray &data) {
     // pane (background tab) just advances VT state (measured:
     // 0 paints, ~7 us/chunk) and refreshes on show.
     if (findOpen_ && isVisible()) refreshSearchMatches();
-    ++perf_.updateRequests;
+    if (perf) ++perf_.updateRequests;
     scheduleFeedUpdate();
-    perf_.feedNs += perfTimer.nsecsElapsed();
+    if (perf) perf_.feedNs += perfTimer.nsecsElapsed();
     if (hasFocus()) {
         // Refresh before notifying IME: paint is coalesced, so
         // querying now would otherwise return the pre-feed cursor
@@ -1100,16 +1133,22 @@ static void drawBoxOrBlock(QPainter &painter, const QRect &r,
 }
 
 void TerminalWidget::paintEvent(QPaintEvent *) {
+    const bool perf = perf_log::enabled();
     QElapsedTimer perfTimer;
-    perfTimer.start();
-    ++perf_.paintCalls;
+    if (perf) {
+        perfTimer.start();
+        ++perf_.paintCalls;
+    }
     lastPaintMs_ = animClock_.elapsed();
     paintDirty_ = false;
     struct PaintTimerGuard {
         TerminalWidget *self;
         QElapsedTimer *timer;
-        ~PaintTimerGuard() { self->perf_.paintNs += timer->nsecsElapsed(); }
-    } paintGuard{this, &perfTimer};
+        bool perf;
+        ~PaintTimerGuard() {
+            if (perf) self->perf_.paintNs += timer->nsecsElapsed();
+        }
+    } paintGuard{this, &perfTimer, perf};
     QPainter painter(this);
     // Advance Kitty graphics animations to now and schedule the
     // next frame; ticking mutates image storage, so it runs before

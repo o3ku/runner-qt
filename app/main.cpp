@@ -106,6 +106,8 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "title_tabs.h"
 #include "light_style.h"
 #include "unread_logic.h"
+#include "lazy_attach_logic.h"
+#include "perf_log.h"
 
 // UI font with a sane fallback chain: the chosen family first
 // (default Microsoft YaHei), then YaHei for CJK coverage, then
@@ -244,15 +246,20 @@ static QString slugify(const QString &name) {
 
 // One open session in the center area: a terminal plus, when its
 // tab is split, a header strip (status dot + title + close-pane
-// button). Every pane stays attached to its host session, including
-// in background tabs, so output keeps flowing; closing a pane/tab
-// only detaches, it never kills the session. A session has at most
-// one pane in the whole window (opening it again focuses/moves it).
+// button). Lazy attach (v0.17.0): only the current tab's panes
+// attach; background panes are detached placeholders (terminal
+// reset, scrollback freed) that attach on activation and repaint
+// from the host snapshot. Status/unread/notifications still flow
+// via overview/status events. Closing a pane/tab only detaches,
+// it never kills the session. A session has at most one pane in
+// the whole window (opening it again focuses/moves it).
 struct SessionPane : QWidget {
     QString host, session, title, status = "idle";
     bool unread = false, isShell = false;
     bool attached = false;  // attach sent to the host
     bool snapshotSeen = false; // snapshot/output actually arrived
+    bool placeholderShown = false; // terminal holds only the note
+    QString placeholderNote;       // dedup: same note, no re-feed
     qint64 attachSentAt = 0;   // ms epoch of last attach attempt
     TerminalWidget *term = nullptr;
     QWidget *header = nullptr;
@@ -313,10 +320,22 @@ struct SessionPane : QWidget {
                     : "");
     }
     // Dim note fed into the (blank) terminal while the session is
-    // not attached; the attach snapshot resets it away.
+    // not attached; the attach snapshot resets it away. Resetting
+    // frees scrollback/image memory -- that is the lazy-attach
+    // saving for background tabs. Same title+note is a no-op so
+    // overview ticks never churn a placeholder pane.
     void showPlaceholder(const QString &note) {
+        if (placeholderShown && placeholderNote == note + "|" + title)
+            return;
+        placeholderShown = true;
+        placeholderNote = note + "|" + title;
         term->resetTerminal();
-        term->feed(("\r\n  " + title + "\r\n  " + note + "\r\n").toUtf8());
+        term->feed(("\r\n  " + title + "\r\n  " + note + "\r\n").toUtf8(),
+                   false); // placeholder, not session output
+    }
+    void clearPlaceholder() {
+        placeholderShown = false;
+        placeholderNote.clear();
     }
 };
 
@@ -738,6 +757,23 @@ public:
         restoreTabs();
         layoutRestored_ = true;
         refreshTitleTabs(); // strip reflects restored tabs at once
+        if (perf_log::enabled()) {
+            // Startup attach count: only the restored active
+            // tab's panes will attach (on first overview/connect);
+            // every other restored pane stays a placeholder.
+            int panes = 0, visible = 0;
+            for (int i = 0; i < tabPages_.size(); ++i) {
+                panes += int(tabPages_[i]->panes.size());
+                if (i == tabs_->currentIndex())
+                    visible = int(tabPages_[i]->panes.size());
+            }
+            perf_log::write(QStringLiteral(
+                "startup tabs=%1 panes=%2 visiblePanes=%3 "
+                "backgroundPlaceholders=%4 memEstBytes=%5")
+                .arg(tabPages_.size()).arg(panes).arg(visible)
+                .arg(panes - visible).arg(totalPaneMemoryBytes()));
+            applyPerfEnabled();
+        }
 
         toast_ = new QLabel(this);
         toast_->setObjectName("toast");
@@ -863,13 +899,17 @@ public:
             hostRouteEndpoints_[host] = ev["endpoint"].toString();
             refreshSessionUi();
             refreshDirectTable();
-            // Reconnected (route switch / drop): re-attach every
-            // open pane of this host so all tabs resume. Overview
-            // follows and prunes panes whose session is gone.
+            // Reconnected (route switch / drop): re-attach this
+            // host's panes in the current tab so the visible
+            // session resumes. Background panes stay lazy
+            // placeholders and attach on activation (attachPane
+            // refuses them anyway). Overview follows and prunes
+            // panes whose session is gone.
             if (ev["state"].toString() == "connected") {
                 for (auto *tab : tabPages_)
                     for (auto *pane : tab->panes)
-                        if (pane->host == host)
+                        if (pane->host == host &&
+                            paneInCurrentTab(pane))
                             attachPane(pane);
             }
             if (ev["state"].toString() == "needsPin" && host == pendingPinHost_) {
@@ -901,13 +941,44 @@ public:
                 if (ev["unread"].toBool()) markPaneViewed(pane, true);
                 pane->refreshHeader(flashOn_);
                 refreshTab(tabIndexOfPane(pane));
-                // A resumed session attaches again.
-                if (pane->status != "stopped" && !pane->attached &&
-                    hostStates_.value(host) == "connected")
+                // A resumed session attaches again -- current tab
+                // only; a background pane keeps its placeholder
+                // (status/unread above already updated its tab).
+                if (pane->status == "stopped")
+                    showPanePlaceholder(pane);
+                else if (!pane->attached && paneInCurrentTab(pane) &&
+                         hostStates_.value(host) == "connected")
                     attachPane(pane);
             }
         } else if (type == "snapshot") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+                // In-flight snapshot for a pane since backgrounded
+                // (lazy detach raced it): drop it rather than
+                // resurrecting scrollback memory; activation
+                // re-attaches and gets a fresh snapshot.
+                if (!paneInCurrentTab(pane)) {
+                    pane->attached = false;
+                    pane->snapshotSeen = false;
+                    showPanePlaceholder(pane);
+                    if (perf_log::enabled())
+                        perf_log::write(QStringLiteral(
+                            "snapshot-drop-background host=%1 "
+                            "session=%2").arg(host, pane->session.left(8)));
+                    return;
+                }
+                if (perf_log::enabled()) {
+                    ++perfSnapshotCount_;
+                    perf_log::write(QStringLiteral(
+                        "snapshot host=%1 session=%2 format=%3 "
+                        "bytes=%4 attachToSnapshotMs=%5")
+                        .arg(host, pane->session.left(8),
+                             ev["format"].toString())
+                        .arg(ev["data"].toString().size() * 3 / 4)
+                        .arg(pane->attachSentAt
+                                 ? QDateTime::currentMSecsSinceEpoch() -
+                                       pane->attachSentAt
+                                 : -1));
+                }
                 QByteArray data = QByteArray::fromBase64(ev["data"].toString().toLatin1());
                 int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
                 pane->term->syncGrid();
@@ -927,6 +998,7 @@ public:
                 if (ev["format"].toString() == "ghostty") {
                     pane->attached = true;
                     pane->snapshotSeen = true;
+                    pane->clearPlaceholder();
                     resendViewport(pane);
                     if (pane == focusedPane() && isVisible() && isActiveWindow())
                         pane->term->setFocus();
@@ -940,6 +1012,7 @@ public:
                 pane->term->scrollToBottom();
                 pane->attached = true;
                 pane->snapshotSeen = true;
+                pane->clearPlaceholder();
                 resendViewport(pane);
                 // Only the focused pane grabs keyboard focus; a
                 // background tab attaching must not steal typing.
@@ -950,18 +1023,25 @@ public:
         } else if (type == "resized") {
             // Host accepted a (possibly other-controller) size:
             // adopt it so cursor/content mapping stays true.
-            if (SessionPane *pane = paneFor(host, ev["session"].toString()))
+            if (SessionPane *pane = paneFor(host, ev["session"].toString());
+                pane && paneInCurrentTab(pane))
                 pane->term->setGridSize(ev["cols"].toInt(),
                                         ev["rows"].toInt());
         } else if (type == "output") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+                // Background panes are detached; any in-flight
+                // output is dropped (snapshot on activation is
+                // authoritative), keeping feed/paint at zero.
+                if (!paneInCurrentTab(pane)) return;
                 pane->snapshotSeen = true;
+                pane->clearPlaceholder();
                 pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
             }
         } else if (type == "closed") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 pane->attached = false;
                 pane->status = "stopped";
+                showPanePlaceholder(pane);
                 pane->refreshHeader(flashOn_);
                 refreshTab(tabIndexOfPane(pane));
                 if (tabIndexOfPane(pane) == tabs_->currentIndex())
@@ -1000,15 +1080,19 @@ public:
                     pane->session = session;
                     pane->status = "starting";
                     pane->attached = false;
+                    pane->clearPlaceholder();
                     pruneGuard_[host + "|" + session] =
                         QDateTime::currentMSecsSinceEpoch() + 15000;
+                    // Background restart: stays a placeholder and
+                    // attaches on activation; no focus steal.
                     attachPane(pane);
                     saveLayout();
                     refreshSessionUi();
                 } else if (pane && !session.isEmpty()) {
                     pane->status = "starting";
                     pane->attached = false;
-                    attachPane(pane);
+                    pane->clearPlaceholder();
+                    attachPane(pane); // current-tab only, as above
                     refreshSessionUi();
                 } else if (!session.isEmpty()) {
                     if (const ChatInfo *chat = findChat(host, session)) {
@@ -1174,6 +1258,16 @@ private:
     bool autoCopy_ = false;
     bool layoutRestored_ = false; // saveLayout guard during startup
     bool switchingTabs_ = false;  // reentrancy guard
+    // Perf instrumentation state (perf_log.h): summary timer runs
+    // only while enabled; counters accumulate only then.
+    QTimer *perfTimer_ = nullptr;
+    QMap<QString, TerminalWidget::PerfStats> perfLastByPane_;
+    qint64 perfOverviewCount_ = 0, perfOverviewNs_ = 0;
+    qint64 perfAttachCount_ = 0, perfDetachCount_ = 0,
+           perfSnapshotCount_ = 0;
+    qint64 perfLastOverviewCount_ = 0, perfLastOverviewNs_ = 0;
+    qint64 perfLastAttachCount_ = 0, perfLastDetachCount_ = 0,
+           perfLastSnapshotCount_ = 0;
     QWidget *titleBar_ = nullptr;
     TitleTabBar *titleTabBar_ = nullptr;
     TitleBarButton *plusButton_ = nullptr;
@@ -3123,6 +3217,27 @@ private:
         identityRow->addWidget(identityBtn);
         identityRow->addStretch();
         aboutLayout->addLayout(identityRow);
+        // Hidden perf instrumentation (perf_log.h): off by
+        // default, zero overhead while off. Env RUNNER_QT_PERF
+        // overrides this checkbox for the current run.
+        auto *perfCheck = new QCheckBox(
+            "性能日志（诊断，写入 perf.log）", about);
+        perfCheck->setChecked(perf_log::settingEnabled());
+        perfCheck->setToolTip(
+            "记录 feed/paint/overview 耗时与各标签内存估计到\n" +
+            perf_log::logPath() +
+            "\n（上限 1 MiB，轮转 perf.log.1；环境变量 "
+            "RUNNER_QT_PERF=1/0 可覆盖）");
+        connect(perfCheck, &QCheckBox::toggled, this,
+                [this](bool on) {
+                    QSettings s;
+                    s.setValue("perf/enabled", on);
+                    s.sync();
+                    perf_log::setEnabled(perf_log::resolveEnabled(
+                        perf_log::envOverride(), on));
+                    applyPerfEnabled();
+                });
+        aboutLayout->addWidget(perfCheck);
         auto *shortcutTitle = new QLabel("快捷键", about);
         QFont shortcutFont = shortcutTitle->font();
         shortcutFont.setBold(true);
@@ -3313,6 +3428,8 @@ private:
     }
 
     void onOverview(const QString &host, const QJsonObject &overview) {
+        QElapsedTimer perfTimer;
+        if (perf_log::enabled()) perfTimer.start();
         // Host terminal palette: follow it per pane; absent or
         // malformed reverts to the built-in palette. setPalette
         // no-ops when unchanged, so ticks don't flicker.
@@ -3482,6 +3599,21 @@ private:
                     break;
                 }
             }
+        }
+        if (perf_log::enabled()) {
+            ++perfOverviewCount_;
+            perfOverviewNs_ += perfTimer.nsecsElapsed();
+            perf_log::write(QStringLiteral(
+                "overview host=%1 chats=%2 ms=%3 panes=%4 "
+                "memEstBytes=%5")
+                .arg(host).arg(chats.size())
+                .arg(perfTimer.nsecsElapsed() / 1e6, 0, 'f', 3)
+                .arg([this] {
+                    int n = 0;
+                    for (auto *t : tabPages_) n += int(t->panes.size());
+                    return n;
+                }())
+                .arg(totalPaneMemoryBytes()));
         }
     }
 
@@ -5174,7 +5306,81 @@ private:
                      {"rows", pane->term->rows()}});
     }
 
-    void attachPane(SessionPane *pane) {
+    // ---- lazy attach (v0.17.0) ----
+    bool paneInCurrentTab(SessionPane *pane) {
+        return pane && tabs_ &&
+               tabIndexOfPane(pane) == tabs_->currentIndex() &&
+               tabs_->currentIndex() >= 0;
+    }
+    static QString lazyPlaceholderNote() {
+        return QStringLiteral("未加载（切换到此标签时加载）");
+    }
+    static QString stoppedPlaceholderNote() {
+        return QStringLiteral("会话已停止，右键标签可恢复。");
+    }
+    // Put a non-attached pane into its placeholder state (reset
+    // frees scrollback). No-op for a live current-tab pane: its
+    // snapshot replaces whatever note is showing.
+    void showPanePlaceholder(SessionPane *pane) {
+        switch (lazy_attach::placeholderFor(
+                    paneInCurrentTab(pane),
+                    pane->status.toStdString())) {
+        case lazy_attach::Placeholder::Stopped:
+            pane->showPlaceholder(stoppedPlaceholderNote());
+            break;
+        case lazy_attach::Placeholder::Lazy:
+            pane->showPlaceholder(lazyPlaceholderNote());
+            break;
+        case lazy_attach::Placeholder::None:
+            break;
+        }
+    }
+    qint64 totalPaneMemoryBytes() {
+        qint64 total = 0;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                total += pane->term->estimatedMemoryBytes();
+        return total;
+    }
+    // Attach every pane of the current tab (both split halves)
+    // that needs it. Called on activation (focusPane) only;
+    // overview/connect/status retries call attachPane directly,
+    // which enforces the same current-tab rule.
+    void attachVisiblePanes() {
+        TabPage *tab = activeTab();
+        if (!tab) return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        for (auto *pane : tab->panes) {
+            if (pane->status == "stopped") {
+                showPanePlaceholder(pane);
+            } else if (lazy_attach::shouldAttachOnFocus(
+                           pane->attached, pane->snapshotSeen,
+                           now - pane->attachSentAt)) {
+                attachPane(pane);
+            }
+        }
+    }
+    // Detach every attached pane outside the current tab and
+    // drop it to a placeholder, freeing its scrollback. Runs on
+    // activation; background panes then receive no output and
+    // cost no feed/paint -- status/unread still arrive via
+    // overview/status.
+    void detachBackgroundPanes() {
+        for (int i = 0; i < tabPages_.size(); ++i) {
+            if (i == tabs_->currentIndex()) continue;
+            for (auto *pane : tabPages_[i]->panes) {
+                if (lazy_attach::shouldDetach(false, pane->attached))
+                    detachPane(pane);
+                showPanePlaceholder(pane);
+            }
+        }
+    }
+
+    // Send openSession for a current-tab pane. Background panes
+    // are refused here -- the single choke point every caller
+    // (overview sync, reconnect, status-resume, restart, picker)
+    // funnels through -- and left as placeholders instead.
+    bool attachPane(SessionPane *pane) {
         const ChatInfo *chat = findChat(pane->host, pane->session);
         if (chat) {
             pane->status = chat->status;
@@ -5187,9 +5393,16 @@ private:
                                        chat->title, chat->runtime,
                                        chat->isShell());
         }
-        if (pane->status == "stopped") {
+        if (!lazy_attach::shouldAttach(paneInCurrentTab(pane),
+                                       pane->status.toStdString())) {
+            // Attached-but-backgrounded (should not happen --
+            // activation detaches first): close properly rather
+            // than just dropping the flag.
+            if (pane->attached && !paneInCurrentTab(pane))
+                detachPane(pane);
             pane->attached = false;
-            return;
+            showPanePlaceholder(pane);
+            return false;
         }
         // Grid must match the laid-out widget before attach:
         // a snapshot made for the 80x24 default, then resized,
@@ -5205,12 +5418,131 @@ private:
         pane->attached = true;
         pane->snapshotSeen = false;
         pane->attachSentAt = QDateTime::currentMSecsSinceEpoch();
+        if (perf_log::enabled()) {
+            ++perfAttachCount_;
+            perf_log::write(QStringLiteral(
+                "attach host=%1 session=%2 cols=%3 rows=%4")
+                .arg(pane->host, pane->session.left(8))
+                .arg(pane->term->cols()).arg(pane->term->rows()));
+        }
+        return true;
     }
     void detachPane(SessionPane *pane) {
-        if (!pane->attached) return;
+        if (!pane->attached) return; // lazy pane: nothing to close
         pane->attached = false;
+        pane->snapshotSeen = false;
         sendCommand({{"cmd", "closeSession"}, {"host", pane->host},
                      {"session", pane->session}});
+        if (perf_log::enabled()) {
+            ++perfDetachCount_;
+            perf_log::write(QStringLiteral(
+                "detach host=%1 session=%2")
+                .arg(pane->host, pane->session.left(8)));
+        }
+    }
+
+    // ---- perf summary (only while perf_log is enabled) ----
+    void applyPerfEnabled() {
+        if (perf_log::enabled()) {
+            if (!perfTimer_) {
+                perfTimer_ = new QTimer(this);
+                connect(perfTimer_, &QTimer::timeout, this,
+                        [this] { writePerfSummary(); });
+            }
+            perfTimer_->start(5000);
+            perf_log::write(QStringLiteral(
+                "perf enabled path=%1").arg(perf_log::logPath()));
+        } else if (perfTimer_) {
+            perfTimer_->stop();
+        }
+    }
+    // One summary line per interval (deltas since the last),
+    // plus a per-pane line: feed/paint timings, grid, scrollback
+    // rows and memory estimate, attached vs placeholder.
+    void writePerfSummary() {
+        if (!perf_log::enabled()) return;
+        int panes = 0, attached = 0, placeholders = 0;
+        qint64 memTotal = 0, memAttached = 0, memBackground = 0;
+        TerminalWidget::PerfStats delta;
+        QStringList paneLines;
+        QSet<QString> liveKeys;
+        for (int i = 0; i < tabPages_.size(); ++i) {
+            for (auto *pane : tabPages_[i]->panes) {
+                ++panes;
+                const bool isAttached = pane->attached;
+                if (isAttached) ++attached;
+                if (pane->placeholderShown) ++placeholders;
+                const qint64 mem =
+                    pane->term->estimatedMemoryBytes();
+                memTotal += mem;
+                if (i == tabs_->currentIndex()) memAttached += mem;
+                else memBackground += mem;
+                const QString key = pane->host + "|" + pane->session;
+                liveKeys.insert(key);
+                const auto cur = pane->term->perfStats();
+                const auto last = perfLastByPane_.value(key);
+                perfLastByPane_[key] = cur;
+                delta.feedCalls += cur.feedCalls - last.feedCalls;
+                delta.feedBytes += cur.feedBytes - last.feedBytes;
+                delta.feedNs += cur.feedNs - last.feedNs;
+                delta.paintCalls += cur.paintCalls - last.paintCalls;
+                delta.paintNs += cur.paintNs - last.paintNs;
+                delta.updateRequests +=
+                    cur.updateRequests - last.updateRequests;
+                paneLines.append(QStringLiteral(
+                    "pane host=%1 session=%2 tab=%3 current=%4 "
+                    "attached=%5 placeholder=%6 status=%7 "
+                    "grid=%8x%9 scrollRows=%10 memEstBytes=%11 "
+                    "feedCalls=%12 feedBytes=%13 feedMs=%14 "
+                    "paintCalls=%15 paintMs=%16")
+                    .arg(pane->host, pane->session.left(8))
+                    .arg(i).arg(i == tabs_->currentIndex() ? 1 : 0)
+                    .arg(isAttached ? 1 : 0)
+                    .arg(pane->placeholderShown ? 1 : 0)
+                    .arg(pane->status)
+                    .arg(pane->term->cols()).arg(pane->term->rows())
+                    .arg(pane->term->scrollbackRows()).arg(mem)
+                    .arg(cur.feedCalls - last.feedCalls)
+                    .arg(cur.feedBytes - last.feedBytes)
+                    .arg((cur.feedNs - last.feedNs) / 1e6, 0, 'f', 3)
+                    .arg(cur.paintCalls - last.paintCalls)
+                    .arg((cur.paintNs - last.paintNs) / 1e6, 0, 'f', 3));
+            }
+        }
+        for (auto it = perfLastByPane_.begin();
+             it != perfLastByPane_.end();) {
+            if (!liveKeys.contains(it.key()))
+                it = perfLastByPane_.erase(it);
+            else
+                ++it;
+        }
+        perf_log::write(QStringLiteral(
+            "summary tabs=%1 panes=%2 attached=%3 placeholders=%4 "
+            "memEstBytes=%5 memCurrentBytes=%6 memBackgroundBytes=%7 "
+            "feedCalls=%8 feedBytes=%9 feedMs=%10 paintCalls=%11 "
+            "paintMs=%12 updateRequests=%13 overviewCount=%14 "
+            "overviewMs=%15 attachCount=%16 detachCount=%17 "
+            "snapshotCount=%18")
+            .arg(tabPages_.size()).arg(panes).arg(attached)
+            .arg(placeholders).arg(memTotal).arg(memAttached)
+            .arg(memBackground)
+            .arg(delta.feedCalls).arg(delta.feedBytes)
+            .arg(delta.feedNs / 1e6, 0, 'f', 3)
+            .arg(delta.paintCalls)
+            .arg(delta.paintNs / 1e6, 0, 'f', 3)
+            .arg(delta.updateRequests)
+            .arg(perfOverviewCount_ - perfLastOverviewCount_)
+            .arg((perfOverviewNs_ - perfLastOverviewNs_) / 1e6,
+                 0, 'f', 3)
+            .arg(perfAttachCount_ - perfLastAttachCount_)
+            .arg(perfDetachCount_ - perfLastDetachCount_)
+            .arg(perfSnapshotCount_ - perfLastSnapshotCount_));
+        for (const QString &line : paneLines) perf_log::write(line);
+        perfLastOverviewCount_ = perfOverviewCount_;
+        perfLastOverviewNs_ = perfOverviewNs_;
+        perfLastAttachCount_ = perfAttachCount_;
+        perfLastDetachCount_ = perfDetachCount_;
+        perfLastSnapshotCount_ = perfSnapshotCount_;
     }
 
     // (Re)build a tab page's layout from its panes: single pane
@@ -5279,12 +5611,19 @@ private:
 
     // Make `pane` the focused pane of its tab (activating the tab)
     // and sync current session + titlebar tab state.
+    // Activation entry point (tab switch, picker, notification,
+    // close-neighbor, split focus): lazy attach swaps here --
+    // background panes detach to placeholders, the newly current
+    // tab's panes attach and repaint from snapshot. markViewed
+    // fires only from here / window activation, never from
+    // background overview or attach.
     void focusPane(SessionPane *pane, bool grabFocus) {
         int index = tabIndexOfPane(pane);
         if (index < 0) return;
         TabPage *tab = tabPages_[index];
         tab->focused = int(tab->panes.indexOf(pane));
-        if (tabs_->currentIndex() != index) {
+        const int fromIndex = tabs_->currentIndex();
+        if (fromIndex != index) {
             switchingTabs_ = true;
             tabs_->setCurrentIndex(index);
             switchingTabs_ = false;
@@ -5292,6 +5631,20 @@ private:
         centerStack_->setCurrentWidget(tabs_);
         currentHost_ = pane->host;
         currentSession_ = pane->session;
+        // Startup restore (layoutRestored_ still false): panes
+        // are placeholders already and the core is not up yet;
+        // the first overview/connect attaches the active tab.
+        if (layoutRestored_) {
+            detachBackgroundPanes();
+            attachVisiblePanes();
+            if (perf_log::enabled() && fromIndex != index)
+                perf_log::write(QStringLiteral(
+                    "tab-switch from=%1 to=%2 panes=%3 "
+                    "memEstBytes=%4")
+                    .arg(fromIndex).arg(index)
+                    .arg(tab->panes.size())
+                    .arg(totalPaneMemoryBytes()));
+        }
         refreshTab(index);
         // Visible panes may have resized while hidden: re-send
         // their viewports once layout settles.
@@ -5343,8 +5696,9 @@ private:
         if (SessionPane *pane = paneFor(chat.host, chat.session)) {
             pane->title = chat.title;
             pane->status = chat.status;
-            if (!pane->attached && chat.status != "stopped")
-                attachPane(pane);
+            // Activation attaches (lazy placeholder -> snapshot);
+            // attaching before focusing would be refused as a
+            // background pane.
             focusPane(pane, true);
             if (chat.status == "stopped")
                 showToast("会话已停止，右键标签可恢复");
@@ -5363,14 +5717,9 @@ private:
                                    chat.title, chat.runtime,
                                    chat.isShell());
         addTab(pane);
-        if (chat.status == "stopped") {
-            pane->showPlaceholder("会话已停止，右键标签可恢复。");
-            focusPane(pane, true);
+        focusPane(pane, true); // attaches, or stopped placeholder
+        if (chat.status == "stopped")
             showToast("会话已停止，右键标签可恢复");
-            return;
-        }
-        attachPane(pane);
-        focusPane(pane, true);
     }
 
     // Open `chat` as the second pane of the active tab (or move its
@@ -5398,11 +5747,7 @@ private:
                                    chat.title, chat.runtime,
                                    chat.isShell());
         insertPaneIntoSplit(tab, pane, orientation);
-        if (chat.status == "stopped")
-            pane->showPlaceholder("会话已停止，右键标签可恢复。");
-        else
-            attachPane(pane);
-        focusPane(pane, true);
+        focusPane(pane, true); // visible split pane attaches
     }
 
     void insertPaneIntoSplit(TabPage *tab, SessionPane *pane,
@@ -5571,7 +5916,8 @@ private:
     }
 
     // Overview is authoritative for a host: update its panes'
-    // title/status, attach resumed/unattached ones, and prune
+    // title/status, attach resumed/unattached current-tab ones,
+    // keep background ones as placeholders, and prune
     // panes whose session no longer exists (archived elsewhere, or
     // a restored tab for a deleted session).
     void syncPanesWithOverview(const QString &host,
@@ -5610,14 +5956,17 @@ private:
             // Attached-but-no-snapshot means the attach was lost
             // (sent before the local pipe connected) or the
             // snapshot failed: retry throttled instead of leaving
-            // a blank pane forever.
-            if (chat->status != "stopped" &&
+            // a blank pane forever. Current tab only (lazy
+            // attach): background panes keep title/status/unread
+            // from this overview and stay placeholders.
+            if (chat->status != "stopped" && paneInCurrentTab(pane) &&
                 (!pane->attached ||
                  (!pane->snapshotSeen &&
                   QDateTime::currentMSecsSinceEpoch() -
                           pane->attachSentAt > 5000)))
                 attachPane(pane);
             if (chat->status == "stopped") pane->attached = false;
+            if (!pane->attached) showPanePlaceholder(pane);
         }
         refreshAllTabs();
     }
@@ -5691,7 +6040,7 @@ private:
                 QString title = titles.value(host + "|" + session);
                 if (title.isEmpty()) title = session.left(8);
                 SessionPane *pane = makePane(host, session, title);
-                pane->showPlaceholder("正在恢复会话…（节点离线时保持等待）");
+                pane->showPlaceholder(lazyPlaceholderNote());
                 if (!tab) {
                     tab = addTab(pane);
                 } else {
@@ -5899,6 +6248,7 @@ int main(int argc, char *argv[]) {
         app.setStyle(fusion);
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
+    perf_log::init(); // env RUNNER_QT_PERF / perf/enabled, default off
     app.setWindowIcon(runnerIcon("app-icon.png"));
     app.setStyleSheet(kLightStyle);
     QSettings settings;

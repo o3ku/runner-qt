@@ -14,9 +14,39 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.5)
+## Status (prototype 0.17.0)
 
 Working (pending device verification on Windows):
+- Lazy attach + perf log (v0.17.0): only the current tab's panes
+  (both split halves) attach; restored/background tabs are
+  detached placeholders (terminal reset, scrollback freed,
+  "未加载（切换到此标签时加载）") that attach on activation and
+  repaint from the host snapshot -- local GhosttyBinary or remote
+  VT replay, same paths as reopening. Switching away detaches
+  (closeSession) and drops scrollback/selection/find state, so
+  switching back costs a snapshot. Status/unread/notifications
+  keep flowing via overview/status (independent of attach);
+  markViewed still fires only on actual viewing. Reconnect,
+  overview sync and status-resume attach current-tab panes only;
+  in-flight snapshot/output for a backgrounded pane is dropped;
+  closing a background tab sends no closeSession. Hidden perf
+  instrumentation: env RUNNER_QT_PERF=1 (0 forces off) or
+  Settings -> 关于 -> 性能日志 (default off, zero overhead while
+  off -- no timers, no feed/paint timing, no summary timer).
+  While on, %APPDATA%\syrr\RunnerQt\perf.log gets startup
+  (tabs/panes/visible/background placeholders), attach/detach/
+  snapshot (bytes, attach->snapshot ms), tab-switch and overview
+  (chats, ms) lines plus a 5 s summary + per-pane lines
+  (feed/paint calls/bytes/ms deltas, grid, scrollback rows,
+  libghostty-vt resident memory estimate, attached vs
+  placeholder); capped at 1 MiB, rotating to perf.log.1.
+  Measured (tests/perf_bench.cpp, offscreen Linux VM): 8 panes
+  holding scrollback after 1 MiB-class bursts = 73.51 MiB
+  estimated, background 7 reset to placeholders = 7.20 MiB
+  (saved 66.31 MiB, reset 5 ms); startup attach panes 8 -> 1
+  (2 when the active tab is split); perf-off feed/paint counters
+  stay 0. Background output feed/paint is now zero by
+  construction (previously ~7.6 us/chunk feed, 0 paints).
 - Box-drawing fix (v0.16.4): table borders (─│┌┬...) and block
   elements are drawn procedurally filling the whole cell, like
   Ghostty, instead of via font glyphs whose advance differs from
@@ -223,8 +253,9 @@ Working (pending device verification on Windows):
   title, close-pane ×), the focused pane gets an accent top
   border, Ctrl+Shift+W closes the focused pane, Ctrl+Shift+[ / ]
   switch pane focus, tab context menu can unsplit / close others.
-  All panes stay attached, so background tabs keep receiving
-  output. Open tabs, split arrangement/sizes, active tab
+  Only the current tab's panes stay attached (lazy attach,
+  v0.17.0 above); background tabs are placeholders whose
+  status/unread still update. Open tabs, split arrangement/sizes, active tab
   and focused pane persist in QSettings and restore on restart —
   panes whose session no longer exists are pruned when their
   host's overview arrives, offline hosts keep their tabs waiting

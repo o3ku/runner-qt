@@ -65,6 +65,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
+          .\build\lazy-attach-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "lazy-attach-logic-test failed" }
+          .\build\perf-log-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "perf-log-test failed" }
           .\build\agent-discovery-test.exe
           if ($LASTEXITCODE -ne 0) { throw "agent-discovery-test failed" }
           .\build\win-toast-test.exe
