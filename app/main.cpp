@@ -6426,6 +6426,10 @@ int main(int argc, char *argv[]) {
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
     perf_log::init(); // env RUNNER_QT_PERF / perf/enabled, default off
+    if (perf_log::enabled())
+        perf_log::write(QStringLiteral("startup begin pid=%1 ms=%2")
+                            .arg(QCoreApplication::applicationPid())
+                            .arg(startupTimer.elapsed()));
     // Single instance (v0.20.0): a second launch wakes the
     // existing window and exits before building anything (no
     // duplicate enrollment / session fight). The update-restart
@@ -6469,6 +6473,12 @@ int main(int argc, char *argv[]) {
             singleInstance.listen(true);
         }
     }
+    if (perf_log::enabled())
+        perf_log::write(QStringLiteral(
+            "startup singleInstance pid=%1 primary=%2 ms=%3")
+            .arg(QCoreApplication::applicationPid())
+            .arg(singleInstance.isPrimary() ? 1 : 0)
+            .arg(startupTimer.elapsed()));
     app.setWindowIcon(runnerIcon("app-icon.png"));
     app.setStyleSheet(kLightStyle);
     QSettings settings;
@@ -6491,10 +6501,11 @@ int main(int argc, char *argv[]) {
                      &window, [&window] { window.wakeExisting(); });
     if (perf_log::enabled())
         perf_log::write(QStringLiteral(
-            "startup windowCtorMs=%1 primary=%2 restarted=%3")
+            "startup windowCtorMs=%1 primary=%2 restarted=%3 pid=%4")
             .arg(startupTimer.elapsed())
             .arg(singleInstance.isPrimary() ? 1 : 0)
-            .arg(restarted ? 1 : 0));
+            .arg(restarted ? 1 : 0)
+            .arg(QCoreApplication::applicationPid()));
     QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
                    settings.value("font/termSize", 11).toInt());
     window.applyTerminalFont(termFont);
