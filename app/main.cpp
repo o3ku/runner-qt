@@ -2580,9 +2580,11 @@ private:
         auto *pages = new QStackedWidget(body);
         auto *navGroup = new QButtonGroup(nav);
         navGroup->setExclusive(true);
-        QStringList categories = {"外观", "终端", "通知", "连接",
-                                  "Agents", "终端类型", "账户", "关于"};
-        if (updateAvailable_) categories[7] += " ●"; // update badge
+        // Official Runner shape: Remote access lives inside
+        // the account page, not as its own category.
+        QStringList categories = {"外观", "终端", "通知", "Agents",
+                                  "终端类型", "账户", "关于"};
+        if (updateAvailable_) categories[6] += " ●"; // update badge
         for (int i = 0; i < categories.size(); ++i) {
             auto *btn = new QPushButton(categories[i], nav);
             btn->setObjectName("settingsNavButton");
@@ -2790,7 +2792,7 @@ private:
         // save into core state, live channels re-race on change)
         auto *directPage = new QWidget(pages);
         auto *dLayout = new QVBoxLayout(directPage);
-        dLayout->setContentsMargins(20, 16, 20, 16);
+        dLayout->setContentsMargins(0, 0, 0, 0);
         auto *localCheck = new QCheckBox(
             "连接本地 Runner 进程（本机节点，connect-only）", directPage);
         localCheck->setChecked(localEnabled_);
@@ -2854,7 +2856,8 @@ private:
             emptyNote->setWordWrap(true);
             dLayout->addWidget(emptyNote);
         }
-        pages->addWidget(directPage);
+        // directPage is embedded into the account page below
+        // (Remote access section), not a settings page itself.
 
         // Agents / 终端类型 CRUD tables
         auto makeCrudPage = [pages](const QStringList &headers,
@@ -3040,10 +3043,18 @@ private:
         auto *account = new QWidget(pages);
         auto *accLayout = new QVBoxLayout(account);
         accLayout->setContentsMargins(20, 16, 20, 16);
+        auto accTitle = [account](const QString &text) {
+            auto *label = new QLabel(text, account);
+            QFont f = label->font();
+            f.setBold(true);
+            label->setFont(f);
+            return label;
+        };
+        accLayout->addWidget(accTitle("账户"));
         accLayout->addWidget(new QLabel(
             enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                       : "未注册", account));
-        accLayout->addWidget(new QLabel("已配对节点", account));
+        accLayout->addWidget(accTitle("已配对节点"));
         auto *pairedModel = new QStringListModel(account);
         auto *pairedList = new QListView(account);
         pairedList->setModel(pairedModel);
@@ -3059,7 +3070,8 @@ private:
             }
         }
         pairedModel->setStringList(pairedNames);
-        accLayout->addWidget(pairedList, 1);
+        pairedList->setMaximumHeight(110);
+        accLayout->addWidget(pairedList);
         auto *unpair = new QPushButton("解除选中节点配对", account);
         unpair->setEnabled(false);
         connect(pairedList->selectionModel(),
@@ -3077,11 +3089,17 @@ private:
             showToast("已解除配对：" + name);
         });
         accLayout->addWidget(unpair);
+        accLayout->addWidget(accTitle("Remote access（远程访问）"));
+        directPage->setParent(account);
+        accLayout->addWidget(directPage, 1);
         pages->addWidget(account);
         // 关于 (version + the full shortcut list)
         auto *about = new QWidget(pages);
         auto *aboutLayout = new QVBoxLayout(about);
         aboutLayout->setContentsMargins(20, 16, 20, 16);
+        auto *aboutLogo = new QLabel(about);
+        aboutLogo->setPixmap(runnerIcon("app-icon.png").pixmap(48, 48));
+        aboutLayout->addWidget(aboutLogo);
         aboutLayout->addWidget(new QLabel(
             QString("RunnerQt v%1\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
                 .arg(rq_core_version()).arg(rq_abi_version()), about));
@@ -4568,8 +4586,8 @@ private:
     }
     QVector<PaletteItem> buildSettingsItems() {
         QVector<PaletteItem> items;
-        const QStringList cats = {"外观", "终端", "通知", "连接",
-                                  "Agents", "终端类型", "账户", "关于"};
+        const QStringList cats = {"外观", "终端", "通知", "Agents",
+                                  "终端类型", "账户", "关于"};
         for (int i = 0; i < cats.size(); ++i) {
             PaletteItem item;
             item.title = "设置：" + cats[i];
@@ -4948,7 +4966,7 @@ private:
                 "computers hosts nodes 电脑 节点");
         addMenu("Chats…", "菜单 · 全部会话", "", "bot.svg",
                 "palette-chats", "chats sessions 会话");
-        addMenu("设置…", "菜单 · 外观 / 终端 / 通知 / 连接 / Agents",
+        addMenu("设置…", "菜单 · 外观 / 终端 / 通知 / Agents / 账户",
                 "Ctrl+,", "settings.svg", "palette-settings",
                 "settings preferences 设置");
         addMenu("新建…", "菜单 · 在各电脑新建 Agent / 终端", "",
@@ -5073,7 +5091,7 @@ private:
             "settings preferences 设置", [this] { openSettings(); });
         add("查看快捷键一览", "操作 · 设置 → 关于", "",
             runnerIcon("settings.svg"), "shortcuts keys 快捷键",
-            [this] { openSettings(7); });
+            [this] { openSettings(6); });
         add("发送测试通知", "操作 · Windows 通知", "",
             runnerIcon("message-square.svg"),
             "test notification 通知",

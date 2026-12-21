@@ -1,5 +1,10 @@
 # runner-qt
 
+> **Disclaimer:** runner-qt is a simplified, personal customized
+> client built for personal use only. It is **not affiliated with,
+> endorsed by, or part of the official Runner project/repository**
+> (yicheng47/runner). For the official client, use Runner itself.
+
 A Qt desktop client for Runner, with a UI owned by its user instead of
 the upstream GPUI app. Rust protocol core + Qt Widgets UI.
 
