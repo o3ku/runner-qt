@@ -9,6 +9,13 @@
 // wakeRequested() and the caller foregrounds its window (the
 // enrollment-gate policy lives in main.cpp, not here).
 //
+// Windows note: named pipes allow multiple server instances,
+// so QLocalServer::listen alone does NOT enforce uniqueness
+// there (verified in CI: a second listen on the same name
+// succeeds). Primary ownership is therefore claimed with a
+// named mutex on Windows; the pipe is only the wake transport.
+// On unix the socket file already enforces uniqueness.
+//
 // Failure policy: single-instance is a convenience, never a
 // startup blocker. If neither waking nor listening works (pipe
 // ACL, another user's instance, stale socket), the caller
@@ -19,15 +26,28 @@
 #include <QDir>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QThread>
 #include <utility>
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 class SingleInstance : public QObject {
     Q_OBJECT
 public:
     explicit SingleInstance(QString name, QObject *parent = nullptr)
         : QObject(parent), name_(std::move(name)) {}
+    ~SingleInstance() override {
+#ifdef Q_OS_WIN
+        if (mutex_) CloseHandle(static_cast<HANDLE>(mutex_));
+#endif
+    }
 
     // Default per-user name: same user + same home directory =>
     // same pipe; a different user on the same machine gets their
@@ -42,14 +62,24 @@ public:
     // True when a primary instance answered and was asked to
     // wake: the caller should exit without building a window.
     bool tryWakeExisting(int timeoutMs = 400) {
-        QLocalSocket socket;
-        socket.connectToServer(name_);
-        if (!socket.waitForConnected(timeoutMs)) return false;
-        socket.write("wake\n");
-        socket.flush();
-        socket.waitForBytesWritten(timeoutMs);
-        socket.disconnectFromServer();
-        return true;
+        // Retry until the deadline: a simultaneous launch may
+        // have claimed primary (mutex) a moment before its pipe
+        // starts listening.
+        QElapsedTimer deadline;
+        deadline.start();
+        for (;;) {
+            QLocalSocket socket;
+            socket.connectToServer(name_);
+            if (socket.waitForConnected(100)) {
+                socket.write("wake\n");
+                socket.flush();
+                socket.waitForBytesWritten(timeoutMs);
+                socket.disconnectFromServer();
+                return true;
+            }
+            if (deadline.elapsed() >= timeoutMs) return false;
+            QThread::msleep(50);
+        }
     }
 
     // Become the primary. Removes a stale socket file left by a
@@ -65,6 +95,20 @@ public:
     // would unlink the still-running old instance and both
     // would believe they are primary.
     bool listen(bool removeStale = false) {
+#ifdef Q_OS_WIN
+        if (!mutex_) {
+            const std::wstring mutexName =
+                (QStringLiteral("Local\\") + name_).toStdWString();
+            HANDLE handle = CreateMutexW(nullptr, FALSE,
+                                         mutexName.c_str());
+            if (!handle) return false;
+            if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                CloseHandle(handle);
+                return false; // another primary owns it
+            }
+            mutex_ = handle;
+        }
+#endif
         server_ = new QLocalServer(this);
         server_->setSocketOptions(QLocalServer::UserAccessOption);
         connect(server_, &QLocalServer::newConnection, this,
@@ -76,6 +120,12 @@ public:
         }
         delete server_;
         server_ = nullptr;
+#ifdef Q_OS_WIN
+        if (mutex_) {
+            CloseHandle(static_cast<HANDLE>(mutex_));
+            mutex_ = nullptr;
+        }
+#endif
         return false;
     }
 
@@ -102,4 +152,5 @@ private:
 
     QString name_;
     QLocalServer *server_ = nullptr;
+    void *mutex_ = nullptr; // Windows HANDLE, primary claim
 };
