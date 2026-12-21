@@ -94,6 +94,16 @@ public:
     };
     static Settings loadSettings();
     void applySettings(const Settings &settings);
+    // Adaptive scrollback (v0.19.0, scrollback_budget.h): the
+    // user setting above is the full allowance; the main window
+    // assigns each pane an effective cap -- full for current-tab
+    // panes, a shared reduced pool for background/placeholder
+    // panes -- and restores the full setting before a pane
+    // re-attaches. Defaults to the full user setting.
+    void setScrollbackBudget(int lines);
+    int effectiveScrollbackLines() const {
+        return effectiveScrollbackLines_;
+    }
     Settings settings() const { return settings_; }
     void bellEffect(); // BEL effect per settings (library callback)
     void setTerminalFont(const QFont &font);
@@ -188,6 +198,7 @@ private:
     QString preedit_;
     bool autoCopy_ = false;
     Settings settings_;
+    int effectiveScrollbackLines_ = 10000; // see setScrollbackBudget
     QVector<uint32_t> wordBoundary_; // cached delimiter scalars
     bool programCursor_ = false; // DECSCUSR seen since last reset
     bool blinkPhase_ = true;

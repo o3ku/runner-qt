@@ -14,9 +14,36 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.18.0)
+## Status (prototype 0.19.0)
 
 Working (pending device verification on Windows):
+- Glyph cache + adaptive scrollback (v0.19.0): text runs are
+  shaped once with QTextLayout and their QGlyphRuns cached in
+  one shared LRU (4096 entries / 8 MiB estimated, all panes);
+  repaints draw cached glyphs instead of re-shaping via
+  drawText. Admission is immediate on full paints and two-hit
+  on dirty-row paints, so streaming one-off text (counters,
+  spinners) stays on drawText and never churns the cache.
+  Invalidated on terminal-font, palette/theme (incl. OSC
+  palette) and device-pixel-ratio changes. CJK, emoji/ZWJ,
+  combining marks and ligatures keep exact drawText shaping
+  (pixel-equality tested, incl. DPR 1.25/2); box/block drawing
+  stays procedural. An alpha atlas was rejected: it loses Qt's
+  gamma-corrected blending against the cell background.
+  Measured (Linux VM, perf-bench K/I): rich-content full paint
+  4.76 -> 2.94 ms, log-content full paint 2.16 -> 1.70 ms,
+  one-row partial 0.50 -> 0.43 ms. Scrollback: current-tab
+  panes (both split halves) keep the full user setting;
+  background/placeholder panes share a reduced pool
+  (per pane min(256, setting, min(setting, 8192)/background
+  panes)), so the total retained-line cap is at most
+  2*setting + min(setting, 8192) however many tabs are open.
+  Activation/attach restores the full setting before the
+  snapshot arrives; settings changes rebalance every pane.
+  Measured (perf-bench L, 8 panes fed 1 MiB each): cap lines
+  80000 -> 11792, resident estimate 78.81 -> 12.50 MiB.
+  libghostty-vt prunes at page granularity, so a 256-line cap
+  retained 417 rows in tests (cap + screen + page slack).
 - Input fast path + dirty-row rendering + IME freeze (v0.18.0):
   key input goes Qt -> core as raw bytes (new rq_input ABI 3,
   no QJsonObject/base64/QJsonDocument per key; host/session

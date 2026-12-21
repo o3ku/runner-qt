@@ -106,7 +106,9 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "title_tabs.h"
 #include "light_style.h"
 #include "unread_logic.h"
+#include "glyph_cache.h"
 #include "lazy_attach_logic.h"
+#include "scrollback_budget.h"
 #include "perf_log.h"
 
 // UI font with a sane fallback chain: the chosen family first
@@ -835,6 +837,7 @@ public:
                         ? hostPalettes_.value(pane->host)
                         : session_actions_logic::Palette{});
             }
+        rebalanceScrollback();
     }
 
     // Agents offered for new sessions on `host`: enabled ones,
@@ -958,8 +961,10 @@ public:
                 // A resumed session attaches again -- current tab
                 // only; a background pane keeps its placeholder
                 // (status/unread above already updated its tab).
-                if (pane->status == "stopped")
+                if (pane->status == "stopped") {
                     showPanePlaceholder(pane);
+                    rebalanceScrollback();
+                }
                 else if (!pane->attached && paneInCurrentTab(pane) &&
                          hostStates_.value(host) == "connected")
                     attachPane(pane);
@@ -1056,6 +1061,7 @@ public:
                 pane->attached = false;
                 pane->status = "stopped";
                 showPanePlaceholder(pane);
+                rebalanceScrollback();
                 pane->refreshHeader(flashOn_);
                 refreshTab(tabIndexOfPane(pane));
                 if (tabIndexOfPane(pane) == tabs_->currentIndex())
@@ -5330,6 +5336,33 @@ private:
                tabIndexOfPane(pane) == tabs_->currentIndex() &&
                tabs_->currentIndex() >= 0;
     }
+    // Adaptive scrollback (v0.19.0, scrollback_budget.h):
+    // current-tab live panes get the full user setting;
+    // background panes and stopped placeholders share the
+    // reduced pool, bounding the total retained-line cap
+    // across all panes. Idempotent; called on activation
+    // (before detach/attach, so a restored pane is back at
+    // full before its snapshot arrives), on attach, on
+    // settings change, and when panes come/go or stop.
+    void rebalanceScrollback() {
+        int current = 0, background = 0;
+        for (int i = 0; i < tabPages_.size(); ++i)
+            for (auto *pane : tabPages_[i]->panes)
+                if (i == tabs_->currentIndex() &&
+                    pane->status != "stopped")
+                    ++current;
+                else
+                    ++background;
+        const auto plan = scrollback_budget::plan(
+            termSettings_.scrollbackLines, current, background);
+        for (int i = 0; i < tabPages_.size(); ++i)
+            for (auto *pane : tabPages_[i]->panes)
+                pane->term->setScrollbackBudget(
+                    i == tabs_->currentIndex() &&
+                            pane->status != "stopped"
+                        ? plan.currentLines
+                        : plan.backgroundLines);
+    }
     static QString lazyPlaceholderNote() {
         return QStringLiteral("未加载（切换到此标签时加载）");
     }
@@ -5422,6 +5455,10 @@ private:
             showPanePlaceholder(pane);
             return false;
         }
+        // Full scrollback allowance back before the snapshot
+        // arrives (a stopped placeholder was on the reduced
+        // pool; activation already rebalanced the common case).
+        rebalanceScrollback();
         // Grid must match the laid-out widget before attach:
         // a snapshot made for the 80x24 default, then resized,
         // leaves pwsh prompts/cursor split across grids.
@@ -5510,7 +5547,8 @@ private:
                 paneLines.append(QStringLiteral(
                     "pane host=%1 session=%2 tab=%3 current=%4 "
                     "attached=%5 placeholder=%6 status=%7 "
-                    "grid=%8x%9 scrollRows=%10 memEstBytes=%11 "
+                    "grid=%8x%9 scrollRows=%10 scrollCap=%17 "
+                    "memEstBytes=%11 "
                     "feedCalls=%12 feedBytes=%13 feedMs=%14 "
                     "paintCalls=%15 paintMs=%16")
                     .arg(pane->host, pane->session.left(8))
@@ -5524,7 +5562,8 @@ private:
                     .arg(cur.feedBytes - last.feedBytes)
                     .arg((cur.feedNs - last.feedNs) / 1e6, 0, 'f', 3)
                     .arg(cur.paintCalls - last.paintCalls)
-                    .arg((cur.paintNs - last.paintNs) / 1e6, 0, 'f', 3));
+                    .arg((cur.paintNs - last.paintNs) / 1e6, 0, 'f', 3)
+                    .arg(pane->term->effectiveScrollbackLines()));
             }
         }
         for (auto it = perfLastByPane_.begin();
@@ -5540,7 +5579,8 @@ private:
             "feedCalls=%8 feedBytes=%9 feedMs=%10 paintCalls=%11 "
             "paintMs=%12 updateRequests=%13 overviewCount=%14 "
             "overviewMs=%15 attachCount=%16 detachCount=%17 "
-            "snapshotCount=%18")
+            "snapshotCount=%18 glyphEntries=%19 glyphEstBytes=%20 "
+            "glyphHits=%21 glyphMisses=%22")
             .arg(tabPages_.size()).arg(panes).arg(attached)
             .arg(placeholders).arg(memTotal).arg(memAttached)
             .arg(memBackground)
@@ -5554,7 +5594,11 @@ private:
                  0, 'f', 3)
             .arg(perfAttachCount_ - perfLastAttachCount_)
             .arg(perfDetachCount_ - perfLastDetachCount_)
-            .arg(perfSnapshotCount_ - perfLastSnapshotCount_));
+            .arg(perfSnapshotCount_ - perfLastSnapshotCount_)
+            .arg(glyphcache::shared().stats().entries)
+            .arg(glyphcache::shared().stats().estBytes)
+            .arg(glyphcache::shared().stats().hits)
+            .arg(glyphcache::shared().stats().misses));
         for (const QString &line : paneLines) perf_log::write(line);
         perfLastOverviewCount_ = perfOverviewCount_;
         perfLastOverviewNs_ = perfOverviewNs_;
@@ -5649,6 +5693,10 @@ private:
         centerStack_->setCurrentWidget(tabs_);
         currentHost_ = pane->host;
         currentSession_ = pane->session;
+        // Scrollback roles first: the newly current tab is back
+        // at the full user setting before attach/snapshot, the
+        // rest drop to the background pool.
+        rebalanceScrollback();
         // Startup restore (layoutRestored_ still false): panes
         // are placeholders already and the core is not up yet;
         // the first overview/connect attaches the active tab.
@@ -5828,6 +5876,7 @@ private:
                 focusPane(tab->panes[tab->focused], hadFocus);
         }
         refreshTitleTabs();
+        rebalanceScrollback();
         saveLayout();
     }
 

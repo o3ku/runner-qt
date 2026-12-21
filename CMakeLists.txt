@@ -351,3 +351,35 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME dirty-paint COMMAND dirty-paint-test)
+
+# Glyph-run cache: pixel equality vs drawText, admission, bounds,
+# invalidation (QtWidgets only, header-only cache).
+add_executable(glyph-cache-test tests/glyph_cache_test.cpp)
+target_include_directories(glyph-cache-test PRIVATE app)
+target_link_libraries(glyph-cache-test PRIVATE Qt6::Widgets)
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(glyph-cache-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(glyph-cache-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME glyph-cache COMMAND glyph-cache-test)
+
+# Adaptive scrollback budget: plan math + real-widget retention.
+add_executable(scrollback-budget-test tests/scrollback_budget_test.cpp
+               app/terminal.cpp)
+target_include_directories(scrollback-budget-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(scrollback-budget-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(scrollback-budget-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(scrollback-budget-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(scrollback-budget-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(scrollback-budget-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME scrollback-budget COMMAND scrollback-budget-test)

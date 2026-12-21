@@ -20,6 +20,11 @@
 //  I dirty-row paint: one-row rewrite + repaint (partial) vs
 //    same feed + forced full repaint.
 //  J blink paint: repaint with nothing dirty (blit + overlay).
+//  K glyph cache: forced full repaint of rich content, cache
+//    disabled (drawText) vs warm cache (drawGlyphRun).
+//  L scrollback budget: memory estimate, all panes at the full
+//    user cap vs 1 current full + background pool (fed, worst
+//    case) and vs placeholder reset (the app state).
 // Rates are extrapolated to "% of one core at N chunks/s/pane".
 #include <QApplication>
 #include <QJsonDocument>
@@ -32,7 +37,9 @@
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
+#include "glyph_cache.h"
 #include "perf_log.h"
+#include "scrollback_budget.h"
 #include "terminal.h"
 
 // One pi-like streaming chunk: spinner/status line rewritten in
@@ -302,6 +309,92 @@ int main(int argc, char **argv) {
             "panes 8 -> 1 (split: 2)\n",
             before / 1048576.0, after / 1048576.0,
             (before - after) / 1048576.0, resetMs);
+    }
+    // K: glyph cache A/B. Rich static content (CJK, box, emoji,
+    // ligatures, colours), forced full repaint x200 each way.
+    {
+        TerminalWidget rich;
+        rich.setGridSize(120, 40);
+        rich.resize(1080, 720);
+        rich.show();
+        QApplication::processEvents();
+        QByteArray content;
+        for (int y = 0; y < 40; ++y)
+            content += QStringLiteral(
+                           "\x1b[36m%1\x1b[0m \x1b[1mfunction\x1b[0m "
+                           "render\x1b[33m(\x1b[0mrun\x1b[33m)\x1b[0m "
+                           "中文文本テスト 😀 != -> => "
+                           "\x1b[32m●\x1b[0m path/to/file%2.cpp "
+                           "┌─ box ─┐ tail %3\r\n")
+                           .arg(y, 2, 10, QLatin1Char('0'))
+                           .arg(y % 97)
+                           .arg(y * 13)
+                           .toUtf8();
+        rich.feed(content);
+        QApplication::processEvents();
+        auto fullPaints = [&rich](int n) {
+            rich.resetPerfStats();
+            for (int i = 0; i < n; ++i) {
+                rich.invalidateFrameCache();
+                rich.repaint();
+            }
+            return rich.perfStats().paintNs / 1e6 / n;
+        };
+        glyphcache::shared().setEnabled(false);
+        const double coldMs = fullPaints(200);
+        glyphcache::shared().setEnabled(true);
+        fullPaints(5); // warm: full paint admits every run
+        const auto before = glyphcache::shared().stats();
+        const double warmMs = fullPaints(200);
+        const auto after = glyphcache::shared().stats();
+        std::printf(
+            "K glyph cache full paint     drawText %.3f ms/paint  "
+            "cached %.3f ms/paint (%.0f%% of drawText); entries %d "
+            "est %.2f MiB hits +%lld misses +%lld\n",
+            coldMs, warmMs, 100.0 * warmMs / coldMs, after.entries,
+            after.estBytes / 1048576.0,
+            (long long)(after.hits - before.hits),
+            (long long)(after.misses - before.misses));
+    }
+    // L: scrollback budget memory. 8 panes fed the same dump:
+    // all at the full 10000-line cap (pre-v0.19.0 latent cap on
+    // every pane), then the v0.19.0 plan -- 1 current full, 7
+    // background at the pool share -- first fed (worst case if
+    // output reached them), then reset to placeholders (the
+    // actual lazy-attach state). Caps are line budgets; the
+    // memory figures are the libghostty-vt resident estimate.
+    {
+        QVector<TerminalWidget *> panes;
+        for (int i = 0; i < 8; ++i) {
+            auto *t = new TerminalWidget;
+            t->setGridSize(120, 40);
+            panes.append(t);
+        }
+        QByteArray dump = logDump(1024 * 1024);
+        for (auto *t : panes) t->feed(dump, false);
+        qint64 allFull = 0;
+        for (auto *t : panes) allFull += t->estimatedMemoryBytes();
+        const auto plan = scrollback_budget::plan(10000, 1, 7);
+        for (int i = 1; i < 8; ++i)
+            panes[i]->setScrollbackBudget(plan.backgroundLines);
+        // Lowering the cap prunes history pages immediately.
+        qint64 fedReduced = 0;
+        for (auto *t : panes) fedReduced += t->estimatedMemoryBytes();
+        for (int i = 1; i < 8; ++i) {
+            panes[i]->resetTerminal();
+            panes[i]->feed("\r\n  pane\r\n  lazy placeholder\r\n",
+                           false);
+        }
+        qint64 placeholder = 0;
+        for (auto *t : panes) placeholder += t->estimatedMemoryBytes();
+        std::printf(
+            "L scrollback budget x8       capLines all-full %d -> "
+            "plan %lld (1x%d + 7x%d); memEst fed %.2f -> %.2f MiB, "
+            "placeholder %.2f MiB\n",
+            8 * 10000, (long long)plan.totalCap, plan.currentLines,
+            plan.backgroundLines, allFull / 1048576.0,
+            fedReduced / 1048576.0, placeholder / 1048576.0);
+        for (auto *t : panes) delete t;
     }
     // G: perf off = no counters, no timing (zero overhead gate).
     perf_log::setEnabled(false);

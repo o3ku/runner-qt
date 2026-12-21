@@ -36,6 +36,7 @@
 #include <mutex>
 
 #include "box_drawing.h"
+#include "glyph_cache.h"
 #include "perf_log.h"
 #include "url_detect.h"
 
@@ -184,6 +185,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
     settings_ = loadSettings();
+    effectiveScrollbackLines_ = settings_.scrollbackLines;
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings_.copyOnSelect;
     updateCellSize();
@@ -323,9 +325,11 @@ TerminalWidget::Settings TerminalWidget::loadSettings() {
 
 void TerminalWidget::applyTerminalOptions() {
     if (!term_) return;
-    // Byte cap lifted so the line count governs.
+    // Byte cap lifted so the line count governs. The line cap
+    // is the pane's effective budget (full user setting in the
+    // current tab, reduced pool share in the background).
     size_t bytes = SIZE_MAX;
-    size_t lines = size_t(settings_.scrollbackLines);
+    size_t lines = size_t(qMax(1, effectiveScrollbackLines_));
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
     GhosttyCursorStyle style = settings_.cursorStyle == 1
@@ -338,6 +342,14 @@ void TerminalWidget::applyTerminalOptions() {
 }
 
 void TerminalWidget::applySettings(const Settings &settings) {
+    // A pane at the full allowance follows the user setting; a
+    // reduced background pane stays reduced (clamped to the new
+    // setting). The main window rebalances roles right after.
+    if (effectiveScrollbackLines_ >= settings_.scrollbackLines)
+        effectiveScrollbackLines_ = settings.scrollbackLines;
+    else
+        effectiveScrollbackLines_ =
+            qMin(effectiveScrollbackLines_, settings.scrollbackLines);
     settings_ = settings;
     blinkPhase_ = true; // cursor visible immediately after toggle
     if (blinkTimer_) blinkTimer_->start(); // phase from toggle
@@ -353,6 +365,16 @@ void TerminalWidget::applySettings(const Settings &settings) {
     update();
 }
 
+void TerminalWidget::setScrollbackBudget(int lines) {
+    lines = qBound(1, lines, qMax(1, settings_.scrollbackLines));
+    if (lines == effectiveScrollbackLines_) return;
+    effectiveScrollbackLines_ = lines;
+    // Lowering prunes eligible history pages immediately in
+    // libghostty-vt; raising only affects future retention, so
+    // restoring before attach is what preserves snapshot lines.
+    applyTerminalOptions();
+}
+
 void TerminalWidget::bellEffect() {
     if (settings_.bell == 0) {
         QApplication::beep();
@@ -366,6 +388,7 @@ void TerminalWidget::bellEffect() {
 void TerminalWidget::setPalette(const Palette &palette) {
     if (palette_ == palette) return; // overview ticks: no flicker
     palette_ = palette;
+    glyphcache::shared().invalidateTheme();
     if (term_) applyTheme();
     invalidateFrameCache(); // theme change: full paint
     update();
@@ -623,6 +646,7 @@ void TerminalWidget::syncGridToWidget() {
 void TerminalWidget::resizeEvent(QResizeEvent *) { syncGridToWidget(); }
 
 void TerminalWidget::setTerminalFont(const QFont &font) {
+    glyphcache::shared().noteFont(font);
     font_ = font;
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
@@ -1283,6 +1307,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     if (colors.cursor_has_value) mixColor(colors.cursor);
     for (const GhosttyColorRgb &c : colors.palette) mixColor(c);
     mixColor(toGhostty(pal.selection));
+    // Glyph cache generation: DPR or theme (OSC palette) change
+    // drops shaped runs before this paint re-admits them.
+    glyphcache::shared().noteDpr(devicePixelRatioF());
+    if (lastColorsValid_ && colorsHash != lastColorsHash_)
+        glyphcache::shared().invalidateTheme();
 
     GhosttyRenderStateCursor cursor{};
     cursor.size = sizeof(cursor);
@@ -1580,21 +1609,44 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     drawImages(1); // below text
     int curFontKind = -1;
     QColor curPen;
+    auto fontForKind = [&](int kind) -> const QFont & {
+        return kind == 3   ? boldItalicFont
+               : kind == 1 ? boldFont
+               : kind == 2 ? italicFont
+                           : font_;
+    };
     for (const TextRun &run : runs) {
         clipForRow(run.y);
-        if (run.fontKind != curFontKind) {
-            curFontKind = run.fontKind;
-            cachePainter.setFont(curFontKind == 3   ? boldItalicFont
-                            : curFontKind == 1 ? boldFont
-                            : curFontKind == 2 ? italicFont
-                                               : font_);
-        }
         if (run.fg != curPen) {
             curPen = run.fg;
             cachePainter.setPen(run.fg);
         }
-        cachePainter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
-                         run.text);
+        // Glyph cache (glyph_cache.h): cached runs draw their
+        // shaped glyphs directly, pixel-identical to drawText.
+        // Admission is immediate on full paints and two-hit on
+        // partial paints, so streaming one-off text keeps the
+        // drawText path. Box/block cells never reach here.
+        glyphcache::Cache &glyphs = glyphcache::shared();
+        const glyphcache::Entry *entry =
+            glyphs.find(run.text, run.fontKind);
+        if (!entry &&
+            (fullPaint || glyphs.noteSeen(run.text, run.fontKind)))
+            entry = glyphs.insert(run.text, run.fontKind,
+                                  fontForKind(run.fontKind));
+        if (entry) {
+            const QPointF origin(
+                run.x * cellW_,
+                run.y * cellH_ + baseline - entry->ascent);
+            for (const QGlyphRun &gr : entry->runs)
+                cachePainter.drawGlyphRun(origin, gr);
+        } else {
+            if (run.fontKind != curFontKind) {
+                curFontKind = run.fontKind;
+                cachePainter.setFont(fontForKind(curFontKind));
+            }
+            cachePainter.drawText(run.x * cellW_,
+                                  run.y * cellH_ + baseline, run.text);
+        }
     }
     for (const BoxDraw &bd : boxDraws) {
         clipForRow(bd.row);
