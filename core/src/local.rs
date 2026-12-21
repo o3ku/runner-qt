@@ -290,6 +290,7 @@ struct Session {
     latest_projects: Value,
     latest_entries: Value,
     latest_statuses: Value,
+    session_kinds: HashMap<String, String>,
     overview_parts: u8, // bitmask of parts received this round
     last_overview: Instant,
     app_version: String,
@@ -400,6 +401,14 @@ impl Session {
                         self.maybe_emit_overview();
                     }
                     "overview:entries" => {
+                        if let Some(list) = value.as_array() {
+                            self.session_kinds = list.iter()
+                                .filter_map(|e| Some((
+                                    e["session_id"].as_str()?.to_string(),
+                                    e["agent_runtime"].as_str()
+                                        .unwrap_or("").to_string())))
+                                .collect();
+                        }
                         self.latest_entries = value;
                         self.overview_parts |= 0b010;
                         self.maybe_emit_overview();
@@ -445,6 +454,16 @@ impl Session {
                 }
             }
             EVENT => {
+                // Surface input rejection (e.g. terminal
+                // controlled elsewhere) instead of silent drops.
+                if let Some(ev) = frame.decode_json() {
+                    if ev["event"]["name"].as_str()
+                        == Some("session/input-error") {
+                        let message = ev["event"]["payload"]["message"]
+                            .as_str().unwrap_or("输入被拒绝");
+                        emit_error("input", message);
+                    }
+                }
                 // Any daemon event may change sessions/status:
                 // refresh overview (debounced by poll cadence).
                 if self.last_overview.elapsed() > Duration::from_millis(400) {
@@ -656,9 +675,17 @@ impl Session {
             }
             "deleteChat" => {
                 // Our synthesized tab id is the session id.
+                // Shells close (row deleted); chats archive —
+                // session_archive_direct rejects shells.
                 let tab = cmd["tab"].as_str().unwrap_or(session);
-                let _ = self.request("session_archive_direct",
-                    json!({"session_id": tab}), "archive");
+                if self.session_kinds.get(tab).map(|k| k.as_str())
+                    == Some("shell") {
+                    let _ = self.request("session_close",
+                        json!({"session_id": tab}), "archive");
+                } else {
+                    let _ = self.request("session_archive_direct",
+                        json!({"session_id": tab}), "archive");
+                }
             }
             "renameChat" => {
                 let tab = cmd["tab"].as_str().unwrap_or(session);
@@ -766,6 +793,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         latest_projects: json!([]),
         latest_entries: json!([]),
         latest_statuses: json!({}),
+        session_kinds: HashMap::new(),
         overview_parts: 0,
         last_overview: Instant::now() - Duration::from_secs(10),
         app_version: String::new(),
