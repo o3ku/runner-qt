@@ -110,11 +110,34 @@ jobs:
           if (-not $done) { throw "terminal-image-test timed out after 60s" }
           if ($proc.ExitCode -ne 0) { throw "terminal-image-test failed" }
 
-      - name: Package
+      - name: Package (UPX -9)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\runner-qt.exe dist\
+          # UPX pinned + sha256-verified (boss request: upx -9).
+          $upxVer = "5.3.1"
+          $upxZip = "upx-$upxVer-win64.zip"
+          $upxSha = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
+          Invoke-WebRequest "https://github.com/upx/upx/releases/download/v$upxVer/$upxZip" -OutFile $upxZip
+          $got = (Get-FileHash $upxZip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $upxSha) { throw "UPX sha256 mismatch: $got" }
+          Expand-Archive $upxZip -DestinationPath upx-tool -Force
+          $upx = (Get-ChildItem upx-tool -Recurse -Filter upx.exe | Select-Object -First 1).FullName
+          $before = (Get-Item dist\runner-qt.exe).Length
+          & $upx -9 dist\runner-qt.exe
+          if ($LASTEXITCODE -ne 0) { throw "upx -9 failed" }
+          & $upx -t dist\runner-qt.exe
+          if ($LASTEXITCODE -ne 0) { throw "upx -t failed" }
+          $after = (Get-Item dist\runner-qt.exe).Length
+          Write-Host ("exe size: {0:N1} MB -> {1:N1} MB ({2:P0} of original)" -f ($before/1MB), ($after/1MB), ($after/$before))
+          # Smoke: packed exe must start and stay up (GUI; bounded).
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $proc = Start-Process dist\runner-qt.exe -PassThru
+          Start-Sleep -Seconds 6
+          if ($proc.HasExited) { throw "packed exe exited early, code $($proc.ExitCode)" }
+          $proc.Kill(); $proc.WaitForExit()
+          Write-Host "packed exe smoke: started OK"
           Compress-Archive dist\* runner-qt-windows.zip
           $hash = (Get-FileHash runner-qt-windows.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  runner-qt-windows.zip" | Set-Content -Encoding ascii runner-qt-windows.zip.sha256

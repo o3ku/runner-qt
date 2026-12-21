@@ -14,9 +14,19 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.3)
+## Status (prototype 0.16.4)
 
 Working (pending device verification on Windows):
+- UPX + bigger icon (v0.16.4): CI packs the exe with UPX -9
+  (pinned UPX 5.3.1, sha256-verified; packed exe smoke-tested in
+  CI; zip sha256 is computed after packing). Note: UPX-packed
+  binaries occasionally trip antivirus heuristics -- that is a
+  known false-positive class, the source and CI are public.
+  Taskbar/app icon redrawn bigger: chevrons span ~76% of the
+  canvas (was ~45% inside a dark tile that blended into dark
+  taskbars), brightest chevron lifted to #f59e0b; titlebar
+  brand-mark enlarged to match. Regenerate with
+  scripts/make-icon.py.
 - Attach size fix (v0.16.3): pwsh prompt/cursor split after
   connect -- local attach now carries the pane's real grid,
   resizes sent before the daemon assigns a subscriber are
