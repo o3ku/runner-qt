@@ -2488,7 +2488,6 @@ private:
                 [applyUiFont](int) { applyUiFont(); });
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
-        aForm->addRow("主题", new QLabel("浅色（Runner Light）", appearance));
         auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", appearance);
         restoreCheck->setChecked(
             settings.value("window/restoreTabs", true).toBool());
@@ -2546,15 +2545,13 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("光标样式", cursorStyle);
-        auto *scrollback = new QComboBox(termPage);
+        auto *scrollback = new QSpinBox(termPage);
         scrollback->setFixedWidth(240);
-        for (int lines : {1000, 5000, 10000, 25000, 50000})
-            scrollback->addItem(QString::number(lines), lines);
-        scrollback->setCurrentIndex(
-            qMax(0, scrollback->findData(termSettings_.scrollbackLines)));
-        connect(scrollback, &QComboBox::currentIndexChanged, this,
-                [this, scrollback, saveSetting](int) {
-                    int v = scrollback->currentData().toInt();
+        scrollback->setRange(1000, 50000);
+        scrollback->setSingleStep(1000);
+        scrollback->setValue(termSettings_.scrollbackLines);
+        connect(scrollback, &QSpinBox::valueChanged, this,
+                [this, saveSetting](int v) {
                     termSettings_.scrollbackLines = v;
                     saveSetting("terminal/scrollbackLines", v);
                     applyTerminalSettings();
@@ -2639,18 +2636,26 @@ private:
                         saveSetting(key, on);
                     });
             nLayout->addWidget(check);
+            return check;
         };
-        addNotifyCheck("会话状态变化时发送 Windows 通知",
-                       notificationsEnabled_, "notifications/enabled",
-                       &notificationsEnabled_);
-        addNotifyCheck("任务完成", notifyCompleted_,
-                       "notifications/completed", &notifyCompleted_);
-        addNotifyCheck("需要你的决定", notifyNeedsYou_,
-                       "notifications/needsYou", &notifyNeedsYou_);
-        addNotifyCheck("会话出错", notifyError_, "notifications/error",
-                       &notifyError_);
-        addNotifyCheck("通知声音", notifySound_, "notifications/sound",
-                       &notifySound_);
+        auto *notifyMaster = addNotifyCheck(
+            "发送 Windows 通知", notificationsEnabled_,
+            "notifications/enabled", &notificationsEnabled_);
+        QVector<QCheckBox *> notifySubs = {
+            addNotifyCheck("任务完成", notifyCompleted_,
+                           "notifications/completed", &notifyCompleted_),
+            addNotifyCheck("需要你的决定", notifyNeedsYou_,
+                           "notifications/needsYou", &notifyNeedsYou_),
+            addNotifyCheck("会话出错", notifyError_,
+                           "notifications/error", &notifyError_),
+            addNotifyCheck("通知声音", notifySound_,
+                           "notifications/sound", &notifySound_)};
+        auto syncNotifySubs = [notifySubs](bool on) {
+            for (auto *sub : notifySubs) sub->setEnabled(on);
+        };
+        syncNotifySubs(notificationsEnabled_);
+        connect(notifyMaster, &QCheckBox::toggled, notifyPage,
+                syncNotifySubs);
         auto *testRow = new QHBoxLayout;
         auto *testNotify = new QPushButton("发送测试通知", notifyPage);
         connect(testNotify, &QPushButton::clicked, this,
