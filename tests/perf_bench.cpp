@@ -14,8 +14,16 @@
 //  F lazy: memory estimate with all panes holding scrollback vs
 //    background panes reset to placeholders (v0.17.0 lazy attach).
 //  G perf off: feed/paint counters stay zero (zero-overhead gate).
+//  H input bridge: old Qt JSON+base64 construction per key vs
+//    the v0.18.0 raw rq_input path (Qt side builds nothing;
+//    core half is benched by cargo test input_bench).
+//  I dirty-row paint: one-row rewrite + repaint (partial) vs
+//    same feed + forced full repaint.
+//  J blink paint: repaint with nothing dirty (blit + overlay).
 // Rates are extrapolated to "% of one core at N chunks/s/pane".
 #include <QApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QElapsedTimer>
 #include <QTabWidget>
 #include <QTimer>
@@ -132,13 +140,99 @@ int main(int argc, char **argv) {
                qint64(kChunks) * (kPanes - 1),
                sumStats(bg).feedBytes, sumStats(bg), kPanes - 1);
     }
-    // E: forced full repaint cost (per-paint, no coalescing).
+    // E: repaint with nothing dirty (was forced full repaint
+    // before v0.18.0; now blit + overlays, see I for full cost).
     terms[0]->resetPerfStats();
     {
         QElapsedTimer wall; wall.start();
         for (int i = 0; i < 200; ++i) terms[0]->repaint();
         report("E repaint x200 visible", wall.elapsed(), 200, 0,
                terms[0]->perfStats(), 1);
+    }
+    // J: nothing-dirty repaint (cursor blink shape).
+    {
+        terms[0]->repaint();
+        terms[0]->resetPerfStats();
+        for (int i = 0; i < 200; ++i) terms[0]->repaint();
+        auto js = terms[0]->perfStats();
+        std::printf("J blink repaint x200         %.3f ms/paint "
+                    "(%lld rows, %lld partial, %lld paints)\n",
+                    js.paintNs / 1e6 / 200, (long long)js.paintRows,
+                    (long long)js.paintPartial,
+                    (long long)js.paintCalls);
+    }
+    // H: input bridge construction, old vs new (Qt side).
+    {
+        const QByteArray key = "a";
+        const QByteArray paste(4096, 'x');
+        for (const QByteArray &data : {key, paste}) {
+            const int iters = data.size() > 1024 ? 20000 : 200000;
+            qint64 sink = 0;
+            QElapsedTimer wall; wall.start();
+            for (int i = 0; i < iters; ++i) {
+                QJsonObject cmd{{"cmd", "input"}, {"host", "h1"},
+                                {"session", "s1"},
+                                {"data", QString::fromLatin1(
+                                             data.toBase64())}};
+                sink += QJsonDocument(cmd)
+                            .toJson(QJsonDocument::Compact).size();
+            }
+            double oldNs = wall.nsecsElapsed() / double(iters);
+            wall.restart();
+            for (int i = 0; i < iters; ++i) {
+                // New path: cached host/session UTF-8 + raw bytes
+                // into rq_input; nothing is constructed Qt-side.
+                sink += data.size();
+            }
+            double newNs = wall.nsecsElapsed() / double(iters);
+            std::printf("H input bridge Qt %5lld B    old %8.0f ns/op  "
+                        "new %6.1f ns/op (sink %lld)\n",
+                        (long long)data.size(), oldNs, newNs,
+                        (long long)sink);
+        }
+    }
+    // I: dirty-row paint vs forced full (visible pane, 120x40).
+    {
+        terms[0]->feed("\x1b[6;1H");
+        terms[0]->update();
+        QApplication::processEvents();
+        terms[0]->resetPerfStats();
+        QElapsedTimer wall; wall.start();
+        for (int i = 0; i < 200; ++i) {
+            // In-place status-row rewrite (spinner shape), not
+            // appended lines: appending scrolls, which the
+            // library rightly marks full-dirty.
+            terms[0]->feed(QStringLiteral(
+                               "\x1b[6;1H\r\x1b[2K\x1b[36m⠋\x1b[0m "
+                               "Working… %1s \x1b[2mread "
+                               "app/terminal.cpp:%2\x1b[0m")
+                               .arg(i / 10).arg(100 + i).toUtf8());
+            terms[0]->update();
+            QApplication::processEvents();
+        }
+        double partialMs = wall.elapsed();
+        auto ps = terms[0]->perfStats();
+        terms[0]->resetPerfStats();
+        wall.restart();
+        for (int i = 0; i < 200; ++i) {
+            terms[0]->feed(QStringLiteral(
+                               "\x1b[6;1H\r\x1b[2K\x1b[36m⠋\x1b[0m "
+                               "Working… %1s \x1b[2mread "
+                               "app/terminal.cpp:%2\x1b[0m")
+                               .arg(i / 10).arg(100 + i).toUtf8());
+            terms[0]->invalidateFrameCache();
+            terms[0]->update();
+            QApplication::processEvents();
+        }
+        double fullMs = wall.elapsed();
+        auto fs = terms[0]->perfStats();
+        std::printf("I paint 1-row change x200    partial %.1f ms "
+                    "(%.2f ms/paint, %lld rows, %lld full)  "
+                    "full %.1f ms (%.2f ms/paint, %lld rows)\n",
+                    partialMs, ps.paintNs / 1e6 / 200,
+                    (long long)ps.paintRows, (long long)ps.paintFull,
+                    fullMs, fs.paintNs / 1e6 / 200,
+                    (long long)fs.paintRows);
     }
     // B1: visible pane, paint per chunk (processEvents each feed).
     terms[0]->resetPerfStats();

@@ -33,6 +33,9 @@ pub enum HostCmd {
     Pair(String),
     /// Companion message without id; tag correlates the result event.
     Send(Value, String),
+    /// Raw terminal input (fast path): session + bytes. Adjacent
+    /// queued inputs for one session coalesce in the channel loop.
+    Input(String, Vec<u8>),
     /// Settings direct toggle flipped; reconnect if the live route
     /// no longer matches the policy.
     RoutePolicyChanged(bool),
@@ -59,6 +62,18 @@ fn open_relay(path_and_query: &str, credential: &str, protocol: &str) -> Result<
     headers.insert("Authorization", format!("Bearer {credential}").parse().unwrap());
     headers.insert("Sec-WebSocket-Protocol", protocol.parse().unwrap());
     let (ws, _) = tungstenite::connect(req).map_err(|e| e.to_string())?;
+    // Key frames are tiny; Nagle + delayed ACK would add up to
+    // ~40 ms to typed input over the relay (direct already sets
+    // this in open_direct).
+    match ws.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Plain(s) => {
+            let _ = s.set_nodelay(true);
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => {
+            let _ = s.get_ref().set_nodelay(true);
+        }
+        _ => {}
+    }
     Ok(ws)
 }
 
@@ -170,7 +185,7 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
                     match rx.recv() {
                         Ok(HostCmd::Shutdown) | Err(_) => return,
                         Ok(HostCmd::Pair(pin)) => { pending_pin = Some(pin); break; }
-                        Ok(HostCmd::Send(_, _)) => break,
+                        Ok(HostCmd::Send(_, _)) | Ok(HostCmd::Input(_, _)) => break,
                         Ok(_) => continue, // policy edits don't wake a paused host
                     }
                 }
@@ -449,6 +464,67 @@ fn race(host_id: &str, host_name: &str, credential: &str,
     Ok(successes.into_iter().next().unwrap())
 }
 
+/// Companion input wire message, built directly: the protocol
+/// carries base64 data, but no serde Value tree is built or
+/// re-serialized on the key path (one allocation: the output).
+pub(crate) fn input_wire(session: &str, data: &[u8], id: u64) -> Vec<u8> {
+    let b64_len = (data.len() + 2) / 3 * 4;
+    let mut out = Vec::with_capacity(64 + session.len() + b64_len);
+    out.extend_from_slice(b"{\"type\":\"input\",\"session\":\"");
+    // Session ids are host-issued; still JSON-escape properly
+    // (into the same allocation).
+    for ch in session.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(
+                    format!("\\u{:04x}", c as u32).as_bytes());
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(b"\",\"data\":\"");
+    let start = out.len();
+    out.resize(start + b64_len, 0);
+    let written = B64.encode_slice(data, &mut out[start..])
+        .unwrap_or(0);
+    out.truncate(start + written);
+    out.extend_from_slice(b"\",\"id\":");
+    // Decimal id into a stack buffer (no temp String alloc).
+    let mut digits = [0u8; 20];
+    let mut n = id;
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    out.extend_from_slice(&digits[i..]);
+    out.push(b'}');
+    out
+}
+
+fn send_value(records: &mut Records, mut msg: Value, tag: &str,
+              next_id: &mut u64,
+              pending: &mut HashMap<u64, String>) -> Result<(), String> {
+    msg["id"] = json!(*next_id);
+    if !tag.is_empty() { pending.insert(*next_id, tag.to_string()); }
+    *next_id += 1;
+    records.queue(serde_json::to_vec(&msg).unwrap())
+}
+
+fn queue_input(records: &mut Records, session: &str, data: &[u8],
+               next_id: &mut u64) {
+    let wire = input_wire(session, data, *next_id);
+    *next_id += 1;
+    let _ = records.queue(wire);
+}
+
 fn run_channel(host_id: &str, host_name: &str, credential: &str,
                pairing: Option<Pairing>, pin: Option<String>,
                rx: &Receiver<HostCmd>) -> ChannelOutcome {
@@ -510,24 +586,36 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
     for msg in &pre_welcome {
         dispatch(host_id, msg, &mut pending_tags, &mut snapshot_buf, &mut snapshot_meta);
     }
-    let mut send_msg = |records: &mut Records, mut msg: Value, tag: &str,
-                        pending: &mut HashMap<u64, String>| -> Result<(), String> {
-        msg["id"] = json!(next_id);
-        if !tag.is_empty() { pending.insert(next_id, tag.to_string()); }
-        next_id += 1;
-        records.queue(serde_json::to_vec(&msg).unwrap())
-    };
-    let _ = send_msg(&mut records, json!({"type":"overview"}), "overview", &mut pending_tags);
+    let _ = send_value(&mut records, json!({"type":"overview"}),
+                       "overview", &mut next_id, &mut pending_tags);
 
     let mut last_ping = Instant::now();
     let mut pong_deadline: Option<Instant> = None;
     let mut credit_flush_at: Option<Instant> = None;
+    // Adaptive poll: 1 ms while the user/host is active (typing
+    // bursts, streaming output), 10 ms idle. Was a flat 15 ms
+    // sleep, i.e. up to 15 ms added to every key frame.
+    let mut last_activity = Instant::now();
+    let mut coalescer = crate::InputCoalescer::new();
     loop {
-        // Commands from UI.
+        // Commands from UI. Adjacent queued inputs for one
+        // session coalesce; any other command flushes first so
+        // ordering vs resize/attach/detach is preserved.
         loop {
             match rx.try_recv() {
+                Ok(HostCmd::Input(session, data)) => {
+                    last_activity = Instant::now();
+                    if let Some((s, d)) = coalescer.push(session, data) {
+                        queue_input(&mut records, &s, &d, &mut next_id);
+                    }
+                }
                 Ok(HostCmd::Send(msg, tag)) => {
-                    let _ = send_msg(&mut records, msg, &tag, &mut pending_tags);
+                    last_activity = Instant::now();
+                    if let Some((s, d)) = coalescer.flush() {
+                        queue_input(&mut records, &s, &d, &mut next_id);
+                    }
+                    let _ = send_value(&mut records, msg, &tag,
+                                       &mut next_id, &mut pending_tags);
                 }
                 Ok(HostCmd::Pair(_)) => {} // already connected
                 Ok(HostCmd::RoutePolicyChanged(enabled)) => {
@@ -535,6 +623,13 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                         .is_some_and(|r| r.has_direct()));
                     if (!enabled && route_kind.is_direct())
                         || (enabled && route_kind == RouteKind::Relay && has_direct) {
+                        // Best effort: typed input queued in the
+                        // same drain must not die with the route.
+                        if let Some((s, d)) = coalescer.flush() {
+                            queue_input(&mut records, &s, &d,
+                                        &mut next_id);
+                        }
+                        let _ = drain(&mut ws, &mut records);
                         return ChannelOutcome::Reconnect;
                     }
                 }
@@ -544,12 +639,20 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                         s.routes.get(host_id).is_some_and(|r| r.has_direct()),
                     ));
                     if enabled && (route_kind.is_direct() || has_direct) {
+                        if let Some((s, d)) = coalescer.flush() {
+                            queue_input(&mut records, &s, &d,
+                                        &mut next_id);
+                        }
+                        let _ = drain(&mut ws, &mut records);
                         return ChannelOutcome::Reconnect;
                     }
                 }
                 Ok(HostCmd::Shutdown) => return ChannelOutcome::Shutdown,
                 Err(_) => break,
             }
+        }
+        if let Some((s, d)) = coalescer.flush() {
+            queue_input(&mut records, &s, &d, &mut next_id);
         }
         if drain(&mut ws, &mut records).is_err() {
             return ChannelOutcome::Dropped("send failed".into());
@@ -579,13 +682,16 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
         if last_ping.elapsed() >= Duration::from_secs(15) {
             last_ping = Instant::now();
             pong_deadline = Some(Instant::now() + Duration::from_secs(10));
-            let _ = send_msg(&mut records, json!({"type":"ping"}), "", &mut pending_tags);
+            let _ = send_value(&mut records, json!({"type":"ping"}), "",
+                               &mut next_id, &mut pending_tags);
         }
         if let Some(d) = pong_deadline {
             if Instant::now() > d { return ChannelOutcome::Dropped("ping timeout".into()); }
         }
         match ws.read() {
-            Ok(Message::Binary(frame)) => match records.receive(&frame) {
+            Ok(Message::Binary(frame)) => {
+                last_activity = Instant::now();
+                match records.receive(&frame) {
                 Ok(Some(data)) => {
                     if let Ok(msg) = serde_json::from_slice::<Value>(&data) {
                         if msg["type"] == "pong" { pong_deadline = None; }
@@ -597,14 +703,17 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                 }
                 Ok(None) => {}
                 Err(e) => return ChannelOutcome::Dropped(e),
-            },
+                }
+            }
             Ok(Message::Ping(p)) => { let _ = ws.send(Message::Pong(p)); }
             Ok(Message::Close(_)) => return ChannelOutcome::Dropped(
                 if route_kind.is_direct() { "直连已断开".into() }
                 else { "closed by relay".into() }),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(15));
+                let idle = last_activity.elapsed() > Duration::from_secs(2);
+                std::thread::sleep(Duration::from_millis(
+                    if idle { 10 } else { 1 }));
             }
             Err(e) => return ChannelOutcome::Dropped(e.to_string()),
         }
@@ -845,5 +954,73 @@ mod tests {
                              Some(pairing), None,
                              Instant::now() + Duration::from_secs(5), None);
         assert!(matches!(result, Err(AttemptError::Neutral(_))));
+    }
+}
+
+#[cfg(test)]
+mod input_wire_tests {
+    use super::*;
+
+    #[test]
+    fn wire_matches_value_shape() {
+        for (session, data) in [
+            ("s1", &b"a"[..]),
+            ("sess-\"quoted\\", &b"\x1b[200~paste\x1b[201~"[..]),
+            ("s", &[0u8, 1, 2, 250, 255][..]),
+            ("", &b""[..]),
+        ] {
+            let wire = input_wire(session, data, 42);
+            let parsed: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(parsed["type"], "input");
+            assert_eq!(parsed["session"], session);
+            assert_eq!(parsed["id"], 42);
+            assert_eq!(B64.decode(parsed["data"].as_str().unwrap())
+                           .unwrap(), data);
+        }
+    }
+
+    /// Before/after bench for the remote input bridge. Old path:
+    /// Qt JSON+base64 is measured in tests/perf_bench.cpp (H);
+    /// here the core half: parse the Qt command Value, clone it,
+    /// build the companion Value, serialize. New path: raw bytes
+    /// -> input_wire. Run: cargo test --release input_bench --
+    /// --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn input_bench() {
+        use std::hint::black_box;
+        for size in [1usize, 32, 4096] {
+            let data = vec![b'x'; size];
+            let qt_json = format!(
+                "{{\"cmd\":\"input\",\"host\":\"h1\",\"session\":\"s1\",\"data\":\"{}\"}}",
+                B64.encode(&data));
+            let iters = if size > 1024 { 20_000 } else { 200_000 };
+            crate::counting_alloc::reset();
+            let t = Instant::now();
+            for i in 0..iters {
+                let cmd: Value =
+                    serde_json::from_str(black_box(&qt_json)).unwrap();
+                let mut msg = json!({"type":"input","session":"s1",
+                                     "data":cmd["data"]});
+                msg["id"] = json!(i as u64);
+                black_box(serde_json::to_vec(&msg).unwrap());
+            }
+            let old_ns = t.elapsed().as_nanos() as f64 / iters as f64;
+            let (old_allocs, old_bytes) =
+                crate::counting_alloc::snapshot();
+            crate::counting_alloc::reset();
+            let t = Instant::now();
+            for i in 0..iters {
+                black_box(input_wire("s1", black_box(&data), i as u64));
+            }
+            let new_ns = t.elapsed().as_nanos() as f64 / iters as f64;
+            let (new_allocs, new_bytes) =
+                crate::counting_alloc::snapshot();
+            println!("input core {size:5} B: old {old_ns:8.0} ns/op                       {:.1} allocs/op {} B/op | new {new_ns:8.0} ns/op                       {:.1} allocs/op {} B/op",
+                     old_allocs as f64 / iters as f64,
+                     old_bytes / iters,
+                     new_allocs as f64 / iters as f64,
+                     new_bytes / iters);
+        }
     }
 }

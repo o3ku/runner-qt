@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -27,8 +28,17 @@ void rq_init(rq_event_callback callback, void *ctx);
  * setDirectEnabled{enabled}, setManualEndpoint{host,route,address},
  * setLocalEnabled{enabled}. Host "local" is the local runnerd
  * node (connect-only named pipe, same command/event shapes).
- * input data is base64. */
+ * input data is base64 (legacy; prefer rq_input). */
 void rq_command(const char *json);
+
+/* Input fast path (ABI 3): raw terminal input bytes for one
+ * session -- no JSON/base64 bridge. host/session are
+ * NUL-terminated UTF-8, data is len raw bytes (NULs allowed:
+ * bracketed paste, Kitty sequences, IME commits). Adjacent
+ * queued inputs for one session coalesce in the core; ordering
+ * vs other commands is preserved. */
+void rq_input(const char *host, const char *session,
+              const unsigned char *data, size_t len);
 
 #ifdef __cplusplus
 }

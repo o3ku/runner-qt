@@ -2,6 +2,7 @@
 // the candidate anchor must stay inside the widget even with a
 // wrap-pending / hidden / stale cursor.
 #include <QApplication>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
@@ -83,6 +84,90 @@ int main(int argc, char **argv) {
     r = query();
     CHECK(r.x() + r.width() <= 40 * term.cellWidthPx());
     CHECK(r.y() + r.height() <= 10 * term.cellHeightPx());
+
+    // Streaming + composition (boss report): pi output moves /
+    // hides / wrap-parks the cursor while the IME candidate is
+    // open; the anchor must stay frozen until commit/cancel.
+    {
+        struct TestTerm2 : TerminalWidget {
+            using TerminalWidget::inputMethodQuery;
+        } t2;
+        t2.resize(720, 432);
+        t2.show();
+        t2.setFocus();
+        QApplication::processEvents();
+        t2.feed("prompt> ");
+        QApplication::processEvents();
+        t2.repaint();
+        auto query2 = [&] {
+            return t2.inputMethodQuery(Qt::ImCursorRectangle)
+                .toRect();
+        };
+        QRect anchor = query2();
+        CHECK(anchor.x() == 8 * t2.cellWidthPx());
+        // Open composition (pinyin preedit, candidate showing).
+        QInputMethodEvent preedit(
+            QStringLiteral("ni"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t2, &preedit);
+        CHECK(query2() == anchor);
+        // pi-like streaming: spinner rewrites, cursor hidden,
+        // parked wrap-pending at the right edge, moved around.
+        const char *chunks[] = {
+            "\x1b[?25l\r\x1b[2K⠋ Working… 1s",
+            "\r\x1b[2K⠙ Working… 2s read app/terminal.cpp:100",
+            "\x1b[10;1Hstreaming tokens with some text\r\n",
+            "\x1b[?25h\x1b[1;80H", // right edge
+            "\x1b[?25l\x1b[24;1Hstatus line rewritten in place",
+        };
+        for (const char *chunk : chunks) {
+            t2.feed(chunk);
+            QApplication::processEvents();
+            t2.repaint();
+            CHECK(query2() == anchor);
+        }
+        // Exactly-full line: wrap-pending cursor at right edge.
+        t2.feed(QByteArrayLiteral("\x1b[5;1H") +
+                QByteArray(t2.cols(), 'y'));
+        QApplication::processEvents();
+        t2.repaint();
+        CHECK(query2() == anchor);
+        // Preedit grows (user keeps typing): anchor unchanged.
+        QInputMethodEvent longer(
+            QStringLiteral("nihao"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t2, &longer);
+        CHECK(query2() == anchor);
+        // Commit unfreezes: anchor follows the cursor again.
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("你好"));
+        QApplication::sendEvent(&t2, &commit);
+        t2.feed("\x1b[?25h\x1b[3;6H");
+        QApplication::processEvents();
+        t2.repaint();
+        r = query2();
+        CHECK(r.x() == 5 * t2.cellWidthPx());
+        CHECK(r.y() == 2 * t2.cellHeightPx());
+        // Cancel path: compose, stream, empty preedit unfreezes.
+        QInputMethodEvent again(
+            QStringLiteral("zhong"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t2, &again);
+        QRect anchor2 = query2();
+        t2.feed("\x1b[?25l\x1b[20;40Hnoise");
+        QApplication::processEvents();
+        t2.repaint();
+        CHECK(query2() == anchor2);
+        QInputMethodEvent cancel(
+            QStringLiteral(""), QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t2, &cancel);
+        t2.feed("\x1b[?25h\x1b[4;4H");
+        QApplication::processEvents();
+        t2.repaint();
+        r = query2();
+        CHECK(r.x() == 3 * t2.cellWidthPx());
+        CHECK(r.y() == 3 * t2.cellHeightPx());
+    }
 
     if (!failures)
         std::printf("ime_cursor_test: all checks passed\n");

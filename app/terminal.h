@@ -129,6 +129,9 @@ public:
         qint64 feedCalls = 0, feedBytes = 0, feedNs = 0;
         qint64 paintCalls = 0, paintNs = 0;
         qint64 updateRequests = 0; // feed()-driven update() calls
+        // Dirty-row rendering (v0.18.0): rows actually redrawn
+        // into the frame cache, full vs partial paint counts.
+        qint64 paintRows = 0, paintFull = 0, paintPartial = 0;
     };
     PerfStats perfStats() const { return perf_; }
     void resetPerfStats() { perf_ = PerfStats(); }
@@ -137,6 +140,10 @@ public:
     // inline/Kitty images held Qt-side. A placeholder (reset)
     // pane reports near-empty, which is the lazy-attach saving.
     qint64 estimatedMemoryBytes() const;
+    // Force the next paint to redraw every row (theme/resize/
+    // selection/scroll fallbacks call this internally; exposed
+    // for tests and the perf bench's full-paint baseline).
+    void invalidateFrameCache() { forceFullPaint_ = true; }
     // Scrollable rows currently held (scrollback + screen).
     qint64 scrollbackRows() const;
 signals:
@@ -162,6 +169,7 @@ protected:
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
     void focusInEvent(QFocusEvent *) override;
     void showEvent(QShowEvent *) override;
+    void hideEvent(QHideEvent *) override;
     void focusOutEvent(QFocusEvent *) override;
 private:
     struct LinkSpan {
@@ -226,6 +234,16 @@ private:
     // for the IME candidate rectangle. -1 when not in the viewport.
     int cursorCol_ = 0, cursorRow_ = 0;
     bool cursorInViewport_ = true;
+    // IME anchor freeze (boss report: candidate window flashes
+    // between cursor and window right edge while pi streams
+    // output during composition). imeGood* is the last stable
+    // cursor cell (visible, in viewport, not wrap-pending,
+    // not composing); when composition starts the anchor rect
+    // freezes there and feed/paint cursor movement neither
+    // moves it nor notifies the IME until commit/cancel.
+    int imeGoodCol_ = 0, imeGoodRow_ = 0;
+    QRect imeFrozenRect_;
+    bool imeFrozenValid_ = false;
 
     // Mouse interaction state.
     bool selecting_ = false;     // local selection drag in progress
@@ -239,6 +257,32 @@ private:
     bool paintDirty_ = false;
     qint64 lastPaintMs_ = -1000;
     void scheduleFeedUpdate();
+
+    // Dirty-row rendering (v0.18.0): the cell layer (bg, text,
+    // box drawing, images) renders into a frame cache; a paint
+    // redraws only rows libghostty-vt marked dirty since the
+    // last paint (plus one neighbour row each side for glyph
+    // overflow), then blits the cache and draws overlays
+    // (search, hover, cursor, bell, IME preedit) on top, so
+    // blink/hover/preedit paints are blit-only. Full redraw on
+    // resize/grid/font/theme/palette/selection/scroll/reset/
+    // restore/show, when images are present (layering spans
+    // rows), when the image set appears/disappears, or when
+    // the render colors changed (OSC palette). The cache is
+    // dropped on hide (lazy panes hold no framebuffer).
+    QImage frameCache_;
+    bool frameCacheValid_ = false;
+    bool forceFullPaint_ = true;
+    bool lastPaintHadImages_ = false;
+    quint64 lastColorsHash_ = 0;
+    bool lastColorsValid_ = false;
+    // Dirty rows accumulated across render-state updates since
+    // the last paint: refreshCursorPosition() also updates the
+    // render state (consuming terminal dirty state), so paint
+    // alone cannot rely on the library's dirty flags.
+    QVector<bool> pendingDirtyRows_;
+    bool pendingFullDirty_ = true;
+    void updateRenderState();
 
     // Hover link (OSC 8 or plain-text URL) under the pointer.
     LinkSpan hoverLink_;
@@ -268,6 +312,9 @@ private:
 
     // Selection / clipboard / paste.
     void refreshCursorPosition(); // render-state cursor -> cursorCol_/Row_
+    // Record one render-state cursor sample: live cell always,
+    // IME last-good only for stable non-composing samples.
+    void noteCursor(bool visible, bool inViewport, int x, int y);
     void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);
     void gestureDrag(const QPoint &pos);

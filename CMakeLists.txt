@@ -332,3 +332,22 @@ add_executable(perf-log-test tests/perf_log_test.cpp)
 target_include_directories(perf-log-test PRIVATE app)
 target_link_libraries(perf-log-test PRIVATE Qt6::Core)
 add_test(NAME perf-log COMMAND perf-log-test)
+
+# Dirty-row rendering: partial paint == full paint, pixel-exact.
+add_executable(dirty-paint-test tests/dirty_paint_test.cpp
+               app/terminal.cpp)
+target_include_directories(dirty-paint-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(dirty-paint-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(dirty-paint-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(dirty-paint-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(dirty-paint-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(dirty-paint-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME dirty-paint COMMAND dirty-paint-test)

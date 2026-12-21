@@ -130,6 +130,20 @@ static void sendCommand(const QJsonObject &cmd) {
     QByteArray json = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
     rq_command(json.constData());
 }
+// Key input fast path (v0.18.0): raw bytes straight into the
+// core -- no QJsonObject/base64/QJsonDocument per key frame.
+// Ordering, IME commits, bracketed paste and Kitty sequences
+// are byte-identical to the old bridge; the core coalesces
+// adjacent queued frames for the same session.
+static void sendInput(const QString &host, const QString &session,
+                      const QByteArray &data) {
+    if (data.isEmpty()) return;
+    QByteArray hostUtf8 = host.toUtf8();
+    QByteArray sessionUtf8 = session.toUtf8();
+    rq_input(hostUtf8.constData(), sessionUtf8.constData(),
+             reinterpret_cast<const unsigned char *>(data.constData()),
+             size_t(data.size()));
+}
 static int framelessMessage(QWidget *parent, const QString &title,
                             const QString &text, const QStringList &buttons) {
     frameless::Dialog dialog(parent, title);
@@ -4265,10 +4279,7 @@ private:
         pendingShellSession_.clear();
         QString host = pane->host, session = pane->session;
         QTimer::singleShot(300, this, [host, session, command] {
-            QByteArray data = (command + "\r").toUtf8();
-            sendCommand({{"cmd", "input"}, {"host", host},
-                         {"session", session},
-                         {"data", QString::fromLatin1(data.toBase64())}});
+            sendInput(host, session, (command + "\r").toUtf8());
         });
     }
 
@@ -5273,11 +5284,18 @@ private:
         // Pane FocusIn tracking: application event filter.
         connect(pane->closeButton, &QToolButton::clicked, this,
                 [this, pane] { closePane(pane); });
+        // Host/session UTF-8 cached once: the key path itself
+        // allocates nothing Qt-side (core copies the bytes).
+        QByteArray hostUtf8 = pane->host.toUtf8();
+        QByteArray sessionUtf8 = pane->session.toUtf8();
         connect(pane->term, &TerminalWidget::inputBytes, this,
-                [pane](const QByteArray &data) {
-                    sendCommand({{"cmd", "input"}, {"host", pane->host},
-                                 {"session", pane->session},
-                                 {"data", QString::fromLatin1(data.toBase64())}});
+                [hostUtf8, sessionUtf8](const QByteArray &data) {
+                    if (data.isEmpty()) return;
+                    rq_input(hostUtf8.constData(),
+                             sessionUtf8.constData(),
+                             reinterpret_cast<const unsigned char *>(
+                                 data.constData()),
+                             size_t(data.size()));
                 });
         connect(pane->term, &TerminalWidget::gridSizeChanged, this,
                 [this, pane](int cols, int rows) {

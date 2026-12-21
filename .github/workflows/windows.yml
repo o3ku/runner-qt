@@ -108,6 +108,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "settings-controls-test failed" }
           .\build\cursor-blink-test.exe
           if ($LASTEXITCODE -ne 0) { throw "cursor-blink-test failed" }
+          .\build\dirty-paint-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "dirty-paint-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `

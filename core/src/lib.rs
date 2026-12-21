@@ -36,6 +36,68 @@ pub fn x25519_public(private: &[u8]) -> Vec<u8> {
     MontgomeryPoint::mul_base_clamped(clamped).to_bytes().to_vec()
 }
 
+/// Adjacent-input coalescer (v0.18.0 input fast path): key/mouse
+/// frames already queued back-to-back for the same session merge
+/// into one wire message. No timer is involved, so a lone key is
+/// never delayed; the caller flushes before any non-input command
+/// (ordering vs resize/attach/detach is preserved) and at the end
+/// of each drain. The cap keeps a merged remote message well
+/// under the records layer's 1 MiB limit once base64-encoded.
+pub(crate) struct InputCoalescer {
+    pending: Option<(String, Vec<u8>)>,
+}
+pub(crate) const INPUT_COALESCE_CAP: usize = 256 * 1024;
+impl InputCoalescer {
+    pub fn new() -> Self { Self { pending: None } }
+    /// Queue one input chunk; returns a chunk to send now when the
+    /// session changed or the cap would be exceeded.
+    pub fn push(&mut self, session: String, data: Vec<u8>)
+        -> Option<(String, Vec<u8>)> {
+        match &mut self.pending {
+            Some((s, buf)) if *s == session
+                && buf.len() + data.len() <= INPUT_COALESCE_CAP => {
+                buf.extend_from_slice(&data);
+                None
+            }
+            _ => self.pending.replace((session, data)),
+        }
+    }
+    pub fn flush(&mut self) -> Option<(String, Vec<u8>)> {
+        self.pending.take()
+    }
+}
+
+// Allocation counter for the input-path bench (tests only; the
+// bench is #[ignore]d and run single-threaded, see conn::tests).
+#[cfg(test)]
+pub(crate) mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    pub static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+    pub struct Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+    pub fn reset() {
+        ALLOCS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+    }
+    pub fn snapshot() -> (usize, usize) {
+        (ALLOCS.load(Ordering::Relaxed),
+         ALLOC_BYTES.load(Ordering::Relaxed))
+    }
+}
+
 pub fn device_name() -> String {
     let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -94,14 +156,17 @@ fn ensure_presence() {
 }
 
 fn ensure_local() {
-    let (tx, enabled) = {
+    let (tx, rx, enabled) = {
         let mut guard = core().lock().unwrap();
         if guard.local_tx.is_some() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         guard.local_tx = Some(tx.clone());
-        (rx, guard.state.local_enabled)
+        (tx, rx, guard.state.local_enabled)
     };
-    std::thread::spawn(move || local::local_thread(tx, enabled));
+    // The sender clone lets the pipe reader thread post frames
+    // into the same channel as UI commands (one blocking wait,
+    // no 250 ms command-drain poll on the input path).
+    std::thread::spawn(move || local::local_thread(rx, tx, enabled));
 }
 
 fn send_local(cmd: Value) {
@@ -244,10 +309,30 @@ fn send_to_host(host_id: &str, msg: Value, tag: &str) {
     }
 }
 
+/// Input fast path: raw bytes end to end. Local sessions write
+/// the daemon INPUT frame directly; remote sessions base64-encode
+/// once in the channel thread (the companion wire format), with
+/// adjacent queued frames coalesced there.
+fn send_input(host_id: &str, session: String, data: Vec<u8>) {
+    if data.is_empty() { return; }
+    if host_id == local::LOCAL_HOST {
+        ensure_local();
+        let tx = { core().lock().unwrap().local_tx.clone() };
+        if let Some(tx) = tx {
+            let _ = tx.send(local::LocalCmd::Input(session, data));
+        }
+        return;
+    }
+    let tx = { core().lock().unwrap().hosts.get(host_id).cloned() };
+    if let Some(tx) = tx {
+        let _ = tx.send(conn::HostCmd::Input(session, data));
+    }
+}
+
 // ---- C ABI ----
 
 #[no_mangle]
-pub extern "C" fn rq_abi_version() -> u32 { 2 }
+pub extern "C" fn rq_abi_version() -> u32 { 3 }
 
 #[no_mangle]
 pub extern "C" fn rq_core_version() -> *const c_char {
@@ -305,6 +390,16 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
     let session = cmd["session"].as_str().unwrap_or("");
     let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
     let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
+    // Legacy JSON input command: decode once and take the same
+    // fast path as rq_input (the Qt side no longer sends this).
+    if cmd["cmd"].as_str() == Some("input") {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        if let Some(data) = cmd["data"].as_str()
+            .and_then(|d| B64.decode(d).ok()) {
+            send_input(host, session.to_string(), data);
+        }
+        return;
+    }
     if host == local::LOCAL_HOST
         && !matches!(cmd["cmd"].as_str().unwrap_or(""),
                      "connect" | "pair" | "unpair" | "setManualEndpoint") {
@@ -338,8 +433,6 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             send_to_host(host, json!({"type":"attach","session":session,
                 "cols":cols,"rows":rows,"control":"take","history":1000}), "attach");
         }
-        "input" => send_to_host(host, json!({"type":"input","session":session,
-            "data":cmd["data"]}), ""),
         "resize" => send_to_host(host, json!({"type":"viewport","session":session,
             "cols":cols,"rows":rows}), ""),
         "takeControl" => send_to_host(host, json!({"type":"takeControl","session":session,
@@ -479,5 +572,64 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
         }
         "markViewed" => send_to_host(host, json!({"type":"markViewed","session":session}), ""),
         _ => {}
+    }
+}
+
+/// Input fast path (ABI 3): raw terminal input bytes for one
+/// session, no JSON/base64 bridge. `host`/`session` are
+/// NUL-terminated UTF-8; `data` is `len` raw bytes (may contain
+/// NULs: bracketed paste, Kitty sequences, IME commits).
+#[no_mangle]
+pub extern "C" fn rq_input(host_ptr: *const c_char,
+                           session_ptr: *const c_char,
+                           data_ptr: *const u8, len: usize) {
+    if host_ptr.is_null() || session_ptr.is_null()
+        || data_ptr.is_null() || len == 0 {
+        return;
+    }
+    let host = unsafe { CStr::from_ptr(host_ptr) }.to_string_lossy();
+    let session = unsafe { CStr::from_ptr(session_ptr) }
+        .to_string_lossy().into_owned();
+    let data = unsafe { std::slice::from_raw_parts(data_ptr, len) }
+        .to_vec();
+    send_input(&host, session, data);
+}
+
+#[cfg(test)]
+mod coalescer_tests {
+    use super::*;
+
+    #[test]
+    fn merges_adjacent_same_session() {
+        let mut c = InputCoalescer::new();
+        assert!(c.push("s1".into(), b"a".to_vec()).is_none());
+        assert!(c.push("s1".into(), b"b".to_vec()).is_none());
+        assert!(c.push("s1".into(), b"\x1b[A".to_vec()).is_none());
+        assert_eq!(c.flush(), Some(("s1".to_string(), b"ab\x1b[A".to_vec())));
+        assert_eq!(c.flush(), None);
+    }
+
+    #[test]
+    fn session_change_flushes_in_order() {
+        let mut c = InputCoalescer::new();
+        assert!(c.push("s1".into(), b"a".to_vec()).is_none());
+        assert_eq!(c.push("s2".into(), b"b".to_vec()),
+                   Some(("s1".to_string(), b"a".to_vec())));
+        assert_eq!(c.flush(), Some(("s2".to_string(), b"b".to_vec())));
+    }
+
+    #[test]
+    fn cap_flushes_before_overflow() {
+        let mut c = InputCoalescer::new();
+        let big = vec![b'x'; INPUT_COALESCE_CAP - 1];
+        assert!(c.push("s1".into(), big).is_none());
+        let flushed = c.push("s1".into(), b"yz".to_vec()).unwrap();
+        assert_eq!(flushed.1.len(), INPUT_COALESCE_CAP - 1);
+        assert_eq!(c.flush().unwrap().1, b"yz".to_vec());
+        // A single oversized chunk passes through untouched
+        // (paste): chunking is the transport's job.
+        let huge = vec![b'x'; INPUT_COALESCE_CAP * 2];
+        assert!(c.push("s1".into(), huge.clone()).is_none());
+        assert_eq!(c.flush().unwrap().1.len(), huge.len());
     }
 }

@@ -49,7 +49,16 @@ const TERMINAL_CHUNK: usize = 64 * 1024;
 pub enum LocalCmd {
     /// One Qt command object (same shape as rq_command input).
     Cmd(Value),
+    /// Raw terminal input (fast path): session + bytes, written
+    /// as daemon INPUT frames with no JSON/base64 in between.
+    Input(String, Vec<u8>),
     SetEnabled(bool),
+    /// One daemon frame from the reader thread, tagged with the
+    /// connection generation so frames from a dead connection
+    /// never leak into the next one. Sharing the command channel
+    /// means one blocking wait wakes on input AND output (the
+    /// old loop drained commands only every 250 ms).
+    Frame(u64, io::Result<Frame>),
 }
 
 // ---- frame codec (pure, unit-tested) ----
@@ -429,7 +438,6 @@ struct Attach {
 
 struct Session {
     writer: Arc<Mutex<Stream>>,
-    frames: Receiver<io::Result<Frame>>,
     next_id: u64,
     /// request id -> tag ("overview:projects" etc. or Qt tag)
     pending: HashMap<u64, String>,
@@ -560,6 +568,21 @@ impl Session {
             payload.extend_from_slice(&9u16.to_le_bytes()); // cell w
             payload.extend_from_slice(&18u16.to_le_bytes()); // cell h
             let _ = self.send(&Frame { kind: RESIZE, payload });
+        }
+    }
+
+    /// Raw input -> INPUT frames (64 KiB chunking as before,
+    /// payload built in one allocation per frame).
+    fn send_input(&self, session: &str, data: &[u8]) {
+        let Ok(prefix) = session_payload(session) else { return };
+        let chunk_max = TERMINAL_CHUNK
+            .saturating_sub(prefix.len()).max(1);
+        for chunk in data.chunks(chunk_max) {
+            let mut payload = Vec::with_capacity(prefix.len()
+                                                 + chunk.len());
+            payload.extend_from_slice(&prefix);
+            payload.extend_from_slice(chunk);
+            let _ = self.send(&Frame { kind: INPUT, payload });
         }
     }
 
@@ -867,16 +890,10 @@ impl Session {
             }
             "closeSession" => self.detach(session),
             "input" => {
+                // Legacy JSON command; Qt uses LocalCmd::Input.
                 if let Some(data) = cmd["data"].as_str()
                     .and_then(|d| B64.decode(d).ok()) {
-                    if let Ok(prefix) = session_payload(session) {
-                        for chunk in data.chunks(
-                            TERMINAL_CHUNK.saturating_sub(prefix.len()).max(1)) {
-                            let mut payload = prefix.clone();
-                            payload.extend_from_slice(chunk);
-                            let _ = self.send(&Frame { kind: INPUT, payload });
-                        }
-                    }
+                    self.send_input(session, &data);
                 }
             }
             "resize" | "takeControl" => {
@@ -1034,6 +1051,8 @@ impl Session {
 }
 
 fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
+                 cmd_tx: &std::sync::mpsc::Sender<LocalCmd>,
+                 generation: u64,
                  enabled: &mut bool,
                  pending_attaches: &mut Vec<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
@@ -1046,24 +1065,50 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         w.write_all(&frame.encode()?)?;
         w.flush()?;
     }
-    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<io::Result<Frame>>();
     {
         let mut reader = stream;
+        let frame_tx = cmd_tx.clone();
         std::thread::spawn(move || loop {
             match Frame::read(&mut reader) {
                 Ok(frame) => {
-                    if frame_tx.send(Ok(frame)).is_err() { break; }
+                    if frame_tx.send(LocalCmd::Frame(
+                        generation, Ok(frame))).is_err() { break; }
                 }
                 Err(e) => {
-                    let _ = frame_tx.send(Err(e));
+                    let _ = frame_tx.send(
+                        LocalCmd::Frame(generation, Err(e)));
                     break;
                 }
             }
         });
     }
-    // Welcome must be first frame.
-    let first = frame_rx.recv_timeout(Duration::from_secs(5))
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "runnerd welcome timeout"))??;
+    // Welcome must be first frame of this generation. Commands
+    // arriving during the handshake are queued, not dropped.
+    let mut queued: Vec<LocalCmd> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let remaining = deadline.saturating_duration_since(
+            Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                                      "runnerd welcome timeout"));
+        }
+        match cmd_rx.recv_timeout(remaining) {
+            Ok(LocalCmd::Frame(gen, frame)) if gen == generation => {
+                break frame?;
+            }
+            Ok(LocalCmd::Frame(_, _)) => {} // stale generation
+            Ok(cmd) => queued.push(cmd),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                                          "runnerd welcome timeout"));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted, "reader closed"));
+            }
+        }
+    };
     if first.kind == MISMATCH {
         emit_host_state("error",
             "本地 Runner 版本不兼容（协议不匹配），请更新官方 Runner");
@@ -1080,7 +1125,6 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
 
     let mut session = Session {
         writer,
-        frames: frame_rx,
         next_id: 0,
         pending: HashMap::new(),
         attaches: HashMap::new(),
@@ -1102,58 +1146,87 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     session.request_overview();
     // Replay attaches queued while disconnected (restored tabs
     // open before the pipe connects; dropping them left panes
-    // blank forever because Qt had marked them attached).
+    // blank forever because Qt had marked them attached), then
+    // commands queued during the handshake.
     for cmd in pending_attaches.drain(..) {
         diag(&format!("replay queued attach session={}",
             cmd["session"].as_str().unwrap_or("")));
         session.handle_cmd(&cmd);
     }
-
-    loop {
-        // Drain commands.
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(LocalCmd::Cmd(cmd)) => session.handle_cmd(&cmd),
-                Ok(LocalCmd::SetEnabled(on)) => {
-                    *enabled = on;
-                    if !on {
-                        emit_host_state("disconnected", "本地连接已关闭");
-                        return Ok(());
-                    }
-                }
-                Err(_) => break,
-            }
+    let mut coalescer = crate::InputCoalescer::new();
+    for cmd in queued {
+        if handle_local_cmd(&mut session, cmd, enabled,
+                            &mut coalescer) {
+            return Ok(());
         }
-        match session.frames.recv_timeout(Duration::from_millis(250)) {
-            Ok(Ok(frame)) => {
-                // roleListForStart is handled here because it
-                // chains into another request.
-                let mut handled = false;
-                if frame.kind == RESPONSE {
-                    if let Some(reply) = frame.decode_json() {
-                        let id = reply["id"].as_u64().unwrap_or(0);
-                        if session.pending.get(&id).map(|t| t.as_str())
-                            == Some("roleListForStart") {
-                            session.pending.remove(&id);
-                            let roles = reply["response"].as_object()
-                                .and_then(|o| o.values().next())
-                                .and_then(|r| r.get("Ok"))
-                                .cloned().unwrap_or(json!([]));
-                            session.resolve_role_start(&roles);
-                            handled = true;
-                        }
-                    }
-                }
-                if !handled {
-                    session.handle_frame(frame)?;
-                }
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(RecvTimeoutError::Timeout) => {}
+    }
+    if let Some((s, d)) = coalescer.flush() {
+        session.send_input(&s, &d);
+    }
+
+    // One blocking wait for commands, input and daemon frames:
+    // a key frame wakes the loop immediately (was: commands
+    // drained only on a 250 ms frame-recv timeout). The timeout
+    // is just the 3 s overview cadence.
+    loop {
+        let wait = Duration::from_secs(3)
+            .saturating_sub(session.last_overview.elapsed())
+            .max(Duration::from_millis(1));
+        let first = match cmd_rx.recv_timeout(wait) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted, "reader closed"));
             }
+        };
+        // Process the wakeup, then drain everything already
+        // queued so adjacent inputs coalesce into one frame.
+        let mut next = first;
+        loop {
+            let Some(cmd) = next.take() else { break };
+            match cmd {
+                LocalCmd::Frame(gen, frame) if gen == generation => {
+                    if let Some((s, d)) = coalescer.flush() {
+                        session.send_input(&s, &d);
+                    }
+                    let frame = frame?;
+                    // roleListForStart is handled here because it
+                    // chains into another request.
+                    let mut handled = false;
+                    if frame.kind == RESPONSE {
+                        if let Some(reply) = frame.decode_json() {
+                            let id = reply["id"].as_u64().unwrap_or(0);
+                            if session.pending.get(&id)
+                                .map(|t| t.as_str())
+                                == Some("roleListForStart") {
+                                session.pending.remove(&id);
+                                let roles = reply["response"]
+                                    .as_object()
+                                    .and_then(|o| o.values().next())
+                                    .and_then(|r| r.get("Ok"))
+                                    .cloned().unwrap_or(json!([]));
+                                session.resolve_role_start(&roles);
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        session.handle_frame(frame)?;
+                    }
+                }
+                LocalCmd::Frame(_, _) => {} // stale generation
+                cmd => {
+                    if handle_local_cmd(&mut session, cmd, enabled,
+                                        &mut coalescer) {
+                        return Ok(());
+                    }
+                }
+            }
+            next = cmd_rx.try_recv().ok();
+        }
+        if let Some((s, d)) = coalescer.flush() {
+            session.send_input(&s, &d);
         }
         if session.last_overview.elapsed() > Duration::from_secs(3) {
             session.request_overview();
@@ -1161,11 +1234,50 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     }
 }
 
+/// One UI command on the connected session. Returns true when
+/// the connection should close (local node disabled). Input
+/// coalesces with adjacent queued inputs; every other command
+/// flushes pending input first (ordering preserved).
+fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
+                    enabled: &mut bool,
+                    coalescer: &mut crate::InputCoalescer) -> bool {
+    match cmd {
+        LocalCmd::Input(s, data) => {
+            if let Some((fs, fd)) = coalescer.push(s, data) {
+                session.send_input(&fs, &fd);
+            }
+            false
+        }
+        LocalCmd::Cmd(cmd) => {
+            if let Some((s, d)) = coalescer.flush() {
+                session.send_input(&s, &d);
+            }
+            session.handle_cmd(&cmd);
+            false
+        }
+        LocalCmd::SetEnabled(on) => {
+            if let Some((s, d)) = coalescer.flush() {
+                session.send_input(&s, &d);
+            }
+            *enabled = on;
+            if !on {
+                emit_host_state("disconnected", "本地连接已关闭");
+                return true;
+            }
+            false
+        }
+        LocalCmd::Frame(_, _) => false, // handled by caller
+    }
+}
+
 /// Local thread: connect-only with retry. Generation change
 /// (official update takeover / daemon restart) surfaces as a
 /// disconnect; we reconnect and Qt re-attaches open panes.
-pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
+pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
+                    cmd_tx: std::sync::mpsc::Sender<LocalCmd>,
+                    mut enabled: bool) {
     let mut announced_down = false;
+    let mut generation: u64 = 0;
     // openSession commands received while disconnected, replayed
     // on connect (latest per session wins; closeSession cancels).
     let mut pending_attaches: Vec<Value> = Vec::new();
@@ -1176,9 +1288,10 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
                     enabled = on;
                     announced_down = false;
                 }
-                Ok(LocalCmd::Cmd(_)) => {
+                Ok(LocalCmd::Cmd(_)) | Ok(LocalCmd::Input(_, _)) => {
                     emit_error("", "本地连接已关闭（设置 → 连接）");
                 }
+                Ok(LocalCmd::Frame(_, _)) => {} // stale reader
                 Err(_) => return,
             }
             continue;
@@ -1186,7 +1299,9 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
         match connect_stream() {
             Ok(stream) => {
                 announced_down = false;
-                match run_connected(stream, &cmd_rx, &mut enabled,
+                generation += 1;
+                match run_connected(stream, &cmd_rx, &cmd_tx,
+                                    generation, &mut enabled,
                                     &mut pending_attaches) {
                     Ok(()) => {}
                     Err(_) => {
@@ -1236,6 +1351,11 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
                             "本地 Runner 未运行，请打开官方 Runner"),
                     }
                 }
+                Ok(LocalCmd::Input(_, _)) => {
+                    emit_error("",
+                        "本地 Runner 未运行，请打开官方 Runner");
+                }
+                Ok(LocalCmd::Frame(_, _)) => {} // stale reader
                 Err(_) => break,
             }
         }
@@ -1423,6 +1543,7 @@ mod tests {
                 "started_at":"2026-12-21T00:00:00Z","app_clients":1}));
             stream.write_all(&welcome.encode().unwrap()).unwrap();
             let mut attach_id = 0u64;
+            let mut received: Vec<u8> = Vec::new();
             loop {
                 let frame = match Frame::read(&mut stream) {
                     Ok(f) => f,
@@ -1515,13 +1636,15 @@ mod tests {
                         let mut bin = Binary(&frame.payload);
                         let len = bin.u16().unwrap() as usize;
                         let _session = bin.take(len).unwrap();
-                        assert_eq!(bin.0, b"ls\r");
-                        break;
+                        // Raw fast-path bytes, coalesced or not:
+                        // three rq_input calls, one byte stream.
+                        received.extend_from_slice(bin.0);
+                        if received.len() >= 5 { break; }
                     }
                     _ => {}
                 }
             }
-            attach_id
+            (attach_id, received)
         });
 
         // Wait for overview, then open the session.
@@ -1566,13 +1689,23 @@ mod tests {
             }
         }
         assert!(saw_snapshot && saw_output);
-        crate::rq_command(std::ffi::CString::new(
-            format!(r#"{{"cmd":"input","host":"local","session":"s1","data":"{}"}}"#,
-                    B64.encode(b"ls\r"))
-        ).unwrap().as_ptr());
+        // Input fast path: raw bytes via rq_input, and it must
+        // wake the local loop immediately (the old loop drained
+        // commands only every 250 ms).
+        let sent_at = Instant::now();
+        for chunk in [&b"l"[..], &b"s"[..], &b"\r\x1b[A"[..]] {
+            crate::rq_input(
+                std::ffi::CString::new("local").unwrap().as_ptr(),
+                std::ffi::CString::new("s1").unwrap().as_ptr(),
+                chunk.as_ptr(), chunk.len());
+        }
         let _ = cmd_tx;
         let _ = cmd_rx;
-        daemon.join().unwrap();
+        let (_attach, received) = daemon.join().unwrap();
+        assert_eq!(received, b"ls\r\x1b[A");
+        assert!(sent_at.elapsed() < Duration::from_millis(200),
+                "local input took {:?} (250 ms poll is back?)",
+                sent_at.elapsed());
     }
 
 }

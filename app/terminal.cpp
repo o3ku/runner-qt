@@ -249,6 +249,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
             GHOSTTY_SUCCESS)
             ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
         ghostty_selection_gesture_event_free(tick);
+        invalidateFrameCache(); // selection + scroll: full paint
         update();
     });
 }
@@ -348,6 +349,7 @@ void TerminalWidget::applySettings(const Settings &settings) {
         ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                                 uint32_t(cellW_), uint32_t(cellH_));
     syncGridToWidget();
+    invalidateFrameCache(); // cell size / line height may change
     update();
 }
 
@@ -365,6 +367,7 @@ void TerminalWidget::setPalette(const Palette &palette) {
     if (palette_ == palette) return; // overview ticks: no flicker
     palette_ = palette;
     if (term_) applyTheme();
+    invalidateFrameCache(); // theme change: full paint
     update();
 }
 
@@ -497,7 +500,9 @@ void TerminalWidget::resetTerminal() {
     kittyCache_.clear();
     preceding_.clear();
     preedit_.clear();
+    imeFrozenValid_ = false;
     hoverLink_ = LinkSpan();
+    invalidateFrameCache();
     paintDirty_ = true; // hidden pane: showEvent repaints
     update();
 }
@@ -515,6 +520,7 @@ qint64 TerminalWidget::estimatedMemoryBytes() const {
                             usage.alternate_resident_bytes +
                             usage.alternate_image_bytes);
     }
+    bytes += frameCache_.sizeInBytes();
     for (const InlinePlacement &pl : inlineImages_)
         bytes += pl.image.sizeInBytes();
     for (const QImage &img : kittyCache_)
@@ -575,11 +581,13 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     kittyCache_.clear();
     preceding_.clear();
     preedit_.clear();
+    imeFrozenValid_ = false;
     hoverLink_ = LinkSpan();
     // Local sessions attach via GhosttyBinary restore, often
     // while the tab is still hidden: update() alone is dropped
     // and the pane stayed blank on switch (remote vt-feed path
     // set paintDirty_ via scheduleFeedUpdate, local did not).
+    invalidateFrameCache();
     paintDirty_ = true;
     scrollToBottom();
     update();
@@ -594,6 +602,7 @@ void TerminalWidget::setGridSize(int cols, int rows) {
     rows_ = rows;
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                             uint32_t(cellW_), uint32_t(cellH_));
+    invalidateFrameCache(); // resize: full paint
     update();
 }
 
@@ -623,6 +632,7 @@ void TerminalWidget::setTerminalFont(const QFont &font) {
                             uint32_t(cellW_), uint32_t(cellH_));
     syncGridToWidget();
     QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    invalidateFrameCache(); // font/cell size change: full paint
     update();
 }
 
@@ -671,28 +681,88 @@ void TerminalWidget::feed(const QByteArray &data, bool countPerf) {
     if (perf) ++perf_.updateRequests;
     scheduleFeedUpdate();
     if (perf) perf_.feedNs += perfTimer.nsecsElapsed();
-    if (hasFocus()) {
+    if (hasFocus() && preedit_.isEmpty()) {
         // Refresh before notifying IME: paint is coalesced, so
         // querying now would otherwise return the pre-feed cursor
         // (remote TUI redraws hide/move it between chunks).
+        // While composing, output must not move the candidate
+        // window: no refresh, no IME notification; the anchor
+        // stays frozen (inputMethodQuery) until commit/cancel.
         refreshCursorPosition();
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
     }
 }
 
-void TerminalWidget::refreshCursorPosition() {
+// Render-state update that also accumulates dirty rows for the
+// next paint. Every ghostty_render_state_update call must go
+// through here: updating consumes the terminal's dirty state,
+// so a refreshCursorPosition() between feed and paint would
+// otherwise hide which rows changed.
+void TerminalWidget::updateRenderState() {
     if (!render_ || !term_) return;
     ghostty_render_state_update(render_, term_);
+    GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+    if (ghostty_render_state_get(render_,
+                                 GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                                 &dirty) != GHOSTTY_SUCCESS) {
+        pendingFullDirty_ = true; // unknown: redraw everything
+        return;
+    }
+    if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL) {
+        pendingFullDirty_ = true;
+        ghostty_render_state_clean(render_);
+        return;
+    }
+    if (dirty != GHOSTTY_RENDER_STATE_DIRTY_PARTIAL) return;
+    if (pendingDirtyRows_.size() != rows_)
+        pendingDirtyRows_ = QVector<bool>(rows_, false);
+    ghostty_render_state_get(render_,
+                             GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                             &rowIter_);
+    uint16_t iterY = 0;
+    while (ghostty_render_state_row_iterator_next_dirty(rowIter_,
+                                                        &iterY)) {
+        int32_t viewportY = int32_t(iterY);
+        ghostty_render_state_row_get(
+            rowIter_, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y,
+            &viewportY);
+        if (viewportY >= 0 && viewportY < rows_)
+            pendingDirtyRows_[viewportY] = true;
+    }
+    // Captured into pendingDirtyRows_: mark consumed, or the
+    // next update re-reports the same dirty state (FULL sticks
+    // across paints and partial rendering never engages).
+    ghostty_render_state_clean(render_);
+}
+
+void TerminalWidget::noteCursor(bool visible, bool inViewport,
+                                int x, int y) {
+    cursorInViewport_ = inViewport;
+    if (!inViewport) return; // hidden/scrolled: keep last cell
+    // Wrap-pending cursor can sit one column past the last
+    // cell; clamp so the IME anchor never leaves the widget.
+    cursorCol_ = qBound(0, x, qMax(0, cols_ - 1));
+    cursorRow_ = qBound(0, y, qMax(0, rows_ - 1));
+    // Last-good IME anchor only from stable samples: visible
+    // cursor, not wrap-pending (x == cols_ parks the candidate
+    // at the right edge), and not mid-composition (streaming
+    // output moves/hides the cursor under the candidate).
+    if (visible && x < cols_ && preedit_.isEmpty()) {
+        imeGoodCol_ = cursorCol_;
+        imeGoodRow_ = cursorRow_;
+    }
+}
+
+void TerminalWidget::refreshCursorPosition() {
+    if (!render_ || !term_) return;
+    updateRenderState();
     GhosttyRenderStateCursor cursor{};
     cursor.size = sizeof(cursor);
     if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
                                  &cursor) != GHOSTTY_SUCCESS)
         return;
-    cursorInViewport_ = cursor.viewport_has_value;
-    if (cursor.viewport_has_value) {
-        cursorCol_ = qBound(0, int(cursor.viewport_x), qMax(0, cols_ - 1));
-        cursorRow_ = qBound(0, int(cursor.viewport_y), qMax(0, rows_ - 1));
-    }
+    noteCursor(cursor.visible, cursor.viewport_has_value,
+               int(cursor.viewport_x), int(cursor.viewport_y));
 }
 
 void TerminalWidget::scheduleFeedUpdate() {
@@ -714,8 +784,20 @@ void TerminalWidget::showEvent(QShowEvent *event) {
     if (findOpen_) refreshSearchMatches();
     // Always repaint on show: a snapshot restored / output fed
     // while hidden must be visible immediately on tab switch.
+    // The frame cache was dropped on hide, so this is a full
+    // paint (same cost as pre-v0.18.0 tab switches).
     paintDirty_ = false;
+    invalidateFrameCache();
     update();
+}
+
+void TerminalWidget::hideEvent(QHideEvent *event) {
+    QWidget::hideEvent(event);
+    // Lazy panes hold no framebuffer (v0.17.0 memory budget):
+    // drop the cache; showEvent repaints in full.
+    frameCache_ = QImage();
+    frameCacheValid_ = false;
+    paintDirty_ = true;
 }
 
 bool TerminalWidget::viewportPinned() const {
@@ -746,6 +828,10 @@ bool TerminalWidget::modeEnabled(int mode) const {
 }
 
 void TerminalWidget::scrollToBottom() {
+    // Called on every keypress: only a real scroll (viewport
+    // was scrolled up) invalidates the frame cache, otherwise
+    // typing would force a full paint per key.
+    if (!viewportPinned()) invalidateFrameCache();
     GhosttyTerminalScrollViewport v{};
     v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
     ghostty_terminal_scroll_viewport(term_, v);
@@ -819,6 +905,7 @@ void TerminalWidget::placeInlineImage(const inlineimage::Parsed &parsed) {
     placement.heightPx = disp.height();
     placement.altScreen = altScreen();
     inlineImages_.append(placement);
+    invalidateFrameCache(); // image layering: full paint
     // Bound memory: at most 32 images / ~64 MiB decoded, oldest out.
     qint64 bytes = 0;
     for (const InlinePlacement &pl : inlineImages_)
@@ -1149,7 +1236,6 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             if (perf) self->perf_.paintNs += timer->nsecsElapsed();
         }
     } paintGuard{this, &perfTimer, perf};
-    QPainter painter(this);
     // Advance Kitty graphics animations to now and schedule the
     // next frame; ticking mutates image storage, so it runs before
     // the render-state snapshot. No playing animation = no timer.
@@ -1171,7 +1257,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             }
         }
     }
-    ghostty_render_state_update(render_, term_);
+    updateRenderState();
 
     GhosttyRenderStateColors colors{};
     colors.size = sizeof(colors);
@@ -1183,20 +1269,72 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         bg = toQColor(colors.background);
         fg = toQColor(colors.foreground);
     }
-    painter.fillRect(rect(), bg);
+    // Colors hash: an OSC palette/bg change must repaint every
+    // row even if the library only marked some rows dirty.
+    quint64 colorsHash = 1469598103934665603ull;
+    auto mixColor = [&colorsHash](const GhosttyColorRgb &c) {
+        for (uint8_t v : {c.r, c.g, c.b}) {
+            colorsHash ^= v;
+            colorsHash *= 1099511628211ull;
+        }
+    };
+    mixColor(colors.background);
+    mixColor(colors.foreground);
+    if (colors.cursor_has_value) mixColor(colors.cursor);
+    for (const GhosttyColorRgb &c : colors.palette) mixColor(c);
+    mixColor(toGhostty(pal.selection));
 
     GhosttyRenderStateCursor cursor{};
     cursor.size = sizeof(cursor);
     ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
                              &cursor);
-    cursorInViewport_ = cursor.viewport_has_value;
-    if (cursor.viewport_has_value) {
-        // Wrap-pending cursor can sit one column past the last
-        // cell; clamp so the IME anchor never leaves the widget.
-        cursorCol_ = qBound(0, int(cursor.viewport_x), qMax(0, cols_ - 1));
-        cursorRow_ = qBound(0, int(cursor.viewport_y), qMax(0, rows_ - 1));
-    }
+    noteCursor(cursor.visible, cursor.viewport_has_value,
+               int(cursor.viewport_x), int(cursor.viewport_y));
     // Hidden/scrolled cursor: keep last-known-good position.
+
+    // Dirty-row decision (see terminal.h): full redraw on any
+    // invalidation, with images present (their layers span
+    // rows), on image-set transitions, or on color changes.
+    // Otherwise redraw dirty rows +-1 (glyph overflow into the
+    // neighbouring row) into the frame cache and blit.
+    QVector<ImageDraw> images = collectImages();
+    const qreal dpr = devicePixelRatioF();
+    const QSize cacheSize(
+        qMax(1, int(std::ceil(width() * dpr))),
+        qMax(1, int(std::ceil(height() * dpr))));
+    bool fullPaint = forceFullPaint_ || pendingFullDirty_ ||
+                     !frameCacheValid_ ||
+                     frameCache_.size() != cacheSize ||
+                     !qFuzzyCompare(frameCache_.devicePixelRatio(), dpr) ||
+                     !images.isEmpty() || lastPaintHadImages_ ||
+                     !lastColorsValid_ || colorsHash != lastColorsHash_;
+    QVector<bool> rowsToPaint(rows_, fullPaint);
+    if (!fullPaint && pendingDirtyRows_.size() == rows_) {
+        for (int y = 0; y < rows_; ++y) {
+            if (!pendingDirtyRows_[y]) continue;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int ry = y + dy;
+                if (ry >= 0 && ry < rows_) rowsToPaint[ry] = true;
+            }
+        }
+    }
+    int rowsPainted = 0;
+    for (bool on : rowsToPaint) rowsPainted += on ? 1 : 0;
+    if (frameCache_.size() != cacheSize ||
+        !qFuzzyCompare(frameCache_.devicePixelRatio(), dpr)) {
+        frameCache_ = QImage(cacheSize,
+                             QImage::Format_ARGB32_Premultiplied);
+        frameCache_.setDevicePixelRatio(dpr);
+    }
+    QPainter cachePainter(&frameCache_);
+    if (fullPaint) {
+        cachePainter.fillRect(rect(), bg);
+    } else {
+        for (int y = 0; y < rows_; ++y)
+            if (rowsToPaint[y])
+                cachePainter.fillRect(
+                    QRect(0, y * cellH_, width(), cellH_), bg);
+    }
 
     QFont boldFont = font_;
     boldFont.setBold(true);
@@ -1235,6 +1373,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         ghostty_render_state_row_get(
             rowIter_, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &viewportY);
         if (viewportY < 0 || viewportY >= rows_) continue;
+        if (!rowsToPaint[viewportY]) continue; // clean row: cache
         GhosttyRenderStateRowSelection rowSel{};
         rowSel.size = sizeof(rowSel);
         bool hasSel = ghostty_render_state_row_get(
@@ -1376,65 +1515,88 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // backgrounds, cell backgrounds, images below text, text,
     // images above text. Kitty placements carry their layer from
     // the render state; iTerm2 images sit above text.
-    QVector<ImageDraw> images = collectImages();
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.save();
-    painter.setClipRect(QRect(0, 0, cols_ * cellW_, rows_ * cellH_));
+    cachePainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    cachePainter.save();
+    if (fullPaint) {
+        cachePainter.setClipRect(
+            QRect(0, 0, cols_ * cellW_, rows_ * cellH_));
+    } else {
+        QRegion clip;
+        for (int y = 0; y < rows_; ++y)
+            if (rowsToPaint[y])
+                clip += QRect(0, y * cellH_, cols_ * cellW_, cellH_);
+        cachePainter.setClipRegion(clip);
+    }
     auto drawImages = [&](int layer) {
         for (const ImageDraw &draw : images) {
             if (draw.layer != layer || draw.image.isNull()) continue;
             if (draw.source.isEmpty())
-                painter.drawImage(draw.dest, draw.image);
+                cachePainter.drawImage(draw.dest, draw.image);
             else
-                painter.drawImage(draw.dest, draw.image, draw.source);
+                cachePainter.drawImage(draw.dest, draw.image, draw.source);
         }
     };
     drawImages(0); // below background
     for (const BgFill &fill : bgFills)
-        painter.fillRect(fill.rect, fill.bg);
+        cachePainter.fillRect(fill.rect, fill.bg);
     drawImages(1); // below text
     int curFontKind = -1;
     QColor curPen;
     for (const TextRun &run : runs) {
         if (run.fontKind != curFontKind) {
             curFontKind = run.fontKind;
-            painter.setFont(curFontKind == 3   ? boldItalicFont
+            cachePainter.setFont(curFontKind == 3   ? boldItalicFont
                             : curFontKind == 1 ? boldFont
                             : curFontKind == 2 ? italicFont
                                                : font_);
         }
         if (run.fg != curPen) {
             curPen = run.fg;
-            painter.setPen(run.fg);
+            cachePainter.setPen(run.fg);
         }
-        painter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
+        cachePainter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
                          run.text);
     }
     for (const BoxDraw &bd : boxDraws)
-        drawBoxOrBlock(painter, bd.rect, bd.cp, bd.fg, bd.bold);
+        drawBoxOrBlock(cachePainter, bd.rect, bd.cp, bd.fg, bd.bold);
     for (const LineSeg &seg : lines) {
         if (seg.color != curPen) {
             curPen = seg.color;
-            painter.setPen(seg.color);
+            cachePainter.setPen(seg.color);
         }
         if (seg.kind == 3) {
             int sy = seg.rect.y() + cellH_ / 2;
-            painter.drawLine(seg.rect.x(), sy,
+            cachePainter.drawLine(seg.rect.x(), sy,
                              seg.rect.x() + seg.rect.width() - 1, sy);
         } else {
             int uy = seg.rect.y() + baseline + 2;
-            painter.drawLine(seg.rect.x(), uy,
+            cachePainter.drawLine(seg.rect.x(), uy,
                              seg.rect.x() + seg.rect.width() - 1, uy);
             if (seg.kind == 2) // double underline
-                painter.drawLine(seg.rect.x(), uy + 2,
+                cachePainter.drawLine(seg.rect.x(), uy + 2,
                                  seg.rect.x() + seg.rect.width() - 1,
                                  uy + 2);
         }
     }
     drawImages(2); // above text
-    painter.restore();
+    cachePainter.restore();
+    cachePainter.end();
+    frameCacheValid_ = true;
+    forceFullPaint_ = false;
+    pendingFullDirty_ = false;
+    pendingDirtyRows_.fill(false);
+    lastPaintHadImages_ = !images.isEmpty();
+    lastColorsHash_ = colorsHash;
+    lastColorsValid_ = true;
+    if (perf) {
+        perf_.paintRows += rowsPainted;
+        if (fullPaint) ++perf_.paintFull;
+        else ++perf_.paintPartial;
+    }
+    QPainter painter(this);
+    painter.drawImage(0, 0, frameCache_);
 
-    // Search highlights.
+    // Overlays (not baked into the cache): search highlights,
     if (findOpen_) {
         QRect selectedRect;
         bool hasSelected = false;
@@ -1511,12 +1673,17 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     if (QDateTime::currentMSecsSinceEpoch() < bellFlashUntilMs_)
         painter.fillRect(rect(), QColor(0x57, 0x52, 0x79, 36));
-    // IME preedit overlay at the cursor.
-    if (!preedit_.isEmpty() && cursorInViewport_) {
+    // IME preedit overlay at the frozen anchor (streaming
+    // output must not drag it around with the cursor).
+    if (!preedit_.isEmpty() &&
+        (imeFrozenValid_ || cursorInViewport_)) {
         int w = 0;
         for (uint cp : preedit_.toUcs4())
             w += ghostty_unicode_codepoint_width(cp);
-        QRect rect(cursorCol_ * cellW_, cursorRow_ * cellH_,
+        QPoint anchor = imeFrozenValid_
+            ? imeFrozenRect_.topLeft()
+            : QPoint(cursorCol_ * cellW_, cursorRow_ * cellH_);
+        QRect rect(anchor.x(), anchor.y(),
                    qMax(cellW_, w * cellW_), cellH_);
         painter.fillRect(rect, selection);
         painter.setPen(fg);
@@ -1654,6 +1821,7 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
         GhosttySelection sel{};
         if (ghostty_terminal_select_all(term_, &sel) == GHOSTTY_SUCCESS) {
             ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+            invalidateFrameCache(); // selection change: full paint
             update();
         }
         return;
@@ -1666,6 +1834,7 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
         v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
         v.value.delta = event->key() == Qt::Key_PageUp ? -rows_ : rows_;
         ghostty_terminal_scroll_viewport(term_, v);
+        invalidateFrameCache(); // scroll: full paint
         update();
         return;
     }
@@ -1714,11 +1883,29 @@ void TerminalWidget::focusOutEvent(QFocusEvent *event) {
 bool TerminalWidget::event(QEvent *e) {
     if (e->type() == QEvent::InputMethod) {
         auto *ime = static_cast<QInputMethodEvent *>(e);
+        bool wasComposing = !preedit_.isEmpty();
         preedit_ = ime->preeditString();
         if (!ime->commitString().isEmpty()) {
             preedit_.clear();
+            imeFrozenValid_ = false; // unfreeze on commit
             scrollToBottom();
             emit inputBytes(ime->commitString().toUtf8());
+            refreshCursorPosition();
+        } else if (!preedit_.isEmpty()) {
+            if (!wasComposing) {
+                // Composition starts: freeze the anchor at the
+                // last stable cursor cell. Later preedit changes
+                // (user typing more pinyin) keep the same rect;
+                // streaming output never moves it.
+                imeFrozenRect_ = imecursor::cursorRect(
+                    imeGoodCol_, imeGoodRow_, cols_, rows_, cellW_,
+                    cellH_, width(), height());
+                imeFrozenValid_ = true;
+            }
+        } else {
+            // Composition cancelled/ended without commit.
+            imeFrozenValid_ = false;
+            refreshCursorPosition();
         }
         update();
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
@@ -1734,8 +1921,19 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     case Qt::ImEnabled:
         return true;
     case Qt::ImCursorRectangle:
-        return imecursor::cursorRect(cursorCol_, cursorRow_, cols_, rows_,
-                                     cellW_, cellH_, width(), height());
+        if (!preedit_.isEmpty() && imeFrozenValid_) {
+            // Frozen for the whole composition; only clamped
+            // into the widget if it shrank meanwhile.
+            QRect r = imeFrozenRect_;
+            r.moveLeft(qBound(0, r.x(),
+                              qMax(0, width() - r.width())));
+            r.moveTop(qBound(0, r.y(),
+                             qMax(0, height() - r.height())));
+            return r;
+        }
+        return imecursor::cursorRect(imeGoodCol_, imeGoodRow_, cols_,
+                                     rows_, cellW_, cellH_, width(),
+                                     height());
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:
@@ -1853,6 +2051,7 @@ void TerminalWidget::gesturePress(const QPoint &pos) {
         GHOSTTY_SUCCESS)
         ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
     ghostty_selection_gesture_event_free(ev);
+    invalidateFrameCache(); // selection change: full paint
     update();
 }
 
@@ -1889,6 +2088,7 @@ void TerminalWidget::gestureDrag(const QPoint &pos) {
         autoscrollTimer_->start();
     else
         autoscrollTimer_->stop();
+    invalidateFrameCache(); // selection change: full paint
     update();
 }
 
@@ -1905,6 +2105,7 @@ void TerminalWidget::gestureRelease(const QPoint &pos) {
     ghostty_selection_gesture_event(gesture_, term_, ev, nullptr);
     ghostty_selection_gesture_event_free(ev);
     autoscrollTimer_->stop();
+    invalidateFrameCache(); // selection change: full paint
     update();
 }
 
@@ -1950,6 +2151,7 @@ void TerminalWidget::copySelection() {
 void TerminalWidget::clearSelection() {
     if (hasSelection()) {
         ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
+        invalidateFrameCache(); // selection change: full paint
         update();
     }
 }
@@ -2156,6 +2358,7 @@ void TerminalWidget::contextMenuEvent(QContextMenuEvent *event) {
         GhosttySelection sel{};
         if (ghostty_terminal_select_all(term_, &sel) == GHOSTTY_SUCCESS) {
             ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+            invalidateFrameCache(); // selection change: full paint
             update();
         }
     });
@@ -2210,6 +2413,7 @@ void TerminalWidget::wheelEvent(QWheelEvent *event) {
         v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
         v.value.delta = -lines;
         ghostty_terminal_scroll_viewport(term_, v);
+        invalidateFrameCache(); // scroll: full paint
         update();
     }
     event->accept();
@@ -2454,6 +2658,7 @@ void TerminalWidget::runSearch(bool selectFirst) {
     if (selectFirst && !needle.isEmpty())
         ghostty_search_select_next(search_);
     refreshSearchMatches();
+    invalidateFrameCache(); // selection may scroll: full paint
     update();
 }
 
@@ -2465,6 +2670,7 @@ void TerminalWidget::searchStep(bool next) {
     else
         ghostty_search_select_prev(search_);
     refreshSearchMatches();
+    invalidateFrameCache(); // selection may scroll: full paint
     update();
 }
 

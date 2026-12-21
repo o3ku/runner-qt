@@ -14,9 +14,46 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.17.0)
+## Status (prototype 0.18.0)
 
 Working (pending device verification on Windows):
+- Input fast path + dirty-row rendering + IME freeze (v0.18.0):
+  key input goes Qt -> core as raw bytes (new rq_input ABI 3,
+  no QJsonObject/base64/QJsonDocument per key; host/session
+  UTF-8 cached per pane), adjacent queued inputs for one
+  session coalesce into one wire frame in the core (no timer,
+  ordering vs resize/attach preserved, 256 KiB cap). Remote:
+  companion wire JSON built directly (base64 once, one
+  allocation), relay socket now TCP_NODELAY (Nagle added up to
+  ~40 ms to key frames), channel poll adaptive 1 ms active /
+  10 ms idle (was flat 15 ms). Local: daemon frames and UI
+  commands share one channel, so input wakes the loop
+  immediately (was drained only on a 250 ms frame timeout);
+  INPUT frames written raw as before. Measured (Linux VM):
+  Qt bridge construction 4.97 us -> 0 per 1 B key (27.5 us ->
+  0 per 4 KiB paste); core wire build 1.69 us/18 allocs ->
+  0.08 us/1 alloc per 1 B (6.9 us/20 -> 2.5 us/1 per 4 KiB).
+  Rendering: cell layer renders into a frame cache, paints
+  redraw only libghostty-vt dirty rows (+-1 neighbour for
+  glyph overflow) and blit; search/hover/cursor/bell/IME
+  preedit are overlays, so blink paints are blit-only. Full
+  redraw on resize/grid/font/theme/palette/selection/scroll/
+  reset/restore/show, with images present (layering spans
+  rows), image-set transitions, or OSC color changes; cache
+  dropped on hide (lazy panes hold no framebuffer).
+  Partial-vs-full pixel equality regression-tested
+  (tests/dirty_paint_test.cpp: text/box/CJK, streaming
+  scroll, selection, search, blink, scrollback, palette,
+  resize, Kitty image + delete, IME preedit/commit,
+  hide/show). Measured 120x40: one-row change paint
+  2.28 -> 0.41 ms (3 rows vs 37), nothing-dirty repaint
+  1.98 -> 0.17 ms. IME: candidate anchor freezes at the
+  last stable cursor cell for the whole composition --
+  streaming output (cursor hidden/moved/wrap-parked at the
+  right edge) neither moves it nor notifies the IME, and
+  the preedit overlay stays at the frozen anchor; commit/
+  cancel unfreezes. Simulated streaming+composition in
+  tests/ime_cursor_test.cpp.
 - Lazy attach + perf log (v0.17.0): only the current tab's panes
   (both split halves) attach; restored/background tabs are
   detached placeholders (terminal reset, scrollback freed,
