@@ -96,6 +96,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "word-delimiters-test failed" }
           .\build\terminal-word-test.exe
           if ($LASTEXITCODE -ne 0) { throw "terminal-word-test failed" }
+          .\build\ime-cursor-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "ime-cursor-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `

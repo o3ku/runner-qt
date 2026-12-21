@@ -628,8 +628,28 @@ void TerminalWidget::feed(const QByteArray &data) {
     ++perf_.updateRequests;
     scheduleFeedUpdate();
     perf_.feedNs += perfTimer.nsecsElapsed();
-    if (hasFocus())
+    if (hasFocus()) {
+        // Refresh before notifying IME: paint is coalesced, so
+        // querying now would otherwise return the pre-feed cursor
+        // (remote TUI redraws hide/move it between chunks).
+        refreshCursorPosition();
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    }
+}
+
+void TerminalWidget::refreshCursorPosition() {
+    if (!render_ || !term_) return;
+    ghostty_render_state_update(render_, term_);
+    GhosttyRenderStateCursor cursor{};
+    cursor.size = sizeof(cursor);
+    if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                                 &cursor) != GHOSTTY_SUCCESS)
+        return;
+    cursorInViewport_ = cursor.viewport_has_value;
+    if (cursor.viewport_has_value) {
+        cursorCol_ = qBound(0, int(cursor.viewport_x), qMax(0, cols_ - 1));
+        cursorRow_ = qBound(0, int(cursor.viewport_y), qMax(0, rows_ - 1));
+    }
 }
 
 void TerminalWidget::scheduleFeedUpdate() {
@@ -991,9 +1011,12 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                              &cursor);
     cursorInViewport_ = cursor.viewport_has_value;
     if (cursor.viewport_has_value) {
-        cursorCol_ = cursor.viewport_x;
-        cursorRow_ = cursor.viewport_y;
+        // Wrap-pending cursor can sit one column past the last
+        // cell; clamp so the IME anchor never leaves the widget.
+        cursorCol_ = qBound(0, int(cursor.viewport_x), qMax(0, cols_ - 1));
+        cursorRow_ = qBound(0, int(cursor.viewport_y), qMax(0, rows_ - 1));
     }
+    // Hidden/scrolled cursor: keep last-known-good position.
 
     QFont boldFont = font_;
     boldFont.setBold(true);
@@ -1475,6 +1498,7 @@ void TerminalWidget::sendFocus(bool gained) {
 void TerminalWidget::focusInEvent(QFocusEvent *event) {
     QWidget::focusInEvent(event);
     sendFocus(true);
+    refreshCursorPosition();
     QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
     update();
 }
@@ -1495,6 +1519,7 @@ bool TerminalWidget::event(QEvent *e) {
             emit inputBytes(ime->commitString().toUtf8());
         }
         update();
+        QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
         return true;
     }
     return QWidget::event(e);
@@ -1507,8 +1532,8 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     case Qt::ImEnabled:
         return true;
     case Qt::ImCursorRectangle:
-        return QRect(cursorCol_ * cellW_, cursorRow_ * cellH_, cellW_,
-                     cellH_);
+        return imecursor::cursorRect(cursorCol_, cursorRow_, cols_, rows_,
+                                     cellW_, cellH_, width(), height());
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:

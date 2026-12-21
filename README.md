@@ -14,9 +14,14 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.1)
+## Status (prototype 0.16.2)
 
 Working (pending device verification on Windows):
+- IME anchor fix (v0.16.2): candidate window no longer jumps to
+  the window's right edge on remote sessions -- cursor position
+  refreshes on feed/focus (not only paint), wrap-pending/hidden/
+  scrolled cursors keep a clamped last-known-good cell inside the
+  widget.
 - Word delimiters (v0.16.1): Settings -> 终端 -> 双击选词分词符
   (Windows Terminal wordDelimiters style), defaulting to
   space ,(){}[]'"，。"";：；【】｛｝（）; wired to libghostty-vt's

@@ -9,6 +9,7 @@
 #include <QVector>
 #include <QWidget>
 
+#include "ime_cursor_logic.h"
 #include "inline_image.h"
 #include "path_detect.h"
 #include "session_actions_logic.h"
@@ -252,6 +253,7 @@ private:
     void sendFocus(bool gained);
 
     // Selection / clipboard / paste.
+    void refreshCursorPosition(); // render-state cursor -> cursorCol_/Row_
     void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);
     void gestureDrag(const QPoint &pos);
