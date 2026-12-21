@@ -6439,21 +6439,35 @@ int main(int argc, char *argv[]) {
         app.arguments().contains(QStringLiteral("--rq-restarted"));
     if (restarted) {
         for (int i = 0; i < 50 && !singleInstance.isPrimary(); ++i) {
-            if (singleInstance.listen()) break;
+            if (singleInstance.listen() ==
+                SingleInstance::ListenResult::Primary)
+                break;
             QThread::msleep(100);
         }
     } else if (singleInstance.tryWakeExisting()) {
         return 0;
-    } else if (!singleInstance.listen() &&
-               singleInstance.tryWakeExisting()) {
-        // Lost the listen race against a simultaneous launch:
-        // wake the winner instead of duplicating it.
-        return 0;
-    } else if (!singleInstance.isPrimary()) {
-        // Nobody answered and the name is taken: a crashed
-        // instance's stale socket. Clear it and take over; if
-        // even that fails, proceed unguarded.
-        singleInstance.listen(true);
+    } else {
+        const auto result = singleInstance.listen();
+        if (result == SingleInstance::ListenResult::AlreadyPrimary) {
+            // A primary owns the mutex but its wake pipe did
+            // not answer (still starting, or transport hiccup):
+            // retry the wake, then exit either way -- a second
+            // window/enrollment is worse than a missed focus.
+            singleInstance.tryWakeExisting(2000);
+            return 0;
+        }
+        if (result == SingleInstance::ListenResult::Failed &&
+            singleInstance.tryWakeExisting()) {
+            // Lost the listen race against a simultaneous
+            // launch: wake the winner instead of duplicating it.
+            return 0;
+        }
+        if (!singleInstance.isPrimary()) {
+            // Nobody answered and the name is taken: a crashed
+            // instance's stale socket. Clear it and take over;
+            // if even that fails, proceed unguarded.
+            singleInstance.listen(true);
+        }
     }
     app.setWindowIcon(runnerIcon("app-icon.png"));
     app.setStyleSheet(kLightStyle);

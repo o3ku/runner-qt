@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
         SingleInstance primary(name);
         QObject::connect(&primary, &SingleInstance::wakeRequested,
                          [&wakes] { ++wakes; });
-        CHECK(primary.listen());
+        CHECK(primary.listen() == SingleInstance::ListenResult::Primary);
         CHECK(primary.isPrimary());
 
         // Second launch: wakes the primary instead of duplicating.
@@ -46,7 +46,14 @@ int main(int argc, char **argv) {
         // listen() without removeStale must not unlink the live
         // primary (update-restart path).
         SingleInstance rival(name);
-        CHECK(!rival.listen());
+#ifdef Q_OS_WIN
+        // Named mutex: rival is told a primary already exists.
+        CHECK(rival.listen() ==
+              SingleInstance::ListenResult::AlreadyPrimary);
+#else
+        CHECK(rival.listen() !=
+              SingleInstance::ListenResult::Primary);
+#endif
         CHECK(!rival.isPrimary());
         SingleInstance third(name);
         CHECK(third.tryWakeExisting());
@@ -57,7 +64,7 @@ int main(int argc, char **argv) {
     {
         SingleInstance next(name);
         CHECK(!next.tryWakeExisting(100));
-        CHECK(next.listen(true));
+        CHECK(next.listen(true) == SingleInstance::ListenResult::Primary);
         CHECK(next.isPrimary());
     }
     QLocalServer::removeServer(name);

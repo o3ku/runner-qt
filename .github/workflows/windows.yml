@@ -147,12 +147,15 @@ jobs:
           # actually linked into the exe, from the link map.
           if (Test-Path build\runner-qt.map) {
             $plugins = Select-String -Path build\runner-qt.map `
-              -Pattern "Plugin[^\\s]*\.obj" -AllMatches |
-              ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+              -Pattern "\b(q[a-z0-9]+):[a-z0-9_]+\.obj" -AllMatches |
+              ForEach-Object { $_.Matches } |
+              ForEach-Object { $_.Groups[1].Value } |
+              Sort-Object -Unique
             Write-Host "linked Qt plugin objects:"
             $plugins | ForEach-Object { Write-Host "  $_" }
           }
           $env:QT_QPA_PLATFORM = "offscreen"
+          $env:RUNNER_QT_PERF = "1"
           $proc = Start-Process dist\runner-qt.exe -PassThru
           Start-Sleep -Seconds 6
           if ($proc.HasExited) { throw "exe exited early, code $($proc.ExitCode)" }
@@ -170,6 +173,12 @@ jobs:
           if ($proc.HasExited) { throw "first instance died on wake" }
           Write-Host "single-instance smoke: second launch woke first and exited"
           $proc.Kill(); $proc.WaitForExit()
+          $perfLog = Join-Path $env:APPDATA "syrr\RunnerQt\perf.log"
+          if (Test-Path $perfLog) {
+            Write-Host "perf.log (startup line):"
+            Get-Content $perfLog | Select-String "startup" |
+              ForEach-Object { Write-Host "  $_" }
+          }
           Write-Host "exe smoke: started OK"
           Compress-Archive dist\* runner-qt-windows.zip
           $hash = (Get-FileHash runner-qt-windows.zip -Algorithm SHA256).Hash.ToLower()

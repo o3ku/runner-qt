@@ -94,17 +94,18 @@ public:
     // answered); the update-restart path must NOT remove, or it
     // would unlink the still-running old instance and both
     // would believe they are primary.
-    bool listen(bool removeStale = false) {
+    enum class ListenResult { Primary, AlreadyPrimary, Failed };
+    ListenResult listen(bool removeStale = false) {
 #ifdef Q_OS_WIN
         if (!mutex_) {
             const std::wstring mutexName =
                 (QStringLiteral("Local\\") + name_).toStdWString();
             HANDLE handle = CreateMutexW(nullptr, FALSE,
                                          mutexName.c_str());
-            if (!handle) return false;
+            if (!handle) return ListenResult::Failed;
             if (GetLastError() == ERROR_ALREADY_EXISTS) {
                 CloseHandle(handle);
-                return false; // another primary owns it
+                return ListenResult::AlreadyPrimary;
             }
             mutex_ = handle;
         }
@@ -113,10 +114,11 @@ public:
         server_->setSocketOptions(QLocalServer::UserAccessOption);
         connect(server_, &QLocalServer::newConnection, this,
                 [this] { onConnection(); });
-        if (server_->listen(name_)) return true;
+        if (server_->listen(name_)) return ListenResult::Primary;
         if (removeStale) {
             QLocalServer::removeServer(name_);
-            if (server_->listen(name_)) return true;
+            if (server_->listen(name_))
+                return ListenResult::Primary;
         }
         delete server_;
         server_ = nullptr;
@@ -126,7 +128,9 @@ public:
             mutex_ = nullptr;
         }
 #endif
-        return false;
+        // Unix: listen failure with a live socket means another
+        // primary; the caller distinguishes via a wake attempt.
+        return ListenResult::Failed;
     }
 
     bool isPrimary() const { return server_ != nullptr; }
