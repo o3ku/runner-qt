@@ -8,6 +8,7 @@
 #include <QString>
 #include <QVector>
 #include <QWidget>
+#include <optional>
 
 #include "ime_cursor_logic.h"
 #include "inline_image.h"
@@ -60,7 +61,14 @@ public:
     // Recompute cols/rows from the widget's current size (call
     // before attach so the host snapshot is made for the real
     // grid, not the 80x24 default of a not-yet-laid-out pane).
-    void syncGrid() { syncGridToWidget(); }
+    // Immediate: flushes any coalesced resize (below) so the
+    // grid is exact at attach/snapshot time, never the trailing
+    // debounce value.
+    void syncGrid() { syncGridToWidget(true); }
+    // True while a drag-resize grid change is coalesced and not
+    // yet applied (diagnostics/tests; the trailing timer or
+    // syncGrid() applies the exact final size).
+    bool resizePending() const { return resizePending_; }
     void scrollToBottom();
     bool restoreGhosttySnapshot(const QByteArray &data);
     int cols() const { return cols_; }
@@ -93,6 +101,9 @@ public:
         QString wordDelimiters = worddelimiters::defaultDelimiters();
     };
     static Settings loadSettings();
+    // Process-wide settings cache behind loadSettings()
+    // (refreshed by applySettings); see terminal.cpp.
+    static std::optional<Settings> &settingsCache();
     void applySettings(const Settings &settings);
     // Adaptive scrollback (v0.19.0, scrollback_budget.h): the
     // user setting above is the full allowance; the main window
@@ -309,7 +320,24 @@ private:
     void applyTerminalOptions();
     void applyTheme();
     void updateCellSize();
-    void syncGridToWidget();
+    // Resize coalescing (v0.20.0): a window drag fires a resize
+    // per mouse move; applying each one reflows libghostty-vt,
+    // forces a full paint and sends a host resize per grid step.
+    // Visible-widget resizes therefore coalesce: at most one
+    // grid application per kResizeCoalesceMs during the drag,
+    // plus a trailing application kResizeTrailingMs after the
+    // last move that recomputes from the widget's final size --
+    // so the settled grid (and the host viewport / prompt) is
+    // exact, never an intermediate step. Hidden widgets and
+    // explicit syncGrid() (attach, snapshot, font change) apply
+    // immediately.
+    void syncGridToWidget(bool immediate = false);
+    void applyGridFromWidget();
+    static constexpr int kResizeTrailingMs = 60;
+    static constexpr qint64 kResizeCoalesceMs = 150;
+    QTimer *resizeTimer_ = nullptr;
+    bool resizePending_ = false;
+    qint64 resizePendingSinceMs_ = 0;
     bool viewportPinned() const;
     bool mouseTracking() const;
     bool altScreen() const;

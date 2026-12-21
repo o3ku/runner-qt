@@ -14,7 +14,18 @@
 #include <QHash>
 
 inline QIcon runnerIcon(const char *name) {
-    return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
+    // Cached (v0.20.0, startup/picker): constructing a QIcon from
+    // a resource re-opens the SVG/PNG engine every call, and the
+    // titlebar/picker/palette ask for the same handful of icons
+    // on every rebuild. QIcon is implicitly shared, so handing
+    // out the cached value is cheap and safe.
+    static QHash<QString, QIcon> cache;
+    const QString key = QLatin1String(name);
+    auto hit = cache.constFind(key);
+    if (hit != cache.constEnd()) return hit.value();
+    QIcon icon(QStringLiteral(":/icons/") + key);
+    cache.insert(key, icon);
+    return icon;
 }
 // Tint an SVG icon to a status color (icons are stroke paths;
 // recolor by painting alpha mask). strokeWidth > 0 re-renders the
@@ -99,7 +110,7 @@ struct ChatInfo {
                missionId == o.missionId &&
                missionTitle == o.missionTitle && handle == o.handle &&
                lead == o.lead && archived == o.archived &&
-               unread == o.unread;
+               forkable == o.forkable && unread == o.unread;
     }
     bool operator!=(const ChatInfo &o) const { return !(*this == o); }
 };
@@ -110,6 +121,11 @@ struct ChatInfo {
 struct AskInfo {
     QString question, from, prompt;
     QStringList choices;
+    bool operator==(const AskInfo &o) const {
+        return question == o.question && from == o.from &&
+               prompt == o.prompt && choices == o.choices;
+    }
+    bool operator!=(const AskInfo &o) const { return !(*this == o); }
 };
 
 // One mission on a host, for picker grouping + tab tooltips.
@@ -121,8 +137,7 @@ struct MissionInfo {
         return host == o.host && id == o.id && title == o.title &&
                crew == o.crew && state == o.state &&
                phase == o.phase && project == o.project &&
-               memberSessions == o.memberSessions &&
-               asks.size() == o.asks.size();
+               memberSessions == o.memberSessions && asks == o.asks;
     }
     bool operator!=(const MissionInfo &o) const {
         return !(*this == o);

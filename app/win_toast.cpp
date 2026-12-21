@@ -23,6 +23,7 @@ QString win_toast::toastXml(const QString &title, const QString &body,
 
 #ifndef Q_OS_WIN
 bool win_toast::ensureIdentity(QString *) { return false; }
+void win_toast::setProcessAumid() {}
 bool win_toast::identityInstalled(QString *) { return false; }
 bool win_toast::show(const QString &, const QString &, const QString &,
                      bool, std::function<void()>) {
@@ -173,6 +174,11 @@ bool win_toast::identityInstalled(QString *pathOut) {
     QString path = shortcutPath();
     if (pathOut) *pathOut = path;
     return !path.isEmpty() && QFileInfo::exists(path);
+}
+
+void win_toast::setProcessAumid() {
+    std::wstring aumid = QString::fromLatin1(appUserModelId()).toStdWString();
+    SetCurrentProcessExplicitAppUserModelID(aumid.c_str());
 }
 
 bool win_toast::ensureIdentity(QString *pathOut) {

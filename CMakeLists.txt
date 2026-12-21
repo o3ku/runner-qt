@@ -44,6 +44,60 @@ target_include_directories(runner-qt PRIVATE include app
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
 target_link_libraries(runner-qt PRIVATE Qt6::Widgets Qt6::Svg Qt6::Network
                       "${RQ_CORE_LIB}" "${RQ_GHOSTTY_VT_LIB}")
+# ---- exe slim (v0.20.0; NO UPX -- v0.16.4 proved it breaks
+# startup with 0xc0000142 on a real machine) ----
+# Whole-program optimization + dead-code elimination for the
+# shipped exe only (tests keep fast incremental links):
+# MSVC /GL + /LTCG, /Gy /Gw per-function/data sections so
+# /OPT:REF can drop unreferenced code, /OPT:ICF folds identical
+# COMDATs; GCC/Clang -ffunction-sections + --gc-sections and a
+# stripped symbol table. The Rust core gets fat LTO + strip via
+# [profile.release] in the workspace Cargo.toml. Qt modules are
+# Widgets/Svg/Network, all used (Svg: QSvgRenderer icons;
+# Network: updater + single-instance local sockets); image
+# plugins JPEG/GIF/WebP are used by inline images. Plugins that
+# are never used are excluded below, guarded by TARGET so a
+# bundle without them still configures.
+if(MSVC)
+    target_compile_options(runner-qt PRIVATE /GL /Gy /Gw)
+    target_link_options(runner-qt PRIVATE /LTCG /OPT:REF /OPT:ICF
+                        /INCREMENTAL:NO
+                        "/MAP:${CMAKE_BINARY_DIR}/runner-qt.map")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(runner-qt PRIVATE
+                           -ffunction-sections -fdata-sections)
+    target_link_options(runner-qt PRIVATE
+                        -Wl,--gc-sections -s)
+endif()
+# Unused static Qt plugins (v0.20.0): minimal platform (the app
+# runs on windows/offscreen), non-Fusion styles (Fusion is
+# forced in main and built into QtWidgets), image formats
+# beyond the inline-image set (PNG built in; JPEG/GIF/WebP
+# imported in main.cpp), the OpenSSL TLS backend (Windows
+# updater HTTPS goes through Schannel), TUIO touch, and network
+# -information backends (QNetworkInformation is never used).
+# Everything the app needs stays: windows + offscreen platform
+# (CI smoke), SVG icon engine, Schannel TLS, JPEG/GIF/WebP.
+set(_unused_plugins "")
+foreach(_unused_plugin IN ITEMS
+        QMinimalIntegrationPlugin
+        QWindowsVistaStylePlugin QModernWindowsStylePlugin
+        QICOPlugin QTgaPlugin QTiffPlugin QIcnsPlugin QWbmpPlugin
+        QOpensslBackendPlugin
+        QTuioTouchPlugin
+        QNetworkListManagerPlugin QWindowsNetworkInformationPlugin)
+    if(TARGET Qt6::${_unused_plugin})
+        list(APPEND _unused_plugins Qt6::${_unused_plugin})
+    endif()
+endforeach()
+if(_unused_plugins)
+    # One call with the full list: repeated qt_import_plugins
+    # calls do not accumulate reliably.
+    qt_import_plugins(runner-qt EXCLUDE ${_unused_plugins})
+    message(STATUS "runner-qt: excluding unused Qt plugins "
+                   "${_unused_plugins}")
+endif()
+
 if(WIN32)
     file(WRITE "${CMAKE_BINARY_DIR}/runner-qt.rc"
          "IDI_ICON1 ICON \"${CMAKE_SOURCE_DIR}/app/icons/app-icon.ico\"\n")
@@ -383,3 +437,42 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME scrollback-budget COMMAND scrollback-budget-test)
+
+# Overview incremental diff (v0.20.0): classification + deep
+# mission/archived equality. session_info.h pulls QSvgRenderer.
+add_executable(overview-diff-test tests/overview_diff_test.cpp)
+target_include_directories(overview-diff-test PRIVATE app)
+target_link_libraries(overview-diff-test PRIVATE Qt6::Widgets Qt6::Svg)
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(overview-diff-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(overview-diff-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME overview-diff COMMAND overview-diff-test)
+
+# Single-instance wake (v0.20.0): QLocalServer/QLocalSocket only.
+add_executable(single-instance-test tests/single_instance_test.cpp)
+target_include_directories(single-instance-test PRIVATE app)
+target_link_libraries(single-instance-test PRIVATE Qt6::Core Qt6::Network)
+add_test(NAME single-instance COMMAND single-instance-test)
+
+# Resize debounce/coalesce (v0.20.0): real terminal widget,
+# exact final grid, single host-resize emission per burst.
+add_executable(resize-coalesce-test tests/resize_coalesce_test.cpp
+               app/terminal.cpp)
+target_include_directories(resize-coalesce-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(resize-coalesce-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(resize-coalesce-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(resize-coalesce-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(resize-coalesce-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(resize-coalesce-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME resize-coalesce COMMAND resize-coalesce-test)

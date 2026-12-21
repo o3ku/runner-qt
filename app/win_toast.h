@@ -31,6 +31,12 @@ inline const char *appUserModelId() { return "syrr.RunnerQt"; }
 // false). *shortcutPath, if given, receives the .lnk path.
 bool ensureIdentity(QString *shortcutPath = nullptr);
 
+// Cheap half of ensureIdentity: set the process AUMID only (no
+// shortcut file IO / COM). Startup calls this so taskbar
+// grouping is right from the first window; the shortcut itself
+// is ensured lazily before the first toast (v0.20.0 startup).
+void setProcessAumid();
+
 // True when the shortcut currently exists (Settings status line).
 bool identityInstalled(QString *shortcutPath = nullptr);
 

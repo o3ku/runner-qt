@@ -14,9 +14,40 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.19.0)
+## Status (prototype 0.20.0)
 
 Working (pending device verification on Windows):
+- Exe slim + overview/startup/resize/single-instance (v0.20.0):
+  no UPX (proved 0xc0000142); instead MSVC /GL+/LTCG with
+  /Gy /Gw + /OPT:REF,ICF for the shipped exe, Rust fat LTO +
+  one codegen unit + stripped symbols, and unused static Qt
+  plugins excluded (minimal platform, non-Fusion styles,
+  ICO/TGA/TIFF/ICNS/WBMP image formats, OpenSSL TLS backend --
+  updater HTTPS uses Schannel -- TUIO, network-information;
+  windows+offscreen platform, SVG icon engine, Schannel and
+  JPEG/GIF/WebP inline-image plugins stay). Qt modules stay
+  Widgets/Svg/Network, all used. Overview ticks are now
+  incremental (app/overview_diff.h): synthesis stays
+  authoritative, but notifications observe only added/changed
+  sessions, pane sync skips unchanged sessions (attach retry,
+  prune-guard expiry and unread-while-viewed still checked
+  every tick), palette applies only on change, and the
+  titlebar/picker rebuild only when chats/missions/archived/
+  palette actually changed -- an identical tick is synthesis +
+  diff only. Startup: QNetworkAccessManager is lazy (updater
+  only), the WinRT shortcut check defers to the first toast
+  (process AUMID still set at startup), terminal settings load
+  once per process instead of per pane, runnerIcon is cached,
+  and the duplicate window-icon decode is gone; perf log gains
+  a startup line (windowCtorMs). Resize: drag bursts coalesce
+  (throttled ~6/s during a long drag, trailing application
+  60 ms after the last move recomputes from the final widget
+  size, so the settled grid and host viewport are exact);
+  attach/snapshot/font/show flush immediately. Single
+  instance: a second launch wakes the existing window over a
+  QLocalServer pipe and exits (enrollment gate respected; the
+  update-restart launch waits to take over instead of waking
+  the old process).
 - Glyph cache + adaptive scrollback (v0.19.0): text runs are
   shaped once with QTextLayout and their QGlyphRuns cached in
   one shared LRU (4096 entries / 8 MiB estimated, all panes);

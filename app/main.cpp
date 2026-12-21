@@ -23,6 +23,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -110,6 +111,9 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "lazy_attach_logic.h"
 #include "scrollback_budget.h"
 #include "perf_log.h"
+#include "overview_diff.h"
+#include "single_instance.h"
+#include <QThread>
 
 // UI font with a sane fallback chain: the chosen family first
 // (default Microsoft YaHei), then YaHei for CJK coverage, then
@@ -711,9 +715,27 @@ public:
     bool enrolledKnown_ = false;
     bool enrolled_ = false;
 
+    // Second launch (single_instance.h): foreground this window
+    // instead of opening a duplicate. During the enrollment
+    // gate, never show the main window early -- the enrollment
+    // event decides what appears (showing now would suppress
+    // the enrollment dialog); the dialog itself, when up, is
+    // what gets focused.
+    void wakeExisting() {
+        if (enrollDialog_) {
+            focusWindow();
+        } else if (enrolledKnown_ && enrolled_) {
+            focusWindow();
+        }
+        // else: first instance still starting; it will show the
+        // right surface on its own.
+    }
+
     MainWindow() {
         setWindowTitle("Runner");
-        setWindowIcon(runnerIcon("app-icon.png"));
+        // Window icon comes from QApplication::setWindowIcon in
+        // main() (cached runnerIcon); setting it again here only
+        // re-decoded the PNG on the startup path.
         frameless::apply(this);
 
         // Full-window terminal area: session tab pages (each tab
@@ -723,7 +745,9 @@ public:
         // Terminal font/auto-copy are window-level settings applied
         // to every pane as created.
         termFont_ = QFont("Cascadia Mono", 11);
-        autoCopy_ = QSettings().value("terminal/autoCopy", false).toBool();
+        // Already loaded with the rest of the terminal settings
+        // (member init); no second QSettings read at startup.
+        autoCopy_ = termSettings_.copyOnSelect;
         centerStack_ = new QStackedWidget(this);
         auto *empty = new QWidget(centerStack_);
         empty->setObjectName("emptyCenter");
@@ -813,7 +837,10 @@ public:
         });
         flash->start(600);
         initNotifications();
-        net_ = new QNetworkAccessManager(this);
+        // QNetworkAccessManager is created lazily on first use
+        // (ensureNet): the updater is its only consumer, and its
+        // first check is already delayed 8s, so the network/TLS
+        // stack stays off the startup path.
         // Auto-update check: delayed so startup/enrollment settles
         // first; throttled to once a day inside maybeAutoCheckUpdate.
         QTimer::singleShot(8000, this, [this] { maybeAutoCheckUpdate(); });
@@ -1356,6 +1383,10 @@ private:
         qint64 size = 0;
     };
     QNetworkAccessManager *net_ = nullptr;
+    QNetworkAccessManager *ensureNet() {
+        if (!net_) net_ = new QNetworkAccessManager(this);
+        return net_;
+    }
     UpdateInfo update_;
     bool updateAvailable_ = false;
     bool updateCheckInFlight_ = false;
@@ -1411,10 +1442,11 @@ private:
         notifyNeedsYou_ = ns.value("notifications/needsYou", true).toBool();
         notifyError_ = ns.value("notifications/error", true).toBool();
         notifySound_ = ns.value("notifications/sound", true).toBool();
-        // WinRT toast identity: Start Menu shortcut with AUMID
-        // (first run creates it; see win_toast.h). Failure just
-        // means in-app toast fallback.
-        win_toast::ensureIdentity();
+        // WinRT toast identity: set the process AUMID now (cheap,
+        // taskbar grouping), but defer the Start Menu shortcut
+        // check/creation (COM + file IO) to the first toast --
+        // see showWinToast. Failure just means in-app fallback.
+        win_toast::setProcessAumid();
     }
 
     void openNotifiedSession(const QString &host, const QString &session) {
@@ -1427,8 +1459,13 @@ private:
 
     // One notification through WinRT toast; false = caller falls
     // back to an in-app toast.
+    bool toastIdentityEnsured_ = false;
     bool showWinToast(const QString &title, const QString &body,
                       const QString &host, const QString &session) {
+        if (!toastIdentityEnsured_) {
+            toastIdentityEnsured_ = true;
+            win_toast::ensureIdentity();
+        }
         return win_toast::show(
             title, body, host + QChar(0x1f) + session, notifySound_,
             [this, host, session] {
@@ -1725,7 +1762,7 @@ private:
         req.setHeader(QNetworkRequest::UserAgentHeader,
                       "RunnerQt/" + currentVersion());
         req.setTransferTimeout(15000);
-        QNetworkReply *reply = net_->get(req);
+        QNetworkReply *reply = ensureNet()->get(req);
         connect(reply, &QNetworkReply::finished, this,
                 [this, reply, manual] {
             updateCheckInFlight_ = false;
@@ -1880,7 +1917,7 @@ private:
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(20000);
-        QNetworkReply *reply = net_->get(req);
+        QNetworkReply *reply = ensureNet()->get(req);
         downloadReply_ = reply;
         connect(reply, &QNetworkReply::finished, this,
                 [this, reply, attempt] {
@@ -2014,7 +2051,7 @@ private:
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(120000);
-        QNetworkReply *reply = net_->get(req);
+        QNetworkReply *reply = ensureNet()->get(req);
         downloadReply_ = reply;
         connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
             if (downloadFile_) downloadFile_->write(reply->readAll());
@@ -2243,8 +2280,12 @@ private:
             return;
         }
         saveLayout();
-        if (!QProcess::startDetached(exePath, {},
-                                     QFileInfo(exePath).absolutePath())) {
+        // --rq-restarted: the new exe must take over as the
+        // single instance once this process exits, not wake it
+        // and exit itself (see main()).
+        if (!QProcess::startDetached(
+                exePath, {QStringLiteral("--rq-restarted")},
+                QFileInfo(exePath).absolutePath())) {
             QFile::remove(exePath);
             QFile::rename(oldPath, exePath); // rollback
             failWithFolder("新版本启动失败，已回滚到当前版本。");
@@ -3455,17 +3496,24 @@ private:
         // no-ops when unchanged, so ticks don't flicker.
         session_actions_logic::Palette palette =
             parseHostPalette(overview["terminalPalette"]);
+        // Incremental (v0.20.0, overview_diff.h): downstream work
+        // is driven by what actually changed vs the previous
+        // overview of this host. An identical tick (the common
+        // periodic case) now costs only the synthesis + diff.
+        const bool paletteChanged =
+            hostPalettes_.value(host) != palette;
         if (palette.valid)
             hostPalettes_[host] = palette;
         else
             hostPalettes_.remove(host);
-        for (auto *tab : tabPages_)
-            for (auto *pane : tab->panes)
-                if (pane->host == host)
-                    pane->term->setPalette(
-                        followHostPalette_
-                            ? palette
-                            : session_actions_logic::Palette{});
+        if (paletteChanged)
+            for (auto *tab : tabPages_)
+                for (auto *pane : tab->panes)
+                    if (pane->host == host)
+                        pane->term->setPalette(
+                            followHostPalette_
+                                ? palette
+                                : session_actions_logic::Palette{});
 
         QMap<QString, QString> projectNames;
         for (const auto &p : overview["projects"].toArray())
@@ -3573,6 +3621,8 @@ private:
                 addMember(sh.toString(), QString(), false, true);
             missions.append(mission);
         }
+        const bool missionsChanged = !overview_diff::missionsEqual(
+            missionsByHost_.value(host), missions);
         missionsByHost_[host] = missions;
         for (ChatInfo &chat : chats) applyAskOverride(chat);
         // Archived direct sessions (local daemon only; companion
@@ -3596,20 +3646,38 @@ private:
             chat.archived = true;
             archived.append(chat);
         }
+        const bool archivedChanged = !overview_diff::archivedEqual(
+            archivedByHost_.value(host), archived);
         archivedByHost_[host] = archived;
+        const overview_diff::ChatsDiff diff =
+            overview_diff::diffChats(chatsByHost_.value(host), chats);
         QVector<PendingNotification> pending;
-        std::set<std::string> present;
-        for (const auto &chat : chats) {
-            present.insert(chat.session.toStdString());
-            collectNotification(chat, pending);
+        // Only added/changed sessions can produce a notification
+        // transition (the tracker classifies status/unread
+        // changes; an unchanged report is always None), so the
+        // rest are not re-observed.
+        for (const auto &chat : chats)
+            if (diff.touches(chat.session))
+                collectNotification(chat, pending);
+        if (!diff.removed.isEmpty()) {
+            std::set<std::string> present;
+            for (const auto &chat : chats)
+                present.insert(chat.session.toStdString());
+            notifyTracker_.retainOnly(host.toStdString(), present);
         }
-        notifyTracker_.retainOnly(host.toStdString(), present);
         chatsByHost_[host] = chats;
         presentNotifications(pending);
         // Update/prune/attach this host's panes (restored tabs
         // validate here; archived sessions lose their pane).
-        syncPanesWithOverview(host, chats);
-        refreshSessionUi();
+        // The diff lets sync skip panes whose session did not
+        // change (attach retries and prune-guard expiry are
+        // still checked every tick inside).
+        syncPanesWithOverview(host, chats, diff);
+        // Titlebar/picker rebuild only when something visible
+        // changed; an identical tick leaves both untouched.
+        if (diff.any() || missionsChanged || archivedChanged ||
+            paletteChanged)
+            refreshSessionUi();
         if (host == pendingOpenHost_) {
             for (const auto &chat : chats) {
                 if (chat.session == pendingOpenSession_) {
@@ -3625,7 +3693,7 @@ private:
             perfOverviewNs_ += perfTimer.nsecsElapsed();
             perf_log::write(QStringLiteral(
                 "overview host=%1 chats=%2 ms=%3 panes=%4 "
-                "memEstBytes=%5")
+                "memEstBytes=%5 diff=+%6/-%7/~%8%9")
                 .arg(host).arg(chats.size())
                 .arg(perfTimer.nsecsElapsed() / 1e6, 0, 'f', 3)
                 .arg([this] {
@@ -3633,7 +3701,13 @@ private:
                     for (auto *t : tabPages_) n += int(t->panes.size());
                     return n;
                 }())
-                .arg(totalPaneMemoryBytes()));
+                .arg(totalPaneMemoryBytes())
+                .arg(diff.added.size()).arg(diff.removed.size())
+                .arg(diff.changed.size())
+                .arg(diff.any() || missionsChanged || archivedChanged ||
+                             paletteChanged
+                         ? ""
+                         : " skipped"));
         }
     }
 
@@ -5987,12 +6061,19 @@ private:
     // keep background ones as placeholders, and prune
     // panes whose session no longer exists (archived elsewhere, or
     // a restored tab for a deleted session).
-    void syncPanesWithOverview(const QString &host,
-                               const QVector<ChatInfo> &chats) {
+    void syncPanesWithOverview(
+            const QString &host, const QVector<ChatInfo> &chats,
+            const overview_diff::ChatsDiff &diff) {
         QVector<SessionPane *> mine;
         for (auto *tab : tabPages_)
             for (auto *pane : tab->panes)
                 if (pane->host == host) mine.append(pane);
+        // Tabs whose panes were actually touched (header/style
+        // refresh at the end); a prune shifts indices, so it
+        // falls back to refreshing every tab.
+        QVector<SessionPane *> touched;
+        bool pruned = false;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
         for (auto *pane : mine) {
             const ChatInfo *chat = nullptr;
             for (const auto &c : chats)
@@ -6006,8 +6087,26 @@ private:
                     continue;
                 pruneGuard_.remove(host + "|" + pane->session);
                 closePane(pane);
+                pruned = true;
                 continue;
             }
+            // Incremental skip (v0.20.0): session unchanged since
+            // the last overview and the pane needs nothing --
+            // no title/status/unread rewrite, no path-context
+            // reset, no header/style churn. The exceptions keep
+            // the old tick-driven behaviours exact: attach retry
+            // for a lost attach (current tab, unattached or
+            // snapshot stale >5s), stopped panes dropping their
+            // attached flag, and unread-while-viewed markViewed.
+            const bool needsAttachRetry =
+                chat->status != "stopped" && paneInCurrentTab(pane) &&
+                (!pane->attached ||
+                 (!pane->snapshotSeen && now - pane->attachSentAt > 5000));
+            if (!diff.touches(pane->session) && !needsAttachRetry &&
+                !(chat->status == "stopped" && pane->attached) &&
+                !(chat->unread && isPaneViewed(pane)))
+                continue;
+            touched.append(pane);
             pane->title = chat->title;
             pane->status = chat->status;
             // Sticky unread: overview refresh (incl. the one after
@@ -6035,7 +6134,16 @@ private:
             if (chat->status == "stopped") pane->attached = false;
             if (!pane->attached) showPanePlaceholder(pane);
         }
-        refreshAllTabs();
+        if (pruned) {
+            refreshAllTabs();
+        } else {
+            QSet<int> dirtyTabs;
+            for (auto *pane : touched) {
+                const int index = tabIndexOfPane(pane);
+                if (index >= 0) dirtyTabs.insert(index);
+            }
+            for (int index : dirtyTabs) refreshTab(index);
+        }
     }
 
     QString tabsLayoutJson() {
@@ -6306,6 +6414,8 @@ static void eventCallback(const char *json, void *ctx) {
 }
 
 int main(int argc, char *argv[]) {
+    QElapsedTimer startupTimer;
+    startupTimer.start();
     QApplication app(argc, argv);
     // Fusion base: the Windows native style ignores QSS subcontrol
     // heights and paints combo/spin button strips over the frame
@@ -6316,6 +6426,35 @@ int main(int argc, char *argv[]) {
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
     perf_log::init(); // env RUNNER_QT_PERF / perf/enabled, default off
+    // Single instance (v0.20.0): a second launch wakes the
+    // existing window and exits before building anything (no
+    // duplicate enrollment / session fight). The update-restart
+    // launch (--rq-restarted, applyUpdate) instead waits for the
+    // old process to release the pipe, then takes over; if it
+    // never does, proceed unguarded rather than lose the update.
+    // Any other failure to wake/listen also proceeds unguarded:
+    // the guard is a convenience, never a startup blocker.
+    SingleInstance singleInstance(SingleInstance::defaultName());
+    const bool restarted =
+        app.arguments().contains(QStringLiteral("--rq-restarted"));
+    if (restarted) {
+        for (int i = 0; i < 50 && !singleInstance.isPrimary(); ++i) {
+            if (singleInstance.listen()) break;
+            QThread::msleep(100);
+        }
+    } else if (singleInstance.tryWakeExisting()) {
+        return 0;
+    } else if (!singleInstance.listen() &&
+               singleInstance.tryWakeExisting()) {
+        // Lost the listen race against a simultaneous launch:
+        // wake the winner instead of duplicating it.
+        return 0;
+    } else if (!singleInstance.isPrimary()) {
+        // Nobody answered and the name is taken: a crashed
+        // instance's stale socket. Clear it and take over; if
+        // even that fails, proceed unguarded.
+        singleInstance.listen(true);
+    }
     app.setWindowIcon(runnerIcon("app-icon.png"));
     app.setStyleSheet(kLightStyle);
     QSettings settings;
@@ -6334,6 +6473,14 @@ int main(int argc, char *argv[]) {
         settings.value("font/uiSize", 10).toInt());
     app.setFont(uiFont);
     MainWindow window;
+    QObject::connect(&singleInstance, &SingleInstance::wakeRequested,
+                     &window, [&window] { window.wakeExisting(); });
+    if (perf_log::enabled())
+        perf_log::write(QStringLiteral(
+            "startup windowCtorMs=%1 primary=%2 restarted=%3")
+            .arg(startupTimer.elapsed())
+            .arg(singleInstance.isPrimary() ? 1 : 0)
+            .arg(restarted ? 1 : 0));
     QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
                    settings.value("font/termSize", 11).toInt());
     window.applyTerminalFont(termFont);

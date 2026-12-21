@@ -214,6 +214,10 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
         if (isVisible()) update();
         else paintDirty_ = true;
     });
+    resizeTimer_ = new QTimer(this);
+    resizeTimer_->setSingleShot(true);
+    connect(resizeTimer_, &QTimer::timeout, this,
+            [this] { applyGridFromWidget(); });
     autoscrollTimer_ = new QTimer(this);
     autoscrollTimer_->setInterval(50);
     connect(autoscrollTimer_, &QTimer::timeout, this, [this] {
@@ -307,6 +311,13 @@ static void onBell(GhosttyTerminal, void *userdata) {
 }
 
 TerminalWidget::Settings TerminalWidget::loadSettings() {
+    // Process-wide cache (v0.20.0, startup): every pane ctor used
+    // to re-read nine QSettings values (registry hits on
+    // Windows) during tab restore. The first load wins;
+    // applySettings() refreshes the cache, and the settings
+    // dialog applies through it, so a later pane never sees a
+    // stale value.
+    if (settingsCache()) return *settingsCache();
     QSettings s;
     Settings out;
     out.lineHeight = qBound(1.0, s.value("terminal/lineHeight", 1.0).toDouble(), 1.6);
@@ -320,7 +331,14 @@ TerminalWidget::Settings TerminalWidget::loadSettings() {
     out.wordDelimiters = s.value("terminal/wordDelimiters",
                                  worddelimiters::defaultDelimiters())
                              .toString();
+    settingsCache() = out;
     return out;
+}
+
+std::optional<TerminalWidget::Settings> &
+TerminalWidget::settingsCache() {
+    static std::optional<Settings> cache;
+    return cache;
 }
 
 void TerminalWidget::applyTerminalOptions() {
@@ -351,6 +369,7 @@ void TerminalWidget::applySettings(const Settings &settings) {
         effectiveScrollbackLines_ =
             qMin(effectiveScrollbackLines_, settings.scrollbackLines);
     settings_ = settings;
+    settingsCache() = settings; // keep loadSettings() current
     blinkPhase_ = true; // cursor visible immediately after toggle
     if (blinkTimer_) blinkTimer_->start(); // phase from toggle
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
@@ -360,7 +379,7 @@ void TerminalWidget::applySettings(const Settings &settings) {
     if (term_)
         ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                                 uint32_t(cellW_), uint32_t(cellH_));
-    syncGridToWidget();
+    syncGridToWidget(true);
     invalidateFrameCache(); // cell size / line height may change
     update();
 }
@@ -618,6 +637,10 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
 }
 
 void TerminalWidget::setGridSize(int cols, int rows) {
+    // An authoritative external size (snapshot) supersedes any
+    // coalesced drag resize.
+    resizePending_ = false;
+    if (resizeTimer_) resizeTimer_->stop();
     cols = qBound(20, cols, 512);
     rows = qBound(8, rows, 256);
     if (cols == cols_ && rows == rows_) return;
@@ -629,12 +652,45 @@ void TerminalWidget::setGridSize(int cols, int rows) {
     update();
 }
 
-void TerminalWidget::syncGridToWidget() {
-    int cols = qMax(20, width() / cellW_);
-    int rows = qMax(8, height() / cellH_);
+void TerminalWidget::applyGridFromWidget() {
+    resizePending_ = false;
+    if (resizeTimer_) resizeTimer_->stop();
+    // Recompute from the widget's size NOW: the trailing
+    // application must land on the exact final grid, not the
+    // size captured when the drag started.
+    const int cols = qMax(20, width() / cellW_);
+    const int rows = qMax(8, height() / cellH_);
     if (cols != cols_ || rows != rows_) {
         setGridSize(cols, rows);
         emit gridSizeChanged(cols_, rows_);
+    }
+}
+
+void TerminalWidget::syncGridToWidget(bool immediate) {
+    const int cols = qMax(20, width() / cellW_);
+    const int rows = qMax(8, height() / cellH_);
+    if (cols == cols_ && rows == rows_) {
+        // Dragged back to the applied grid: nothing pending.
+        resizePending_ = false;
+        if (resizeTimer_) resizeTimer_->stop();
+    } else if (immediate || !isVisible()) {
+        applyGridFromWidget();
+    } else {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (!resizePending_) {
+            resizePending_ = true;
+            resizePendingSinceMs_ = now;
+        }
+        if (now - resizePendingSinceMs_ >= kResizeCoalesceMs) {
+            // Long drag: apply at most ~6x/s so the terminal
+            // tracks the window instead of freezing until release.
+            applyGridFromWidget();
+            resizePending_ = true;
+            resizePendingSinceMs_ = now;
+            resizeTimer_->start(kResizeTrailingMs);
+        } else {
+            resizeTimer_->start(kResizeTrailingMs);
+        }
     }
     if (findBar_ && findOpen_) {
         findBar_->adjustSize();
@@ -654,7 +710,7 @@ void TerminalWidget::setTerminalFont(const QFont &font) {
     // Cell pixel size changed even if the grid did not.
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                             uint32_t(cellW_), uint32_t(cellH_));
-    syncGridToWidget();
+    syncGridToWidget(true);
     QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
     invalidateFrameCache(); // font/cell size change: full paint
     update();
@@ -804,7 +860,7 @@ void TerminalWidget::scheduleFeedUpdate() {
 
 void TerminalWidget::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
-    syncGridToWidget();
+    syncGridToWidget(true); // exact grid before attach/paint
     if (findOpen_) refreshSearchMatches();
     // Always repaint on show: a snapshot restored / output fed
     // while hidden must be visible immediately on tab switch.

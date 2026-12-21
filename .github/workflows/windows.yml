@@ -114,6 +114,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "glyph-cache-test failed" }
           .\build\scrollback-budget-test.exe
           if ($LASTEXITCODE -ne 0) { throw "scrollback-budget-test failed" }
+          .\build\overview-diff-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "overview-diff-test failed" }
+          .\build\resize-coalesce-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "resize-coalesce-test failed" }
+          .\build\single-instance-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "single-instance-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `
@@ -136,16 +142,40 @@ jobs:
           # 0xc0000142 (DLL initialization failed) -- UPX stub vs static
           # Qt/TLS/ASLR incompatibility. Reliability first: ship plain.
           $size = (Get-Item dist\runner-qt.exe).Length
-          Write-Host ("exe size (uncompressed): {0:N1} MB" -f ($size/1MB))
+          Write-Host ("exe size (uncompressed): {0:N1} MB ({1} bytes)" -f ($size/1MB), $size)
+          # Size audit (v0.20.0 slim): which static Qt plugins
+          # actually linked into the exe, from the link map.
+          if (Test-Path build\runner-qt.map) {
+            $plugins = Select-String -Path build\runner-qt.map `
+              -Pattern "Plugin[^\\s]*\.obj" -AllMatches |
+              ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
+            Write-Host "linked Qt plugin objects:"
+            $plugins | ForEach-Object { Write-Host "  $_" }
+          }
           $env:QT_QPA_PLATFORM = "offscreen"
           $proc = Start-Process dist\runner-qt.exe -PassThru
           Start-Sleep -Seconds 6
           if ($proc.HasExited) { throw "exe exited early, code $($proc.ExitCode)" }
+          # Single instance: a second launch must wake the first
+          # and exit 0 promptly, leaving the first running.
+          $second = Start-Process dist\runner-qt.exe -PassThru
+          if (-not $second.WaitForExit(15000)) {
+            $second.Kill(); $proc.Kill()
+            throw "second instance did not exit (single-instance wake failed)"
+          }
+          if ($second.ExitCode -ne 0) {
+            $proc.Kill()
+            throw "second instance exited with code $($second.ExitCode)"
+          }
+          if ($proc.HasExited) { throw "first instance died on wake" }
+          Write-Host "single-instance smoke: second launch woke first and exited"
           $proc.Kill(); $proc.WaitForExit()
           Write-Host "exe smoke: started OK"
           Compress-Archive dist\* runner-qt-windows.zip
           $hash = (Get-FileHash runner-qt-windows.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  runner-qt-windows.zip" | Set-Content -Encoding ascii runner-qt-windows.zip.sha256
+          $zipSize = (Get-Item runner-qt-windows.zip).Length
+          Write-Host ("zip size: {0:N1} MB ({1} bytes)" -f ($zipSize/1MB), $zipSize)
           Write-Host "SHA-256: $hash"
 
       - uses: actions/upload-artifact@v4
