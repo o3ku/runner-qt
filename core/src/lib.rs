@@ -331,9 +331,12 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             }
         }
         "openSession" => {
+            // Attach is NOT viewing: background tabs attach at
+            // startup/reconnect. markViewed is sent by the UI only
+            // when the tab is actually focused/viewed, so unread
+            // (orange/bold) survives until then.
             send_to_host(host, json!({"type":"attach","session":session,
                 "cols":cols,"rows":rows,"control":"take","history":1000}), "attach");
-            send_to_host(host, json!({"type":"markViewed","session":session}), "");
         }
         "input" => send_to_host(host, json!({"type":"input","session":session,
             "data":cmd["data"]}), ""),

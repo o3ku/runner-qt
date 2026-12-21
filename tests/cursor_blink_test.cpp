@@ -1,0 +1,71 @@
+// Cursor blink setting must be effective even when the program
+// set a steady DECSCUSR (pi/pwsh do at startup) — boss report:
+// the Settings toggle appeared dead. Blink on + steady program
+// => cursor alternates; blink off + blinking program => steady.
+#include <QApplication>
+#include <QElapsedTimer>
+#include <QtPlugin>
+#if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
+Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
+#endif
+#include <cstdio>
+#include "terminal.h"
+
+static int failures = 0;
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %d: %s\n", __LINE__, #cond);              \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+static void pump(int ms) {
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms)
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
+}
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    TerminalWidget term;
+    term.resize(720, 432);
+    term.show();
+    term.setFocus();
+    QApplication::processEvents();
+    CHECK(term.hasFocus());
+
+    auto cursorCell = [&] {
+        QApplication::processEvents();
+        QImage img = term.grab().toImage();
+        // Cursor sits after "hi" at col 2, row 0 (block style).
+        return img.pixelColor(2 * term.cellWidthPx() + 2, 2);
+    };
+
+    // Blink ON, program asked steady block (CSI 2 q): must blink.
+    auto settings = term.settings();
+    settings.cursorBlink = true;
+    settings.cursorStyle = 0;
+    term.applySettings(settings);
+    term.feed("hi\x1b[2 q");
+    pump(50);
+    QColor onPhase = cursorCell();
+    pump(600); // > 530ms blink interval: phase flips
+    QColor offPhase = cursorCell();
+    CHECK(onPhase != offPhase);
+
+    // Blink OFF, program asked blinking block (CSI 1 q): steady.
+    settings.cursorBlink = false;
+    term.applySettings(settings);
+    term.feed("\x1b[1 q");
+    pump(50);
+    QColor a = cursorCell();
+    pump(600);
+    QColor b = cursorCell();
+    CHECK(a == b);
+    CHECK(a == onPhase); // cursor drawn in both steady frames
+
+    std::printf(failures ? "%d failures\n" : "all ok\n", failures);
+    return failures ? 1 : 0;
+}

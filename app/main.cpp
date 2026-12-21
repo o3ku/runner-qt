@@ -103,6 +103,8 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "session_actions_logic.h"
 #include "session_info.h"
 #include "title_tabs.h"
+#include "light_style.h"
+#include "unread_logic.h"
 
 // UI font with a sane fallback chain: the chosen family first
 // (default Microsoft YaHei), then YaHei for CJK coverage, then
@@ -120,126 +122,6 @@ static QFont makeUiFont(const QString &family, int pointSize) {
     return font;
 }
 
-// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa titlebar #e8eaef line
-// #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
-static const char *kLightStyle = R"(
-QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
-#titleBar { background: #e8eaef; border-bottom: 1px solid #d9dbe1; }
-#titleBar QLabel { color: #5f616b; }
-#titleBar QLabel#appTitle { color: #1c1d22; font-weight: 600; }
-#titleBar QToolButton { background: transparent; border: none; border-radius: 0;
-                        padding: 4px 8px; color: #1c1d22; }
-#titleBar QToolButton:hover { background: #ecedf1; }
-#titleBar QToolButton:checked { background: #e2e4e9; }
-#captionButton { background: transparent; border: none; border-radius: 0;
-                 color: #1c1d22; padding: 0; font-family: "Segoe MDL2 Assets";
-                 font-size: 10px; }
-#captionButton:hover { background: #e5e5e5; }
-#captionButton:pressed { background: #cccccc; }
-#closeButton, #framelessCloseButton { background: transparent; border: none;
-                 border-radius: 0; color: #1c1d22; padding: 0;
-                 font-family: "Segoe MDL2 Assets"; font-size: 10px; }
-#closeButton:hover, #framelessCloseButton:hover { background: #e81123; color: #ffffff; }
-#closeButton:pressed { background: #f1707a; color: #ffffff; }
-#framelessTitleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
-#framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
-#framelessMaxButton { background: transparent; border: none; border-radius: 0; }
-#framelessMaxButton:hover { background: #ecedf1; }
-QSplitter::handle { background: #d9dbe1; }
-QSplitter::handle:horizontal { width: 1px; }
-QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
-QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius: 0;
-               padding: 6px 14px; }
-QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
-               border-bottom: 2px solid #00a66a; }
-#sessionTabs::pane { border: none; background: #faf4ed; }
-/* TitleTabBar paints itself (incl. background); no QSS needed. */
-#pickerPopup { background: #ffffff; border: 1px solid #cdd0d7; }
-#pickerEdit { background: #ffffff; border: none;
-              border-bottom: 1px solid #d9dbe1; border-radius: 0;
-              padding: 9px 12px; color: #1c1d22; }
-#pickerList { background: #ffffff; border: none; outline: none; }
-#pickerFooter { background: #f8f8fa; border-top: 1px solid #d9dbe1;
-                color: #8a8d99; font-size: 11px; padding: 4px 12px; }
-#paneHeader { background: #eceef2; border-bottom: 1px solid #d9dbe1; }
-#paneHeader QLabel { color: #5f616b; }
-#paneCloseButton { background: transparent; border: none; border-radius: 0;
-               color: #5f616b; padding: 0 6px; font-size: 13px; }
-#paneCloseButton:hover { background: #e81123; color: #ffffff; }
-#emptyCenter { background: #faf4ed; }
-#emptyHint { color: #8a8d99; }
-QPushButton { background: #ffffff; border: 1px solid #c6c9d1; border-radius: 0;
-              padding: 5px 14px; color: #1c1d22; }
-QPushButton:hover { background: #ecedf1; }
-QPushButton:pressed { background: #d6d9e0; }
-QMenu { background: #f8f8fa; border: 1px solid #cdd0d7; color: #1c1d22; }
-QMenu::item { padding: 5px 24px 5px 12px; }
-QMenu::item:selected { background: #d6d9e0; }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
-              border-radius: 0; padding: 3px 6px; color: #1c1d22; }
-QSpinBox, QDoubleSpinBox { padding-right: 22px; }
-QSpinBox::up-button, QSpinBox::down-button,
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-              subcontrol-origin: border; subcontrol-position: right;
-              width: 18px; border: none;
-              border-left: 1px solid #e6e8ee; background: #f8f8fa; }
-QSpinBox::up-button, QDoubleSpinBox::up-button {
-              subcontrol-position: top right; }
-QSpinBox::down-button, QDoubleSpinBox::down-button {
-              subcontrol-position: bottom right; }
-QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-              background: #ecedf1; }
-QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
-QDoubleSpinBox::up-button:pressed,
-QDoubleSpinBox::down-button:pressed { background: #d6d9e0; }
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
-              image: url(:/icons/chevron-up.svg);
-              width: 12px; height: 12px; }
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
-              image: url(:/icons/chevron-down.svg);
-              width: 12px; height: 12px; }
-QComboBox { padding-right: 26px; }
-QComboBox::drop-down { subcontrol-origin: border; subcontrol-position: top right;
-              width: 22px; border: none; border-left: 1px solid #e6e8ee;
-              background: #f8f8fa; }
-QComboBox::drop-down:hover { background: #ecedf1; }
-QComboBox::down-arrow { image: url(:/icons/chevron-down.svg); width: 14px; height: 14px; }
-QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
-              selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
-QDialog { background: #f8f8fa; }
-QLabel { background: transparent; }
-#newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
-#toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
-#updateBanner { background: #e6f4ea; border-bottom: 1px solid #b7dfc2; }
-#updateBanner QLabel { background: transparent; color: #14532d; }
-#updateBanner QPushButton { background: #ffffff; border: 1px solid #9fd3ae;
-                            border-radius: 0; padding: 3px 10px; color: #14532d; }
-#updateBanner QPushButton:hover { background: #eef7f0; }
-QProgressBar { background: #ffffff; border: 1px solid #d9dbe1; border-radius: 0;
-               text-align: center; color: #1c1d22; }
-QProgressBar::chunk { background: #00a66a; }
-#paletteOverlay { background: #ffffff; border: 1px solid #cdd0d7; }
-#paletteEdit { background: #ffffff; border: none; border-bottom: 1px solid #d9dbe1;
-               border-radius: 0; padding: 9px 12px; color: #1c1d22; }
-#paletteList { background: #ffffff; border: none; outline: none; }
-#paletteFooter { background: #f8f8fa; border-top: 1px solid #d9dbe1;
-                 color: #8a8d99; font-size: 11px; padding: 4px 12px; }
-#settingsNav { background: #e2e4e9; }
-#settingsNavButton { background: transparent; border: none; border-radius: 0;
-                     text-align: left; padding: 0 12px; color: #1c1d22; }
-#settingsNavButton:hover { background: #eceef2; }
-#settingsNavButton:checked { background: #d6d9e0; }
-QTableWidget { background: #ffffff; border: 1px solid #d9dbe1; gridline-color: #e6e8ee; }
-QHeaderView::section { background: #f8f8fa; border: none; border-bottom: 1px solid #d9dbe1;
-                       padding: 4px 8px; color: #5f616b; }
-QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 0; }
-QScrollBar::handle:horizontal { background: #c6c9d1; border-radius: 0; min-width: 24px; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-QScrollBar::handle:vertical { background: #c6c9d1; border-radius: 0; min-height: 24px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-)";
 
 static void sendCommand(const QJsonObject &cmd) {
     QByteArray json = QJsonDocument(cmd).toJson(QJsonDocument::Compact);
@@ -1011,7 +893,10 @@ public:
                 if (const ChatInfo *chat =
                         findChat(host, pane->session))
                     pane->status = chat->status; // ask override
-                pane->unread = ev["unread"].toBool();
+                pane->unread = unread_logic::merge(
+                    pane->unread, ev["unread"].toBool(),
+                    isPaneViewed(pane));
+                if (ev["unread"].toBool()) markPaneViewed(pane, true);
                 pane->refreshHeader(flashOn_);
                 refreshTab(tabIndexOfPane(pane));
                 // A resumed session attaches again.
@@ -1201,6 +1086,11 @@ protected:
         if (event->type() == QEvent::WindowStateChange && maxButton_)
             maxButton_->setGlyph(isMaximized() ? QStringLiteral("\uE923")
                                               : QStringLiteral("\uE922"));
+        // Returning to the window views the current tab: clear
+        // its unread now (not on background attach/overview).
+        if (event->type() == QEvent::ActivationChange ||
+            event->type() == QEvent::WindowStateChange)
+            markActiveTabViewed();
     }
     void closeEvent(QCloseEvent *event) override {
         saveLayout();
@@ -5118,6 +5008,39 @@ private:
         return tab->panes.value(qBound(0, tab->focused,
                                        int(tab->panes.size()) - 1));
     }
+    // A pane counts as viewed only while its tab is current in a
+    // visible, active, non-minimized window with no modal dialog
+    // covering it. Background attach / overview refresh must
+    // never clear unread or send markViewed (boss rule); only
+    // actual viewing does.
+    bool isPaneViewed(SessionPane *pane) {
+        return unread_logic::viewed(
+                   pane && tabs_ &&
+                       tabIndexOfPane(pane) == tabs_->currentIndex(),
+                   isVisible(), isActiveWindow(), isMinimized()) &&
+               !QApplication::activeModalWidget();
+    }
+    void markPaneViewed(SessionPane *pane, bool force) {
+        if (!pane || !isPaneViewed(pane)) return;
+        if (!force &&
+            !unread_logic::shouldMarkViewed(pane->unread, true))
+            return;
+        sendCommand({{"cmd", "markViewed"}, {"host", pane->host},
+                     {"session", pane->session}});
+        pane->unread = false;
+        for (auto &chat : chatsByHost_[pane->host])
+            if (chat.session == pane->session) chat.unread = false;
+        refreshTab(tabIndexOfPane(pane));
+    }
+    // Focus/activation entry point: every pane of the current tab
+    // is on screen (both split halves), so all count as viewed.
+    // Force-send: server unread may be set even when our local
+    // flag is not (restored tab before first overview).
+    void markActiveTabViewed() {
+        TabPage *tab = activeTab();
+        if (!tab) return;
+        for (auto *pane : tab->panes) markPaneViewed(pane, true);
+    }
     int newSessionCols() {
         SessionPane *pane = focusedPane();
         return pane ? pane->term->cols() : 80;
@@ -5175,7 +5098,9 @@ private:
         const ChatInfo *chat = findChat(pane->host, pane->session);
         if (chat) {
             pane->status = chat->status;
-            pane->unread = chat->unread;
+            pane->unread = unread_logic::merge(pane->unread,
+                                               chat->unread,
+                                               isPaneViewed(pane));
             pane->isShell = chat->isShell();
             pane->title = chat->title;
             pane->term->setPathContext(pane->host == "local", chat->cwd,
@@ -5300,6 +5225,7 @@ private:
                                  {"rows", p->term->rows()}});
         });
         if (grabFocus) pane->term->setFocus();
+        markActiveTabViewed();
         saveLayout();
     }
 
@@ -5589,7 +5515,12 @@ private:
             }
             pane->title = chat->title;
             pane->status = chat->status;
-            pane->unread = chat->unread;
+            // Sticky unread: overview refresh (incl. the one after
+            // background attach) never clears it; only viewing does.
+            pane->unread = unread_logic::merge(pane->unread,
+                                               chat->unread,
+                                               isPaneViewed(pane));
+            if (chat->unread) markPaneViewed(pane, true);
             pane->isShell = chat->isShell();
             pane->term->setPathContext(pane->host == "local", chat->cwd,
                                        chat->title, chat->runtime,

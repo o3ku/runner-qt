@@ -332,6 +332,7 @@ void TerminalWidget::applyTerminalOptions() {
 
 void TerminalWidget::applySettings(const Settings &settings) {
     settings_ = settings;
+    blinkPhase_ = true; // cursor visible immediately after toggle
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings.copyOnSelect;
     applyTerminalOptions();
@@ -596,8 +597,9 @@ void TerminalWidget::feed(const QByteArray &data) {
     ++perf_.feedCalls;
     perf_.feedBytes += data.size();
     // Track program cursor-style requests (DECSCUSR CSI Ps SP q):
-    // while one is in force it wins over the user's cursor style /
-    // blink setting; CSI 0 q (or RIS) hands control back.
+    // while one is in force it wins over the user's cursor style
+    // (not blink — that setting is authoritative, see paint);
+    // CSI 0 q (or RIS) hands style control back.
     for (int i = 0; i + 2 < data.size(); ++i) {
         if (data[i] != '\x1b') continue;
         if (data[i + 1] == 'c') { programCursor_ = false; continue; }
@@ -1413,8 +1415,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     // Cursor (block/bar/underline/hollow per DECSCUSR), only when the
     // viewport is pinned to the active area and we have focus.
-    const bool effectiveBlink = programCursor_ ? cursor.blinking
-                                               : settings_.cursorBlink;
+    // Blink is governed by the user's setting alone: pi/pwsh set a
+    // steady DECSCUSR (CSI 2/6 q) at startup, so letting the
+    // program win made the Settings toggle appear dead. Style
+    // still follows the program; blink does not.
+    const bool effectiveBlink = settings_.cursorBlink;
     if (cursor.visible && cursor.viewport_has_value && hasFocus() &&
         !(effectiveBlink && !blinkPhase_)) {
         int cx = cursor.viewport_x, cy = cursor.viewport_y;
@@ -1647,6 +1652,7 @@ void TerminalWidget::sendFocus(bool gained) {
 
 void TerminalWidget::focusInEvent(QFocusEvent *event) {
     QWidget::focusInEvent(event);
+    blinkPhase_ = true;
     sendFocus(true);
     refreshCursorPosition();
     QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);

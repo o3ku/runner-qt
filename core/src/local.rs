@@ -830,9 +830,9 @@ impl Session {
         let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
         match cmd["cmd"].as_str().unwrap_or("") {
             "openSession" => {
+                // Attach != viewed (background tabs attach too);
+                // the UI sends markViewed only on actual focus.
                 self.attach(session, cols, rows);
-                let _ = self.request("mark_direct_sessions_viewed",
-                    json!({"session_ids":[session]}), "");
             }
             "closeSession" => self.detach(session),
             "input" => {

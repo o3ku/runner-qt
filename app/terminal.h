@@ -73,8 +73,9 @@ public:
     QString precedingChar() const { return preceding_; }
     // Terminal settings (Settings -> 终端, instant apply). Mirrors
     // the official options that map onto libghostty-vt: line
-    // height, scrollback lines, cursor style/blink (program
-    // DECSCUSR still wins until reset), bell, copy-on-select,
+    // height, scrollback lines, cursor style (program DECSCUSR
+    // wins until reset) / blink (user setting is authoritative),
+    // bell, copy-on-select,
     // paste confirmation, middle-click paste. Font family/size
     // stay on setTerminalFont; host-palette following is the main
     // window's call (it owns the per-host palettes).

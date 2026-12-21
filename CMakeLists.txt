@@ -284,3 +284,40 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME box-drawing COMMAND box-drawing-test)
+
+# Settings form-control geometry: uniform height/button width.
+add_executable(settings-controls-test tests/settings_controls_test.cpp
+               app/icons.qrc)
+target_include_directories(settings-controls-test PRIVATE app)
+target_link_libraries(settings-controls-test PRIVATE Qt6::Widgets Qt6::Svg)
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(settings-controls-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(settings-controls-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME settings-controls COMMAND settings-controls-test)
+
+# Cursor blink setting vs program DECSCUSR.
+add_executable(cursor-blink-test tests/cursor_blink_test.cpp
+               app/terminal.cpp)
+target_include_directories(cursor-blink-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(cursor-blink-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(cursor-blink-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(cursor-blink-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(cursor-blink-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(cursor-blink-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME cursor-blink COMMAND cursor-blink-test)
+
+# Unread latch pure logic (no Qt needed).
+add_executable(unread-logic-test tests/unread_logic_test.cpp)
+target_include_directories(unread-logic-test PRIVATE app)
+add_test(NAME unread-logic COMMAND unread-logic-test)
