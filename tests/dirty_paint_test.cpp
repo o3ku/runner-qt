@@ -61,7 +61,17 @@ int main(int argc, char **argv) {
     TerminalWidget term;
     term.resize(900, 640);
     term.show();
+    term.activateWindow();
     term.setFocus();
+    QApplication::processEvents();
+    // Deterministic cursor: blink off (a phase flip between the
+    // partial and full grabs is not a rendering difference),
+    // focus settled before any comparison.
+    {
+        auto settings = term.settings();
+        settings.cursorBlink = false;
+        term.applySettings(settings);
+    }
     QApplication::processEvents();
 
     // Fill the screen: colours, box drawing, wide CJK, underline.
