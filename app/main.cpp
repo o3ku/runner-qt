@@ -2373,16 +2373,27 @@ private:
         settings.setValue("window/geometry", saveGeometry());
     }
 
-    // Refresh the Settings 连接 table (current route + endpoints)
-    // from core events while the dialog is open. Signals blocked:
-    // programmatic fills must not look like manual edits.
+    // Refresh the Settings 账户 node table (current route +
+    // endpoints) from core events while the dialog is open.
+    // Signals blocked: programmatic fills must not look like
+    // manual edits.
     void refreshDirectTable() {
         if (!directTable_) return;
         QSignalBlocker blocker(directTable_);
         for (int r = 0; r < directTableHosts_.size(); ++r) {
             QString host = directTableHosts_[r];
+            if (host == "local") {
+                if (auto *item = directTable_->item(r, 1))
+                    item->setText(!localEnabled_ ? "已关闭"
+                                  : hostStates_.value("local") ==
+                                            "connected"
+                                      ? "本地进程"
+                                      : "未运行");
+                continue;
+            }
             QString route = hostRoutes_.value(host);
-            QString routeText = route == "lan" ? "局域网直连"
+            QString routeText = !hostOnline_.value(host) ? "离线"
+                                : route == "lan" ? "局域网直连"
                                 : route == "tailscale" ? "Tailscale 直连"
                                 : route == "relay" ? "中继" : "未连接";
             if (auto *item = directTable_->item(r, 1))
@@ -2654,8 +2665,11 @@ private:
         nLayout->addLayout(testRow);
         nLayout->addStretch();
         pages->addWidget(notifyPage);
-        // 连接 (direct routes; toggle + manual endpoints instant
-        // save into core state, live channels re-race on change)
+        // 账户页的节点/远程访问部分（与已配对节点合并为一张
+        // 表：本机行置顶，已配对节点一行含线路与手动地址；
+        // toggles + manual endpoints instant-save into core
+        // state, live channels re-race on change). Embedded into
+        // the account page below, not a settings page itself.
         auto *directPage = new QWidget(pages);
         auto *dLayout = new QVBoxLayout(directPage);
         dLayout->setContentsMargins(0, 0, 0, 0);
@@ -2665,6 +2679,7 @@ private:
         connect(localCheck, &QCheckBox::toggled, this, [this](bool on) {
             localEnabled_ = on;
             sendCommand({{"cmd", "setLocalEnabled"}, {"enabled", on}});
+            refreshDirectTable();
             refreshSessionUi();
         });
         dLayout->addWidget(localCheck);
@@ -2686,9 +2701,29 @@ private:
         directTable->verticalHeader()->setDefaultSectionSize(28);
         directTable->setSelectionBehavior(QAbstractItemView::SelectRows);
         directTableHosts_.clear();
+        {
+            // 本机 row first: local-process state in the route
+            // column, no direct addresses, cannot unpair.
+            int r = directTable->rowCount();
+            directTable->insertRow(r);
+            directTableHosts_.append("local");
+            auto *nameItem = new QTableWidgetItem("本机");
+            nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
+            directTable->setItem(r, 0, nameItem);
+            auto *routeItem = new QTableWidgetItem();
+            routeItem->setFlags(routeItem->flags() & ~Qt::ItemIsEditable);
+            directTable->setItem(r, 1, routeItem);
+            for (int c = 2; c < 4; ++c) {
+                auto *item = new QTableWidgetItem("—");
+                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+                item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                directTable->setItem(r, c, item);
+            }
+        }
         for (const auto &v : hosts_) {
             QJsonObject h = v.toObject();
             QString id = h["id"].toString();
+            if (id == selfId_ || id == "local") continue;
             if (!pairedIds_.contains(id) && !endpoints_.contains(id))
                 continue;
             int r = directTable->rowCount();
@@ -2715,15 +2750,42 @@ private:
                          {"address", item->text().trimmed()}});
         });
         dLayout->addWidget(directTable, 1);
-        if (directTableHosts_.isEmpty()) {
+        if (directTableHosts_.size() <= 1) {
             auto *emptyNote = new QLabel(
                 "暂无已配对节点",
                 directPage);
             emptyNote->setWordWrap(true);
             dLayout->addWidget(emptyNote);
         }
-        // directPage is embedded into the account page below
-        // (Remote access section), not a settings page itself.
+        auto *unpairRow = new QHBoxLayout;
+        auto *unpair = new QPushButton("解除选中节点配对", directPage);
+        unpair->setEnabled(false);
+        connect(directTable, &QTableWidget::itemSelectionChanged, unpair,
+                [this, directTable, unpair] {
+                    int r = directTable->currentRow();
+                    QString host = directTableHosts_.value(r);
+                    unpair->setEnabled(r >= 0 && host != "local" &&
+                                       pairedIds_.contains(host));
+                });
+        connect(unpair, &QPushButton::clicked, this,
+                [this, directTable, unpair] {
+                    int r = directTable->currentRow();
+                    QString host = directTableHosts_.value(r);
+                    if (r < 0 || host.isEmpty() || host == "local")
+                        return;
+                    QString name = directTable->item(r, 0)
+                                       ? directTable->item(r, 0)->text()
+                                       : host;
+                    sendCommand({{"cmd", "unpair"}, {"host", host}});
+                    pairedIds_.remove(host);
+                    directTableHosts_.removeAt(r);
+                    directTable->removeRow(r);
+                    unpair->setEnabled(false);
+                    showToast("已解除配对：" + name);
+                });
+        unpairRow->addWidget(unpair);
+        unpairRow->addStretch();
+        dLayout->addLayout(unpairRow);
 
         // Agents / 终端类型 CRUD tables
         auto makeCrudPage = [pages](const QStringList &headers,
@@ -2905,57 +2967,21 @@ private:
                         saveCustomTables();
                     });
         }
-        // 账户
+        // 账户与远程访问：单节。注册状态 + 本地/直连开关 +
+        // 节点表（本机置顶，已配对节点含线路与手动地址，
+        // 选中行可解除配对）——不再分「已配对节点」与
+        // 「Remote access」两节重复列节点。
         auto *account = new QWidget(pages);
         auto *accLayout = new QVBoxLayout(account);
         accLayout->setContentsMargins(20, 16, 20, 16);
-        auto accTitle = [account](const QString &text) {
-            auto *label = new QLabel(text, account);
-            QFont f = label->font();
-            f.setBold(true);
-            label->setFont(f);
-            return label;
-        };
-        accLayout->addWidget(accTitle("账户"));
+        auto *accTitle = new QLabel("账户与远程访问", account);
+        QFont accFont = accTitle->font();
+        accFont.setBold(true);
+        accTitle->setFont(accFont);
+        accLayout->addWidget(accTitle);
         accLayout->addWidget(new QLabel(
             enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                       : "未注册", account));
-        accLayout->addWidget(accTitle("已配对节点"));
-        auto *pairedModel = new QStringListModel(account);
-        auto *pairedList = new QListView(account);
-        pairedList->setModel(pairedModel);
-        pairedList->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        QMap<QString, QString> pairedIds;
-        QStringList pairedNames;
-        for (const auto &v : hosts_) {
-            QJsonObject h = v.toObject();
-            QString id = h["id"].toString();
-            if (id != selfId_ && hostStates_.contains(id)) {
-                pairedNames.append(h["name"].toString());
-                pairedIds[h["name"].toString()] = id;
-            }
-        }
-        pairedModel->setStringList(pairedNames);
-        pairedList->setMaximumHeight(110);
-        accLayout->addWidget(pairedList);
-        auto *unpair = new QPushButton("解除选中节点配对", account);
-        unpair->setEnabled(false);
-        connect(pairedList->selectionModel(),
-                &QItemSelectionModel::selectionChanged, unpair,
-                [pairedList, unpair] {
-                    unpair->setEnabled(pairedList->currentIndex().isValid());
-                });
-        connect(unpair, &QPushButton::clicked, this,
-                [this, pairedList, pairedModel, pairedIds] {
-            QModelIndex idx = pairedList->currentIndex();
-            if (!idx.isValid()) return;
-            QString name = idx.data().toString();
-            sendCommand({{"cmd", "unpair"}, {"host", pairedIds.value(name)}});
-            pairedModel->removeRow(idx.row());
-            showToast("已解除配对：" + name);
-        });
-        accLayout->addWidget(unpair);
-        accLayout->addWidget(accTitle("Remote access（远程访问）"));
         directPage->setParent(account);
         accLayout->addWidget(directPage, 1);
         pages->addWidget(account);
