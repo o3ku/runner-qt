@@ -47,7 +47,13 @@ Working (pending device verification on Windows):
   instance: a second launch wakes the existing window over a
   QLocalServer pipe and exits (enrollment gate respected; the
   update-restart launch waits to take over instead of waking
-  the old process).
+  the old process; Windows primary ownership is a named mutex
+  because named pipes allow multiple servers). Measured (CI):
+  exe 62.6 -> 62.2 MiB (65,272,320 bytes), zip 28,327,269 ->
+  28,168,364 bytes; startup windowCtorMs=11 in the offscreen
+  smoke (the first-launch wake probe must not retry -- that
+  cost a measured 440 ms); long-drag resize test: 20 steps
+  coalesced to 3 grid emissions, final grid exact.
 - Glyph cache + adaptive scrollback (v0.19.0): text runs are
   shaped once with QTextLayout and their QGlyphRuns cached in
   one shared LRU (4096 entries / 8 MiB estimated, all panes);
