@@ -24,7 +24,9 @@ void rq_init(rq_event_callback callback, void *ctx);
  * createShell{host,project?,cwd?,cols,rows}, folders{host,path?},
  * deleteChat{host,tab}, renameChat{host,tab,name},
  * resumeSession{host,session,cols,rows}, markViewed{host,session},
- * setDirectEnabled{enabled}, setManualEndpoint{host,route,address}.
+ * setDirectEnabled{enabled}, setManualEndpoint{host,route,address},
+ * setLocalEnabled{enabled}. Host "local" is the local runnerd
+ * node (connect-only named pipe, same command/event shapes).
  * input data is base64. */
 void rq_command(const char *json);
 

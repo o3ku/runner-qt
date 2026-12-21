@@ -1,0 +1,1133 @@
+//! Local runnerd connect-only client (pseudo-host "local").
+//!
+//! Talks to the already-running official Runner daemon over its
+//! named pipe (Windows) / unix socket, exactly like the official
+//! CLI: HELLO {exe_sha256:"", client:"runner-qt"} — never "app",
+//! so we cannot block the official app's update takeover. We never
+//! send SHUTDOWN/takeover and never call remote_* management ops;
+//! exit is disconnect only. If the daemon is not running we report
+//! a clear disconnected state and retry; we never spawn it.
+//!
+//! Daemon state is synthesized into the same event shapes the Qt
+//! side already consumes from companion hosts (overview / status /
+//! snapshot / output / resized / closed / result / error), so the
+//! local node is a first-class node with no UI fork.
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const LOCAL_HOST: &str = "local";
+
+// Wire frame kinds (runner-core protocol::wire).
+const HELLO: u8 = 1;
+const WELCOME: u8 = 2;
+const MISMATCH: u8 = 3;
+// 4 = SHUTDOWN: never sent by us.
+const REQUEST: u8 = 5;
+const RESPONSE: u8 = 6;
+const EVENT: u8 = 7;
+const ATTACH: u8 = 8;
+const SNAPSHOT: u8 = 9;
+const OUTPUT: u8 = 10;
+const RESIZED: u8 = 11;
+const RESYNC: u8 = 12;
+const INPUT: u8 = 13;
+const RESIZE: u8 = 14;
+const TERMINAL_CLOSED: u8 = 15;
+const ATTACH_ERROR: u8 = 16;
+const DETACH: u8 = 17;
+const SNAPSHOT_DATA: u8 = 18;
+const REQUEST_ERROR: u8 = 19;
+const SNAPSHOT_ERROR: u8 = 21;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const TERMINAL_CHUNK: usize = 64 * 1024;
+
+pub enum LocalCmd {
+    /// One Qt command object (same shape as rq_command input).
+    Cmd(Value),
+    SetEnabled(bool),
+}
+
+// ---- frame codec (pure, unit-tested) ----
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn json(kind: u8, value: &Value) -> Frame {
+        Frame { kind, payload: serde_json::to_vec(value).unwrap_or_default() }
+    }
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let len = self.payload.len() + 1;
+        if len > MAX_FRAME {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+        }
+        let mut bytes = Vec::with_capacity(len + 4);
+        bytes.extend_from_slice(&(len as u32).to_le_bytes());
+        bytes.push(self.kind);
+        bytes.extend_from_slice(&self.payload);
+        Ok(bytes)
+    }
+    pub fn read(reader: &mut impl Read) -> io::Result<Frame> {
+        let mut header = [0u8; 4];
+        reader.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header) as usize;
+        if !(1..=MAX_FRAME).contains(&len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"));
+        }
+        let mut bytes = vec![0u8; len];
+        reader.read_exact(&mut bytes)?;
+        Ok(Frame { kind: bytes[0], payload: bytes[1..].to_vec() })
+    }
+    pub fn decode_json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.payload).ok()
+    }
+}
+
+pub fn numbered(kind: u8, id: u64) -> Frame {
+    Frame { kind, payload: id.to_le_bytes().to_vec() }
+}
+
+pub fn session_payload(id: &str) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(id.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "session id too long"))?;
+    let mut payload = len.to_le_bytes().to_vec();
+    payload.extend_from_slice(id.as_bytes());
+    Ok(payload)
+}
+
+struct Binary<'a>(&'a [u8]);
+impl<'a> Binary<'a> {
+    fn take(&mut self, count: usize) -> io::Result<&'a [u8]> {
+        if self.0.len() < count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short terminal frame"));
+        }
+        let (head, tail) = self.0.split_at(count);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+}
+
+// ---- overview synthesis (pure, unit-tested) ----
+
+/// Map daemon AgentStatus JSON to the companion status vocabulary
+/// (needsYou / working / starting / idle / stopped / error).
+pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool) {
+    let Some(agent) = agent else {
+        return match entry_status {
+            "stopped" | "crashed" => ("stopped".into(), false),
+            _ => ("idle".into(), false),
+        };
+    };
+    let unread = agent["unread_since"].is_number();
+    let lifecycle = agent["lifecycle"].as_str().unwrap_or("");
+    let status = match lifecycle {
+        "stopped" => "stopped",
+        "error" => "error",
+        "starting" | "resuming" => "starting",
+        _ => {
+            let interactions = agent["observation"]["interactions"]
+                .as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            if interactions {
+                "needsYou"
+            } else if agent["observation"]["activity"].as_str() == Some("working") {
+                "working"
+            } else {
+                "idle"
+            }
+        }
+    };
+    (status.into(), unread)
+}
+
+/// Build a companion-shaped overview from daemon list responses.
+/// `projects`: project_list result; `entries`:
+/// session_list_recent_direct result; `statuses`:
+/// session_status_snapshot result (map session -> AgentStatus).
+pub fn synthesize_overview(projects: &Value, entries: &Value, statuses: &Value) -> Value {
+    let mut project_rows = Vec::new();
+    if let Some(list) = projects.as_array() {
+        for p in list {
+            project_rows.push(json!({
+                "id": p["id"], "name": p["name"], "cwd": p["cwd"],
+            }));
+        }
+    }
+    let mut sessions = serde_json::Map::new();
+    let mut tabs = Vec::new();
+    if let Some(list) = entries.as_array() {
+        for entry in list {
+            let Some(id) = entry["session_id"].as_str() else { continue };
+            if entry["archived_at"].is_string() { continue; }
+            let runtime = entry["agent_runtime"].as_str().unwrap_or("");
+            let kind = if runtime == "shell" { "shell" } else { "chat" };
+            let title = entry["title"].as_str()
+                .filter(|t| !t.is_empty())
+                .or_else(|| entry["live_title"].as_str().filter(|t| !t.is_empty()))
+                .or_else(|| entry["display_name"].as_str())
+                .unwrap_or(id);
+            let (status, unread) = map_status(
+                statuses.get(id),
+                entry["status"].as_str().unwrap_or(""),
+            );
+            sessions.insert(id.to_string(), json!({
+                "title": title,
+                "status": status,
+                "kind": kind,
+                "runtime": runtime,
+                "cwd": entry["cwd"],
+                "unread": unread,
+                "resumable": entry["resumable"],
+            }));
+            tabs.push(json!({
+                "id": id,
+                "name": title,
+                "project": entry["project_id"],
+                "panes": {"session": id},
+                "shells": [],
+            }));
+        }
+    }
+    json!({
+        "projects": project_rows,
+        "sessions": Value::Object(sessions),
+        "tabs": tabs,
+    })
+}
+
+// ---- transport ----
+
+#[cfg(windows)]
+type Stream = std::fs::File;
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+
+fn endpoint() -> String {
+    if let Ok(p) = std::env::var("RUNNER_QT_LOCAL_ENDPOINT") {
+        if !p.is_empty() { return p; }
+    }
+    #[cfg(windows)]
+    {
+        r"\\.\pipe\com.wycstudios.runnerd".to_string()
+    }
+    #[cfg(unix)]
+    {
+        let base = std::env::var("XDG_DATA_HOME")
+            .unwrap_or_else(|_| format!("{}/.local/share",
+                std::env::var("HOME").unwrap_or_else(|_| ".".into())));
+        format!("{base}/com.wycstudios.runner/runnerd.sock")
+    }
+}
+
+fn connect_stream() -> io::Result<Stream> {
+    let path = endpoint();
+    #[cfg(windows)]
+    {
+        // Named-pipe client via CreateFile; ERROR_PIPE_BUSY (231)
+        // means all instances busy: brief retry like upstream.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => return Ok(file),
+                Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        Stream::connect(&path)
+    }
+}
+
+fn emit_host_state(state: &str, message: &str) {
+    crate::emit(json!({"event":"hostState","host":LOCAL_HOST,"state":state,
+                       "message":message,"route":"local","endpoint":endpoint()}));
+}
+
+fn emit_error(tag: &str, message: &str) {
+    crate::emit(json!({"event":"error","host":LOCAL_HOST,"tag":tag,
+                       "code":"local","message":message}));
+}
+
+struct Attach {
+    session: String,
+    subscriber: u64,
+    snapshot_meta: Option<Value>,
+    snapshot_buf: Vec<u8>,
+    output_buf: Vec<u8>,
+}
+
+struct Session {
+    writer: Arc<Mutex<Stream>>,
+    frames: Receiver<io::Result<Frame>>,
+    next_id: u64,
+    /// request id -> tag ("overview:projects" etc. or Qt tag)
+    pending: HashMap<u64, String>,
+    attaches: HashMap<u64, Attach>,
+    attach_by_session: HashMap<String, u64>,
+    latest_projects: Value,
+    latest_entries: Value,
+    latest_statuses: Value,
+    overview_parts: u8, // bitmask of parts received this round
+    last_overview: Instant,
+    app_version: String,
+    pending_role_start: Option<(String, u64, u64, Option<String>, Option<String>)>,
+}
+
+impl Session {
+    fn send(&self, frame: &Frame) -> io::Result<()> {
+        let bytes = frame.encode()?;
+        let mut writer = self.writer.lock().unwrap();
+        writer.write_all(&bytes)?;
+        writer.flush()
+    }
+
+    fn request(&mut self, name: &str, args: Value, tag: &str) -> io::Result<()> {
+        self.next_id += 1;
+        let id = self.next_id;
+        // Request enum is externally tagged: {"session_list_recent_direct":{}}
+        let mut request = serde_json::Map::new();
+        request.insert(name.to_string(), args);
+        let call = json!({"id": id, "request": Value::Object(request)});
+        self.pending.insert(id, tag.to_string());
+        self.send(&Frame::json(REQUEST, &call))
+    }
+
+    fn request_overview(&mut self) {
+        self.overview_parts = 0;
+        let _ = self.request("project_list", json!({}), "overview:projects");
+        let _ = self.request("session_list_recent_direct", json!({}), "overview:entries");
+        let _ = self.request("session_status_snapshot", json!({}), "overview:statuses");
+        self.last_overview = Instant::now();
+    }
+
+    fn maybe_emit_overview(&mut self) {
+        if self.overview_parts == 0b111 {
+            self.overview_parts = 0;
+            let overview = synthesize_overview(
+                &self.latest_projects, &self.latest_entries, &self.latest_statuses);
+            crate::emit(json!({"event":"overview","host":LOCAL_HOST,"overview":overview}));
+        }
+    }
+
+    fn attach(&mut self, session: &str) {
+        if self.attach_by_session.contains_key(session) {
+            // Re-attach: drop the old subscription first.
+            self.detach(session);
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let Ok(mut payload) = session_payload(session) else { return };
+        let mut frame = numbered(ATTACH, id);
+        frame.payload.append(&mut payload);
+        self.attaches.insert(id, Attach {
+            session: session.to_string(),
+            subscriber: 0,
+            snapshot_meta: None,
+            snapshot_buf: Vec::new(),
+            output_buf: Vec::new(),
+        });
+        self.attach_by_session.insert(session.to_string(), id);
+        if self.send(&frame).is_err() {
+            self.attaches.remove(&id);
+            self.attach_by_session.remove(session);
+        }
+    }
+
+    fn detach(&mut self, session: &str) {
+        if let Some(id) = self.attach_by_session.remove(session) {
+            self.attaches.remove(&id);
+            let _ = self.send(&numbered(DETACH, id));
+        }
+    }
+
+    fn handle_frame(&mut self, frame: Frame) -> io::Result<()> {
+        match frame.kind {
+            RESPONSE => {
+                let Some(reply) = frame.decode_json() else { return Ok(()) };
+                let id = reply["id"].as_u64().unwrap_or(0);
+                let Some(tag) = self.pending.remove(&id) else { return Ok(()) };
+                // Response enum externally tagged, value is
+                // Result<T, ClientError>: {"Ok": ...} | {"Err": ...}
+                let Some((name, result)) = reply["response"].as_object()
+                    .and_then(|o| o.iter().next()) else { return Ok(()) };
+                let _ = name;
+                if let Some(err) = result.get("Err") {
+                    let message = err["message"].as_str()
+                        .or_else(|| err.as_str())
+                        .unwrap_or("本地 Runner 请求失败");
+                    if !tag.starts_with("overview:") && tag != "appVersion" {
+                        emit_error(&tag, message);
+                    }
+                    if tag.starts_with("overview:") {
+                        // Degrade: synthesize from whatever we have.
+                        self.overview_parts |= match tag.as_str() {
+                            "overview:projects" => 0b001,
+                            "overview:entries" => 0b010,
+                            _ => 0b100,
+                        };
+                        self.maybe_emit_overview();
+                    }
+                    return Ok(());
+                }
+                let value = result.get("Ok").cloned().unwrap_or(Value::Null);
+                match tag.as_str() {
+                    "overview:projects" => {
+                        self.latest_projects = value;
+                        self.overview_parts |= 0b001;
+                        self.maybe_emit_overview();
+                    }
+                    "overview:entries" => {
+                        self.latest_entries = value;
+                        self.overview_parts |= 0b010;
+                        self.maybe_emit_overview();
+                    }
+                    "overview:statuses" => {
+                        self.latest_statuses = value;
+                        self.overview_parts |= 0b100;
+                        self.maybe_emit_overview();
+                    }
+                    "appVersion" => {
+                        self.app_version = value.as_str().unwrap_or("").to_string();
+                        emit_host_state("connected",
+                            &format!("本地进程 · Runner {}", self.app_version));
+                    }
+                    "startChat" | "startShell" => {
+                        // SpawnedSession {id,...} (start_chat flattens it)
+                        let session = value["id"].as_str().unwrap_or("");
+                        crate::emit(json!({"event":"result","host":LOCAL_HOST,
+                            "tag":tag,"result":{"session":session}}));
+                        self.request_overview();
+                    }
+                    "createRole" => {
+                        crate::emit(json!({"event":"result","host":LOCAL_HOST,
+                            "tag":tag,"result":value}));
+                    }
+                    _ => {
+                        if !tag.is_empty() {
+                            crate::emit(json!({"event":"result","host":LOCAL_HOST,
+                                "tag":tag,"result":value}));
+                        }
+                        self.request_overview();
+                    }
+                }
+            }
+            REQUEST_ERROR => {
+                let Some(err) = frame.decode_json() else { return Ok(()) };
+                let id = err["id"].as_u64().unwrap_or(0);
+                if let Some(tag) = self.pending.remove(&id) {
+                    if !tag.starts_with("overview:") && tag != "appVersion" {
+                        emit_error(&tag,
+                            err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
+                    }
+                }
+            }
+            EVENT => {
+                // Any daemon event may change sessions/status:
+                // refresh overview (debounced by poll cadence).
+                if self.last_overview.elapsed() > Duration::from_millis(400) {
+                    self.request_overview();
+                }
+            }
+            SNAPSHOT => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                let subscriber = bin.u64()?;
+                let seq = bin.u64()?;
+                match bin.u8()? {
+                    0 => {}
+                    1 => { bin.take(32)?; } // activity seqs
+                    _ => return Err(io::Error::new(
+                        io::ErrorKind::InvalidData, "invalid snapshot activity tag")),
+                }
+                let format_byte = bin.u8()?;
+                let unavailable = format_byte & 0x80 != 0;
+                let format = match format_byte & 0x7f {
+                    0 => "vt",
+                    1 => "ghostty",
+                    _ => return Err(io::Error::new(
+                        io::ErrorKind::InvalidData, "invalid snapshot format tag")),
+                };
+                let cols = bin.u16()?;
+                let rows = bin.u16()?;
+                let _cell_w = bin.u16()?;
+                let _cell_h = bin.u16()?;
+                let unfinished = bin.u64()?;
+                let preceding = char::from_u32(bin.u32()?)
+                    .map(|c| c.to_string()).unwrap_or_default();
+                if let Some(attach) = self.attaches.get_mut(&id) {
+                    attach.subscriber = subscriber;
+                    attach.snapshot_buf.clear();
+                    attach.snapshot_meta = Some(json!({
+                        "session": attach.session.clone(),
+                        "seq": seq, "cols": cols, "rows": rows,
+                        "format": format, "unavailable": unavailable,
+                        "unfinishedLen": unfinished,
+                        "precedingChar": preceding,
+                    }));
+                }
+            }
+            SNAPSHOT_DATA => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                let last = bin.u8()? != 0;
+                if let Some(attach) = self.attaches.get_mut(&id) {
+                    attach.snapshot_buf.extend_from_slice(bin.0);
+                    if last {
+                        if let Some(mut meta) = attach.snapshot_meta.take() {
+                            meta["event"] = json!("snapshot");
+                            meta["host"] = json!(LOCAL_HOST);
+                            meta["data"] = json!(B64.encode(&attach.snapshot_buf));
+                            attach.snapshot_buf.clear();
+                            crate::emit(meta);
+                        }
+                    }
+                }
+            }
+            OUTPUT => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                let seq = bin.u64()?;
+                let last = bin.u8()? != 0;
+                if let Some(attach) = self.attaches.get_mut(&id) {
+                    attach.output_buf.extend_from_slice(bin.0);
+                    if last {
+                        let data = B64.encode(&attach.output_buf);
+                        attach.output_buf.clear();
+                        crate::emit(json!({"event":"output","host":LOCAL_HOST,
+                            "session":attach.session.clone(),"seq":seq,"data":data}));
+                    }
+                }
+            }
+            RESIZED => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                let _seq = bin.u64()?;
+                let cols = bin.u16()?;
+                let rows = bin.u16()?;
+                if let Some(attach) = self.attaches.get(&id) {
+                    crate::emit(json!({"event":"resized","host":LOCAL_HOST,
+                        "session":attach.session.clone(),"cols":cols,"rows":rows}));
+                }
+            }
+            RESYNC => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                if let Some(attach) = self.attaches.get(&id) {
+                    let session = attach.session.clone();
+                    self.attach(&session);
+                }
+            }
+            TERMINAL_CLOSED => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                if let Some(attach) = self.attaches.remove(&id) {
+                    self.attach_by_session.remove(&attach.session);
+                    crate::emit(json!({"event":"closed","host":LOCAL_HOST,
+                        "session":attach.session,"reason":"会话已停止"}));
+                    self.request_overview();
+                }
+            }
+            ATTACH_ERROR | SNAPSHOT_ERROR => {
+                let mut bin = Binary(&frame.payload);
+                let id = bin.u64()?;
+                let message = String::from_utf8_lossy(bin.0).into_owned();
+                if let Some(attach) = self.attaches.remove(&id) {
+                    self.attach_by_session.remove(&attach.session);
+                }
+                emit_error("attach", &message);
+            }
+            _ => {
+                // Unknown frame kind: tolerant — ignore rather than
+                // drop the connection (private protocol may grow).
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_cmd(&mut self, cmd: &Value) {
+        let session = cmd["session"].as_str().unwrap_or("");
+        let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
+        let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
+        match cmd["cmd"].as_str().unwrap_or("") {
+            "openSession" => {
+                self.attach(session);
+                let _ = self.request("mark_direct_sessions_viewed",
+                    json!({"session_ids":[session]}), "");
+            }
+            "closeSession" => self.detach(session),
+            "input" => {
+                if let Some(data) = cmd["data"].as_str()
+                    .and_then(|d| B64.decode(d).ok()) {
+                    if let Ok(prefix) = session_payload(session) {
+                        for chunk in data.chunks(
+                            TERMINAL_CHUNK.saturating_sub(prefix.len()).max(1)) {
+                            let mut payload = prefix.clone();
+                            payload.extend_from_slice(chunk);
+                            let _ = self.send(&Frame { kind: INPUT, payload });
+                        }
+                    }
+                }
+            }
+            "resize" | "takeControl" => {
+                if let Some(id) = self.attach_by_session.get(session).copied() {
+                    let subscriber = self.attaches.get(&id)
+                        .map(|a| a.subscriber).unwrap_or(0);
+                    if let Ok(mut payload) = session_payload(session) {
+                        payload.extend_from_slice(&subscriber.to_le_bytes());
+                        payload.extend_from_slice(&(cols as u16).to_le_bytes());
+                        payload.extend_from_slice(&(rows as u16).to_le_bytes());
+                        payload.extend_from_slice(&9u16.to_le_bytes()); // cell w
+                        payload.extend_from_slice(&18u16.to_le_bytes()); // cell h
+                        let _ = self.send(&Frame { kind: RESIZE, payload });
+                    }
+                }
+            }
+            "createChat" => {
+                // Role handle -> role_id via role_list is async;
+                // session_start_chat accepts runtime directly, and
+                // custom roles created through us carry the handle
+                // in pendingRole flow (createRole result). For a
+                // role start we resolve handle->id first.
+                if let Some(role) = cmd["role"].as_str().filter(|r| !r.is_empty()) {
+                    let role = role.to_string();
+                    self.pending_role_start = Some((role, cols, rows,
+                        cmd["cwd"].as_str().map(String::from),
+                        cmd["model"].as_str().map(String::from)));
+                    let _ = self.request("role_list", json!({}), "roleListForStart");
+                    return;
+                }
+                let mut args = json!({
+                    "runtime": cmd["runtime"].as_str().unwrap_or("pi"),
+                    "cols": cols, "rows": rows,
+                });
+                for key in ["cwd", "model", "effort"] {
+                    if let Some(v) = cmd[key].as_str().filter(|v| !v.is_empty()) {
+                        args[key] = json!(v);
+                    }
+                }
+                if let Some(project) = cmd["project"].as_str().filter(|v| !v.is_empty()) {
+                    args["project_id"] = json!(project);
+                }
+                let _ = self.request("session_start_chat",
+                    json!({"args": args}), "startChat");
+            }
+            "createShell" => {
+                let mut args = json!({
+                    "scope": "Infer", "cols": cols, "rows": rows,
+                    "cwd": cmd["cwd"], "worktree": null,
+                });
+                if cmd["cwd"].is_null() { args["cwd"] = Value::Null; }
+                let _ = self.request("session_start_shell_in", args, "startShell");
+            }
+            "createRole" => {
+                let input = json!({
+                    "handle": cmd["handle"],
+                    "display_name": cmd["name"],
+                    "runtime": cmd["runtime"].as_str().unwrap_or("pi"),
+                    "command": cmd["command"].as_str().unwrap_or(""),
+                    "args": cmd["args"],
+                    "working_dir": cmd["workingDir"],
+                    "model": cmd["model"],
+                });
+                let _ = self.request("role_create", json!({"input": input}), "createRole");
+            }
+            "deleteChat" => {
+                // Our synthesized tab id is the session id.
+                let tab = cmd["tab"].as_str().unwrap_or(session);
+                let _ = self.request("session_archive_direct",
+                    json!({"session_id": tab}), "archive");
+            }
+            "renameChat" => {
+                let tab = cmd["tab"].as_str().unwrap_or(session);
+                let _ = self.request("session_rename",
+                    json!({"session_id": tab, "title": cmd["name"]}), "rename");
+            }
+            "resumeSession" => {
+                let _ = self.request("session_resume", json!({
+                    "session_id": session, "cols": cols, "rows": rows,
+                    "restore_in_main": null,
+                }), "resume");
+            }
+            "markViewed" => {
+                let _ = self.request("mark_direct_sessions_viewed",
+                    json!({"session_ids":[session]}), "");
+            }
+            "folders" => {
+                // No companion Folders equivalent needed locally;
+                // answer empty so directory UI degrades cleanly.
+                crate::emit(json!({"event":"result","host":LOCAL_HOST,
+                    "tag":"folders","result":{"folders":[]}}));
+            }
+            _ => {}
+        }
+    }
+}
+
+// pending role-start resolution (role handle -> id)
+impl Session {
+    fn resolve_role_start(&mut self, roles: &Value) {
+        let Some((handle, cols, rows, cwd, model)) =
+            self.pending_role_start.take() else { return };
+        let role_id = roles.as_array()
+            .and_then(|list| list.iter()
+                .find(|r| r["handle"].as_str() == Some(handle.as_str())))
+            .and_then(|r| r["id"].as_str())
+            .map(String::from);
+        match role_id {
+            Some(role_id) => {
+                let mut args = json!({
+                    "role_id": role_id, "cols": cols, "rows": rows,
+                });
+                if let Some(cwd) = cwd { args["cwd"] = json!(cwd); }
+                if let Some(model) = model { args["model"] = json!(model); }
+                let _ = self.request("session_start_chat",
+                    json!({"args": args}), "startChat");
+            }
+            None => emit_error("startChat",
+                &format!("本地 Runner 中找不到角色 {handle}")),
+        }
+    }
+}
+
+fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
+                 enabled: &mut bool) -> io::Result<()> {
+    let writer = Arc::new(Mutex::new(
+        stream.try_clone().map_err(|e| e)?));
+    // Handshake first (blocking, short): HELLO -> WELCOME/MISMATCH.
+    {
+        let hello = json!({"exe_sha256": "", "client": "runner-qt"});
+        let frame = Frame::json(HELLO, &hello);
+        let mut w = writer.lock().unwrap();
+        w.write_all(&frame.encode()?)?;
+        w.flush()?;
+    }
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<io::Result<Frame>>();
+    {
+        let mut reader = stream;
+        std::thread::spawn(move || loop {
+            match Frame::read(&mut reader) {
+                Ok(frame) => {
+                    if frame_tx.send(Ok(frame)).is_err() { break; }
+                }
+                Err(e) => {
+                    let _ = frame_tx.send(Err(e));
+                    break;
+                }
+            }
+        });
+    }
+    // Welcome must be first frame.
+    let first = frame_rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "runnerd welcome timeout"))??;
+    if first.kind == MISMATCH {
+        emit_host_state("error",
+            "本地 Runner 版本不兼容（协议不匹配），请更新官方 Runner");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "protocol mismatch"));
+    }
+    if first.kind != WELCOME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected welcome"));
+    }
+    let welcome = first.decode_json().unwrap_or(json!({}));
+    let pid = welcome["pid"].as_u64().unwrap_or(0);
+    crate::emit(json!({"event":"welcome","host":LOCAL_HOST,"route":"local",
+                       "endpoint":endpoint(),"pid":pid}));
+    emit_host_state("connected", "本地进程");
+
+    let mut session = Session {
+        writer,
+        frames: frame_rx,
+        next_id: 0,
+        pending: HashMap::new(),
+        attaches: HashMap::new(),
+        attach_by_session: HashMap::new(),
+        latest_projects: json!([]),
+        latest_entries: json!([]),
+        latest_statuses: json!({}),
+        overview_parts: 0,
+        last_overview: Instant::now() - Duration::from_secs(10),
+        app_version: String::new(),
+        pending_role_start: None,
+    };
+    let _ = session.request("app_version", json!({}), "appVersion");
+    session.request_overview();
+
+    loop {
+        // Drain commands.
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(LocalCmd::Cmd(cmd)) => session.handle_cmd(&cmd),
+                Ok(LocalCmd::SetEnabled(on)) => {
+                    *enabled = on;
+                    if !on {
+                        emit_host_state("disconnected", "本地连接已关闭");
+                        return Ok(());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        match session.frames.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(frame)) => {
+                // roleListForStart is handled here because it
+                // chains into another request.
+                let mut handled = false;
+                if frame.kind == RESPONSE {
+                    if let Some(reply) = frame.decode_json() {
+                        let id = reply["id"].as_u64().unwrap_or(0);
+                        if session.pending.get(&id).map(|t| t.as_str())
+                            == Some("roleListForStart") {
+                            session.pending.remove(&id);
+                            let roles = reply["response"].as_object()
+                                .and_then(|o| o.values().next())
+                                .and_then(|r| r.get("Ok"))
+                                .cloned().unwrap_or(json!([]));
+                            session.resolve_role_start(&roles);
+                            handled = true;
+                        }
+                    }
+                }
+                if !handled {
+                    session.handle_frame(frame)?;
+                }
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted, "reader closed"));
+            }
+        }
+        if session.last_overview.elapsed() > Duration::from_secs(3) {
+            session.request_overview();
+        }
+    }
+}
+
+/// Local thread: connect-only with retry. Generation change
+/// (official update takeover / daemon restart) surfaces as a
+/// disconnect; we reconnect and Qt re-attaches open panes.
+pub fn local_thread(cmd_rx: Receiver<LocalCmd>, mut enabled: bool) {
+    let mut announced_down = false;
+    loop {
+        if !enabled {
+            match cmd_rx.recv() {
+                Ok(LocalCmd::SetEnabled(on)) => {
+                    enabled = on;
+                    announced_down = false;
+                }
+                Ok(LocalCmd::Cmd(_)) => {
+                    emit_error("", "本地连接已关闭（设置 → 连接）");
+                }
+                Err(_) => return,
+            }
+            continue;
+        }
+        match connect_stream() {
+            Ok(stream) => {
+                announced_down = false;
+                match run_connected(stream, &cmd_rx, &mut enabled) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        if enabled {
+                            emit_host_state("disconnected",
+                                "本地 Runner 已断开，正在重连…");
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if !announced_down {
+                    announced_down = true;
+                    emit_host_state("disconnected",
+                        "本地 Runner 未运行，请打开官方 Runner");
+                }
+            }
+        }
+        // Retry cadence, still responsive to toggle/commands.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match cmd_rx.recv_timeout(
+                deadline.saturating_duration_since(Instant::now())) {
+                Ok(LocalCmd::SetEnabled(on)) => {
+                    enabled = on;
+                    announced_down = false;
+                    break;
+                }
+                Ok(LocalCmd::Cmd(_)) => {
+                    emit_error("", "本地 Runner 未运行，请打开官方 Runner");
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trip() {
+        let frame = Frame::json(HELLO, &json!({"exe_sha256":"","client":"runner-qt"}));
+        let bytes = frame.encode().unwrap();
+        let decoded = Frame::read(&mut bytes.as_slice()).unwrap();
+        assert_eq!(decoded, frame);
+        assert_eq!(decoded.decode_json().unwrap()["client"], "runner-qt");
+    }
+
+    #[test]
+    fn frame_rejects_bad_length() {
+        assert!(Frame::read(&mut [0u8; 4].as_slice()).is_err());
+        let huge = (MAX_FRAME as u32 + 1).to_le_bytes();
+        assert!(Frame::read(&mut huge.as_slice()).is_err());
+    }
+
+    #[test]
+    fn session_payload_layout() {
+        let payload = session_payload("abc").unwrap();
+        assert_eq!(payload, vec![3, 0, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn status_mapping() {
+        let (s, u) = map_status(Some(&json!({
+            "lifecycle":"running","unread_since":123,
+            "observation":{"activity":"working","interactions":[]}})), "running");
+        assert_eq!((s.as_str(), u), ("working", true));
+        let (s, _) = map_status(Some(&json!({
+            "lifecycle":"running",
+            "observation":{"activity":"idle",
+                "interactions":[{"id":"1","reason":"approval"}]}})), "running");
+        assert_eq!(s, "needsYou");
+        let (s, _) = map_status(Some(&json!({"lifecycle":"stopped"})), "running");
+        assert_eq!(s, "stopped");
+        let (s, u) = map_status(None, "crashed");
+        assert_eq!((s.as_str(), u), ("stopped", false));
+    }
+
+    #[test]
+    fn overview_synthesis_shape() {
+        let overview = synthesize_overview(
+            &json!([{"id":"p1","name":"proj","cwd":"/tmp"}]),
+            &json!([
+                {"session_id":"s1","project_id":"p1","agent_runtime":"pi",
+                 "display_name":"pi chat","status":"running","title":null,
+                 "live_title":"live","cwd":"/tmp","resumable":true,
+                 "archived_at":null},
+                {"session_id":"s2","project_id":null,"agent_runtime":"shell",
+                 "display_name":"shell","status":"stopped","title":"term",
+                 "cwd":null,"resumable":false,"archived_at":null},
+                {"session_id":"s3","agent_runtime":"pi","display_name":"old",
+                 "status":"stopped","archived_at":"2026-01-01"},
+            ]),
+            &json!({"s1":{"lifecycle":"running","unread_since":null,
+                "observation":{"activity":"working","interactions":[]}}}),
+        );
+        assert_eq!(overview["projects"][0]["name"], "proj");
+        assert_eq!(overview["sessions"]["s1"]["title"], "live");
+        assert_eq!(overview["sessions"]["s1"]["status"], "working");
+        assert_eq!(overview["sessions"]["s1"]["kind"], "chat");
+        assert_eq!(overview["sessions"]["s2"]["kind"], "shell");
+        assert_eq!(overview["sessions"]["s2"]["status"], "stopped");
+        assert!(overview["sessions"].get("s3").is_none());
+        assert_eq!(overview["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(overview["tabs"][0]["panes"]["session"], "s1");
+        assert_eq!(overview["tabs"][0]["project"], "p1");
+    }
+    /// End-to-end against a fake daemon on a unix socket:
+    /// handshake client name, overview synthesis, attach
+    /// snapshot+output, input frame. Unix only (Windows pipe
+    /// path shares the same frame logic).
+    #[cfg(unix)]
+    #[test]
+    fn fake_daemon_end_to_end() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir()
+            .join(format!("rq-local-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("runnerd.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::env::set_var("RUNNER_QT_LOCAL_ENDPOINT", &sock);
+        std::env::set_var("RUNNER_QT_STATE", dir.join("state.json"));
+
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<LocalCmd>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<Value>();
+        // Capture emit() via the real callback registration.
+        static TX: std::sync::OnceLock<
+            std::sync::Mutex<Option<std::sync::mpsc::Sender<Value>>>> =
+            std::sync::OnceLock::new();
+        *TX.get_or_init(|| std::sync::Mutex::new(None))
+            .lock().unwrap() = Some(event_tx);
+        extern "C" fn cb(json: *const std::ffi::c_char,
+                         _ctx: *mut std::ffi::c_void) {
+            let text = unsafe { std::ffi::CStr::from_ptr(json) }
+                .to_string_lossy().into_owned();
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(tx) = TX.get().unwrap().lock().unwrap().as_ref() {
+                    let _ = tx.send(v);
+                }
+            }
+        }
+        crate::rq_init(cb, std::ptr::null_mut());
+
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = Frame::read(&mut stream).unwrap();
+            assert_eq!(hello.kind, HELLO);
+            let hello_json = hello.decode_json().unwrap();
+            assert_eq!(hello_json["client"], "runner-qt");
+            assert_eq!(hello_json["exe_sha256"], "");
+            let welcome = Frame::json(WELCOME, &json!({
+                "exe_sha256":"x","pid":42,
+                "started_at":"2026-12-21T00:00:00Z","app_clients":1}));
+            stream.write_all(&welcome.encode().unwrap()).unwrap();
+            let mut attach_id = 0u64;
+            loop {
+                let frame = match Frame::read(&mut stream) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                match frame.kind {
+                    REQUEST => {
+                        let call = frame.decode_json().unwrap();
+                        let id = call["id"].as_u64().unwrap();
+                        let (name, _) = call["request"].as_object()
+                            .unwrap().iter().next().unwrap();
+                        assert!(!name.starts_with("remote_"),
+                                "must never call remote_* ops");
+                        let value = match name.as_str() {
+                            "app_version" => json!("0.22.0"),
+                            "project_list" => json!([{
+                                "id":"p1","name":"proj","cwd":"/tmp"}]),
+                            "session_list_recent_direct" => json!([{
+                                "session_id":"s1","project_id":"p1",
+                                "agent_runtime":"pi",
+                                "display_name":"pi chat",
+                                "status":"running","title":null,
+                                "live_title":null,"cwd":"/tmp",
+                                "resumable":true,"archived_at":null}]),
+                            "session_status_snapshot" => json!({"s1":{
+                                "lifecycle":"running","unread_since":null,
+                                "observation":{"activity":"working",
+                                    "interactions":[]}}}),
+                            _ => json!(null),
+                        };
+                        let mut response = serde_json::Map::new();
+                        response.insert(name.clone(), json!({"Ok": value}));
+                        let reply = json!({"id": id,
+                            "response": Value::Object(response)});
+                        stream.write_all(
+                            &Frame::json(RESPONSE, &reply).encode().unwrap()
+                        ).unwrap();
+                    }
+                    ATTACH => {
+                        let mut bin = Binary(&frame.payload);
+                        attach_id = bin.u64().unwrap();
+                        // Snapshot header (vt format) + data + output.
+                        let mut header = numbered(SNAPSHOT, attach_id);
+                        header.payload.extend_from_slice(&7u64.to_le_bytes());
+                        header.payload.extend_from_slice(&10u64.to_le_bytes());
+                        header.payload.push(0); // no activity
+                        header.payload.push(0); // vt, available
+                        header.payload.extend_from_slice(&80u16.to_le_bytes());
+                        header.payload.extend_from_slice(&24u16.to_le_bytes());
+                        header.payload.extend_from_slice(&9u16.to_le_bytes());
+                        header.payload.extend_from_slice(&18u16.to_le_bytes());
+                        header.payload.extend_from_slice(&0u64.to_le_bytes());
+                        header.payload.extend_from_slice(&u32::MAX.to_le_bytes());
+                        header.payload.extend_from_slice(
+                            br#"{"controller":"none"}"#);
+                        stream.write_all(&header.encode().unwrap()).unwrap();
+                        let mut data = numbered(SNAPSHOT_DATA, attach_id);
+                        data.payload.push(1);
+                        data.payload.extend_from_slice(b"hello");
+                        stream.write_all(&data.encode().unwrap()).unwrap();
+                        let mut out = numbered(OUTPUT, attach_id);
+                        out.payload.extend_from_slice(&11u64.to_le_bytes());
+                        out.payload.push(1);
+                        out.payload.extend_from_slice(b"world");
+                        stream.write_all(&out.encode().unwrap()).unwrap();
+                    }
+                    INPUT => {
+                        let mut bin = Binary(&frame.payload);
+                        let len = bin.u16().unwrap() as usize;
+                        let _session = bin.take(len).unwrap();
+                        assert_eq!(bin.0, b"ls\r");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            attach_id
+        });
+
+        // Wait for overview, then open the session.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_overview = false;
+        while Instant::now() < deadline && !saw_overview {
+            if let Ok(ev) = event_rx.recv_timeout(Duration::from_millis(200)) {
+                if ev["event"] == "overview" && ev["host"] == "local" {
+                    assert_eq!(ev["overview"]["sessions"]["s1"]["status"],
+                               "working");
+                    saw_overview = true;
+                }
+            }
+        }
+        assert!(saw_overview, "local overview not emitted");
+        crate::rq_command(std::ffi::CString::new(
+            r#"{"cmd":"openSession","host":"local","session":"s1","cols":80,"rows":24}"#
+        ).unwrap().as_ptr());
+        let mut saw_snapshot = false;
+        let mut saw_output = false;
+        while Instant::now() < deadline && !(saw_snapshot && saw_output) {
+            if let Ok(ev) = event_rx.recv_timeout(Duration::from_millis(200)) {
+                match ev["event"].as_str() {
+                    Some("snapshot") => {
+                        assert_eq!(B64.decode(ev["data"].as_str().unwrap())
+                            .unwrap(), b"hello");
+                        saw_snapshot = true;
+                    }
+                    Some("output") => {
+                        assert_eq!(B64.decode(ev["data"].as_str().unwrap())
+                            .unwrap(), b"world");
+                        saw_output = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_snapshot && saw_output);
+        crate::rq_command(std::ffi::CString::new(
+            format!(r#"{{"cmd":"input","host":"local","session":"s1","data":"{}"}}"#,
+                    B64.encode(b"ls\r"))
+        ).unwrap().as_ptr());
+        let _ = cmd_tx;
+        let _ = cmd_rx;
+        daemon.join().unwrap();
+    }
+
+}

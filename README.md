@@ -8,9 +8,21 @@ sidebars): titlebar chat tabs over a full-window terminal;
 sessions are opened from the + picker. No crew/mission UI.
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.11.0)
+## Status (prototype 0.12.0)
 
 Working (pending device verification on Windows):
+- Local runnerd connect-only (v0.12.0): the 本机 node connects to
+  the already-running official Runner daemon over its named pipe
+  as client "runner-qt" (never "app", never SHUTDOWN/takeover,
+  never remote_* ops, never spawns it). Local sessions list /
+  attach (GhosttyBinary snapshot restore) / input / resize /
+  create chat+shell / archive / rename / resume / status +
+  notifications, synthesized into the same overview shapes as
+  companion hosts. Official Runner not running -> 本机 shows
+  未运行 and auto-connects when it appears; daemon restart /
+  update takeover reconnects and re-attaches open tabs. Toggle
+  in Settings -> 连接 (default on). Remote nodes unchanged
+  (companion path below).
 - Hub enrollment as a "computer" client (browser approval + user code),
   presence connection, node directory
 - Per-node companion channel: CPace PIN pairing, Noise IK reconnect,

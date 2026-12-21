@@ -48,7 +48,12 @@ public:
     ~TerminalWidget() override;
     void feed(const QByteArray &data);
     void resetTerminal();
+    // Restore a GhosttyBinary snapshot (local runnerd attach):
+    // decode via libghostty-vt snapshot decoder and swap the
+    // terminal handle. Returns false on decode failure (caller
+    // falls back to VT feed).
     void setGridSize(int cols, int rows);
+    bool restoreGhosttySnapshot(const QByteArray &data);
     int cols() const { return cols_; }
     int rows() const { return rows_; }
     // Snapshot restore: the host reports the last printed char before

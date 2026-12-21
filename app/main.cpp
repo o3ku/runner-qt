@@ -834,13 +834,16 @@ public:
         } else if (type == "nodes") {
             enrolledKnown_ = true; enrolled_ = true;
             directEnabled_ = ev["directEnabled"].toBool(true);
+            localEnabled_ = ev["localEnabled"].toBool(true);
             endpoints_ = ev["endpoints"].toObject();
             if (!isVisible() && !enrollDialog_) show();
             onNodes(ev);
         } else if (type == "endpoints") {
             directEnabled_ = ev["directEnabled"].toBool(true);
+            localEnabled_ = ev["localEnabled"].toBool(true);
             endpoints_ = ev["endpoints"].toObject();
             refreshDirectTable();
+            refreshSessionUi();
         } else if (type == "presence") {
             if (ev["connected"].toBool())
                 sendCommand({{"cmd", "refreshNodes"}});
@@ -848,6 +851,11 @@ public:
             hostStates_[host] = ev["state"].toString();
             hostMessages_[host] = ev["message"].toString();
             hostRoutes_[host] = ev["route"].toString();
+            if (host == "local") {
+                hostNames_[host] = QStringLiteral("本机");
+                hostOnline_[host] =
+                    ev["state"].toString() == "connected";
+            }
             hostRouteEndpoints_[host] = ev["endpoint"].toString();
             refreshSessionUi();
             refreshDirectTable();
@@ -892,6 +900,15 @@ public:
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 QByteArray data = QByteArray::fromBase64(ev["data"].toString().toLatin1());
                 int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
+                if (ev["format"].toString() == "ghostty" &&
+                    !ev["unavailable"].toBool() &&
+                    pane->term->restoreGhosttySnapshot(data)) {
+                    pane->attached = true;
+                    if (pane == focusedPane() && isVisible() && isActiveWindow())
+                        pane->term->setFocus();
+                    maybeSendPendingShellCommand(pane);
+                    return;
+                }
                 pane->term->resetTerminal();
                 pane->term->feed(data.left(data.size() - unfinished));
                 pane->term->setPrecedingChar(ev["precedingChar"].toString());
@@ -1081,6 +1098,7 @@ private:
     QMap<QString, QString> hostRoutes_, hostRouteEndpoints_;
     QJsonObject endpoints_;
     bool directEnabled_ = true;
+    bool localEnabled_ = true; // local runnerd node (core state)
     QTableWidget *directTable_ = nullptr; // Settings 连接 page, while open
     QStringList directTableHosts_;
     QMap<QString, bool> hostOnline_;
@@ -2390,6 +2408,24 @@ private:
         auto *directPage = new QWidget(pages);
         auto *dLayout = new QVBoxLayout(directPage);
         dLayout->setContentsMargins(20, 16, 20, 16);
+        auto *localCheck = new QCheckBox(
+            "连接本地 Runner 进程（本机节点，connect-only）", directPage);
+        localCheck->setChecked(localEnabled_);
+        connect(localCheck, &QCheckBox::toggled, this, [this](bool on) {
+            localEnabled_ = on;
+            sendCommand({{"cmd", "setLocalEnabled"}, {"enabled", on}});
+            refreshSessionUi();
+        });
+        dLayout->addWidget(localCheck);
+        auto *localNote = new QLabel(
+            "通过命名管道连接已运行的官方 Runner（runnerd），本机会话"
+            "直接在本机节点下打开，不经 hub、不需 PIN 配对。官方 "
+            "Runner 未运行时本机节点显示「未运行」，打开官方 Runner "
+            "后自动连接；本客户端不会启动或停止官方进程。关闭后"
+            "本机节点恢复为 hub 注册的本机（无会话列表）。",
+            directPage);
+        localNote->setWordWrap(true);
+        dLayout->addWidget(localNote);
         auto *directCheck = new QCheckBox(
             "优先直连（局域网 / Tailscale），失败自动回退 hub 中继",
             directPage);
@@ -2405,8 +2441,7 @@ private:
             "Tailscale（默认关），且 Windows 防火墙放行。地址由连接时的 "
             "Welcome 自动学习（灰色），也可手动填写 IP 或 MagicDNS 主机名"
             "（可带 :端口，默认 41920）；手动地址不被自动学习覆盖，"
-            "清空恢复自动学习。本机节点不监听回环地址，请填本机的"
-            "局域网或 Tailscale IP。修改即时保存并立即重新选路。",
+            "清空恢复自动学习。修改即时保存并立即重新选路。",
             directPage);
         directNote->setWordWrap(true);
         dLayout->addWidget(directNote);
@@ -3128,6 +3163,8 @@ private:
             if (!query.isEmpty() && shown.isEmpty() && !nodeMatches)
                 continue;
             QString route = routeShortLabel(hostRoutes_.value(id));
+            if (id == "local" && !online)
+                route = QStringLiteral("未运行");
             if (route.isEmpty())
                 route = !online ? QStringLiteral("离线")
                         : self  ? QStringLiteral("本机")
@@ -3255,7 +3292,7 @@ private:
                 showNewPopup(host, topRight);
             } else if (host != selfId_ &&
                        hostStates_.value(host) != "connected") {
-                ensureConnected(host); // connect / PIN pairing
+                ensureConnected(host); // connect / PIN / local prompt
             }
         }
     }
@@ -3304,6 +3341,10 @@ private:
 
     bool ensureConnected(const QString &host) {
         if (hostStates_.value(host) == "connected") return true;
+        if (host == "local") {
+            showToast("本地 Runner 未运行，请打开官方 Runner 后重试");
+            return false;
+        }
         if (host == selfId_ || hostOnline_.value(host)) {
             pendingPinHost_ = host;
             sendCommand({{"cmd", "connect"}, {"host", host},
@@ -3417,7 +3458,20 @@ private:
     // The full list is documented in Settings -> 关于.
     QVector<QJsonObject> orderedHosts() {
         QVector<QJsonObject> ordered;
-        for (const auto &v : hosts_) ordered.append(v.toObject());
+        for (const auto &v : hosts_) {
+            QJsonObject host = v.toObject();
+            // The local runnerd node replaces the hub self node
+            // (which has no sessions) while local connect is on.
+            if (localEnabled_ && hostIsSelf(host)) continue;
+            ordered.append(host);
+        }
+        if (localEnabled_) {
+            QJsonObject local;
+            local["id"] = "local";
+            local["name"] = QStringLiteral("本机");
+            local["online"] = hostStates_.value("local") == "connected";
+            ordered.prepend(local);
+        }
         auto rank = [this](const QJsonObject &h) {
             return palette_logic::nodeRank(hostIsSelf(h),
                                            h["online"].toBool(),
@@ -3868,7 +3922,10 @@ private:
             bool self = hostIsSelf(host);
             bool online = host["online"].toBool();
             QStringList parts;
-            if (self) {
+            if (id == "local") {
+                parts << (online ? "本地进程" : "未运行，请打开官方 Runner")
+                      << QString("%1 个会话").arg(sessionsOf(id).size());
+            } else if (self) {
                 parts << "本机" << "不作为主机，无会话列表";
             } else {
                 parts << (online ? "在线" : "离线")
@@ -3879,12 +3936,12 @@ private:
                              .arg(sessionsOf(id).size());
             }
             PaletteItem item;
-            item.title = self ? name + "（本机）" : name;
+            item.title = self && id != "local" ? name + "（本机）" : name;
             item.subtitle = parts.join(" · ");
             item.hint = currentHost_ == id ? "当前" : "";
             item.icon = QIcon(tintedPixmap(
-                self ? "laptop.svg" : "server.svg",
-                self ? QColor(0x00, 0xa6, 0x6a)
+                (self || id == "local") ? "laptop.svg" : "server.svg",
+                (self || id == "local") ? QColor(0x00, 0xa6, 0x6a)
                      : online ? QColor(0x1c, 0x1d, 0x22)
                               : QColor(0xc3, 0xc6, 0xcf)));
             item.search = item.title + " " + item.subtitle +
@@ -3914,7 +3971,9 @@ private:
             return;
         }
         if (!hostOnline_.value(host)) {
-            showToast("节点离线：" + name);
+            showToast(host == "local"
+                          ? "本地 Runner 未运行，请打开官方 Runner"
+                          : "节点离线：" + name);
             return;
         }
         if (hostStates_.value(host) != "connected") {

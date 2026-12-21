@@ -6,6 +6,7 @@
 mod api;
 mod channel;
 mod conn;
+mod local;
 mod cpace;
 mod records;
 mod route;
@@ -46,6 +47,7 @@ struct Core {
     state: state::State,
     callback: Option<(usize, usize)>, // fn ptr, ctx as usize (Send)
     hosts: HashMap<String, std::sync::mpsc::Sender<conn::HostCmd>>,
+    local_tx: Option<std::sync::mpsc::Sender<local::LocalCmd>>,
     presence_started: bool,
 }
 
@@ -56,6 +58,7 @@ fn core() -> &'static Mutex<Core> {
         state: state::State::load(),
         callback: None,
         hosts: HashMap::new(),
+        local_tx: None,
         presence_started: false,
     }))
 }
@@ -90,6 +93,23 @@ fn ensure_presence() {
     }
 }
 
+fn ensure_local() {
+    let (tx, enabled) = {
+        let mut guard = core().lock().unwrap();
+        if guard.local_tx.is_some() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        guard.local_tx = Some(tx.clone());
+        (rx, guard.state.local_enabled)
+    };
+    std::thread::spawn(move || local::local_thread(tx, enabled));
+}
+
+fn send_local(cmd: Value) {
+    ensure_local();
+    let tx = { core().lock().unwrap().local_tx.clone() };
+    if let Some(tx) = tx { let _ = tx.send(local::LocalCmd::Cmd(cmd)); }
+}
+
 fn refresh_nodes() {
     let credential = with_state(|s| s.credential.clone());
     let Some(credential) = credential else {
@@ -99,14 +119,17 @@ fn refresh_nodes() {
     std::thread::spawn(move || match api::list_hosts(&credential) {
         Ok(v) => {
             let hosts = v["hosts"].clone();
-            let (self_id, paired, direct_enabled, endpoints) = with_state(|s| (
-                s.host_id.clone(),
-                s.pairings.keys().cloned().collect::<Vec<_>>(),
-                s.direct_enabled,
-                endpoints_json(s),
-            ));
+            let (self_id, paired, direct_enabled, local_enabled, endpoints) =
+                with_state(|s| (
+                    s.host_id.clone(),
+                    s.pairings.keys().cloned().collect::<Vec<_>>(),
+                    s.direct_enabled,
+                    s.local_enabled,
+                    endpoints_json(s),
+                ));
             emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired,
-                        "directEnabled":direct_enabled,"endpoints":endpoints}));
+                        "directEnabled":direct_enabled,"localEnabled":local_enabled,
+                        "endpoints":endpoints}));
         }
         Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
     });
@@ -208,9 +231,10 @@ fn endpoints_json(state: &state::State) -> Value {
 }
 
 fn emit_endpoints() {
-    let (direct_enabled, endpoints) = with_state(|s| (s.direct_enabled, endpoints_json(s)));
+    let (direct_enabled, local_enabled, endpoints) =
+        with_state(|s| (s.direct_enabled, s.local_enabled, endpoints_json(s)));
     emit(json!({"event":"endpoints","directEnabled":direct_enabled,
-                "endpoints":endpoints}));
+                "localEnabled":local_enabled,"endpoints":endpoints}));
 }
 
 fn send_to_host(host_id: &str, msg: Value, tag: &str) {
@@ -243,6 +267,7 @@ pub extern "C" fn rq_init(
         let mut guard = core().lock().unwrap();
         guard.callback = Some((callback as usize, ctx as usize));
     }
+    ensure_local();
     let enrolled = with_state(|s| s.credential.is_some());
     if enrolled {
         ensure_presence();
@@ -276,7 +301,23 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
     let session = cmd["session"].as_str().unwrap_or("");
     let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
     let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
+    if host == local::LOCAL_HOST
+        && !matches!(cmd["cmd"].as_str().unwrap_or(""),
+                     "connect" | "pair" | "unpair" | "setManualEndpoint") {
+        send_local(cmd.clone());
+        return;
+    }
     match cmd["cmd"].as_str().unwrap_or("") {
+        "setLocalEnabled" => {
+            let enabled = cmd["enabled"].as_bool().unwrap_or(true);
+            with_state(|s| { s.local_enabled = enabled; s.save(); });
+            ensure_local();
+            let tx = { core().lock().unwrap().local_tx.clone() };
+            if let Some(tx) = tx {
+                let _ = tx.send(local::LocalCmd::SetEnabled(enabled));
+            }
+            emit_endpoints();
+        }
         "enroll" => enroll(),
         "refreshNodes" => refresh_nodes(),
         "connect" => { ensure_host(host, cmd["name"].as_str().unwrap_or(host)); }

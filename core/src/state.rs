@@ -28,6 +28,10 @@ pub struct State {
     /// (Settings -> 连接, default on like desktop).
     #[serde(default = "default_true")]
     pub direct_enabled: bool,
+    /// Connect to the local runnerd process as the 本机 node
+    /// (Settings -> 连接, default on, connect-only).
+    #[serde(default = "default_true")]
+    pub local_enabled: bool,
     /// Learned/manual direct endpoints + last-good route per node,
     /// keyed by relay host id (same key as `pairings`).
     #[serde(default)]
@@ -44,6 +48,7 @@ impl Default for State {
             account_display_name: None,
             pairings: HashMap::new(),
             direct_enabled: true,
+            local_enabled: true,
             routes: HashMap::new(),
         }
     }

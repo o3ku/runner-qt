@@ -84,6 +84,7 @@ inline QString routeShortLabel(const QString &route) {
     if (route == "lan" || route == "tailscale")
         return QStringLiteral("直连");
     if (route == "relay") return QStringLiteral("中继");
+    if (route == "local") return QStringLiteral("本地进程");
     return {};
 }
 // Tooltip spelling the route out (picker node row, tab tooltip).
@@ -94,5 +95,7 @@ inline QString routeTooltip(const QString &route,
     if (route == "tailscale")
         return QStringLiteral("Tailscale 直连 ") + endpoint;
     if (route == "relay") return QStringLiteral("经 hub 中继");
+    if (route == "local")
+        return QStringLiteral("本地 Runner 进程（命名管道）");
     return {};
 }

@@ -293,6 +293,63 @@ void TerminalWidget::resetTerminal() {
     update();
 }
 
+bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
+    if (data.isEmpty()) return false;
+    GhosttySnapshotDecoder decoder = nullptr;
+    if (ghostty_snapshot_decoder_new_buf(
+            nullptr, &decoder,
+            reinterpret_cast<const uint8_t *>(data.constData()),
+            size_t(data.size())) != GHOSTTY_SUCCESS)
+        return false;
+    GhosttyTerminal restored = nullptr;
+    GhosttyResult result =
+        ghostty_snapshot_decoder_decode(decoder, &restored);
+    ghostty_snapshot_decoder_free(decoder);
+    if (result != GHOSTTY_SUCCESS || !restored) return false;
+    // Swap handles: search/gesture are bound to the old terminal.
+    if (search_) {
+        ghostty_search_free(search_);
+        search_ = nullptr;
+    }
+    if (gesture_) ghostty_selection_gesture_reset(gesture_, restored);
+    if (term_) ghostty_terminal_free(term_);
+    term_ = restored;
+    // Re-apply our callbacks/theme/limits on the restored handle
+    // (snapshot carries screen state, not host configuration).
+    void *self = this;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_USERDATA, self);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                         reinterpret_cast<const void *>(&onWritePty));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_BELL,
+                         reinterpret_cast<const void *>(&onBell));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
+                         reinterpret_cast<const void *>(&onColorScheme));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SIZE,
+                         reinterpret_cast<const void *>(&onSize));
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                         reinterpret_cast<const void *>(&onClipboardWrite));
+    size_t bytes = SIZE_MAX;
+    size_t lines = 10000;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                         &bytes);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                         &lines);
+    bool blink = false;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                         &blink);
+    applyTheme();
+    ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                            uint32_t(cellW_), uint32_t(cellH_));
+    inlineScanner_.reset();
+    inlineImages_.clear();
+    kittyCache_.clear();
+    preceding_.clear();
+    preedit_.clear();
+    hoverLink_ = LinkSpan();
+    update();
+    return true;
+}
+
 void TerminalWidget::setGridSize(int cols, int rows) {
     cols = qBound(20, cols, 512);
     rows = qBound(8, rows, 256);
