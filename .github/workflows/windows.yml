@@ -161,8 +161,19 @@ jobs:
           if ($proc.HasExited) { throw "exe exited early, code $($proc.ExitCode)" }
           # Single instance: a second launch must wake the first
           # and exit 0 promptly, leaving the first running.
-          $second = Start-Process dist\runner-qt.exe -PassThru
+          Write-Host "first instance alive before second launch: $(-not $proc.HasExited)"
+          $second = Start-Process dist\runner-qt.exe -PassThru `
+            -RedirectStandardOutput second.out -RedirectStandardError second.err
           if (-not $second.WaitForExit(15000)) {
+            Write-Host "second still running; first alive: $(-not $proc.HasExited)"
+            $perfLog = Join-Path $env:APPDATA "syrr\RunnerQt\perf.log"
+            if (Test-Path $perfLog) {
+              Write-Host "perf.log tail:"
+              Get-Content $perfLog -Tail 20 |
+                ForEach-Object { Write-Host "  $_" }
+            } else { Write-Host "no perf.log at $perfLog" }
+            Get-Content second.out -ErrorAction SilentlyContinue
+            Get-Content second.err -ErrorAction SilentlyContinue
             $second.Kill(); $proc.Kill()
             throw "second instance did not exit (single-instance wake failed)"
           }
