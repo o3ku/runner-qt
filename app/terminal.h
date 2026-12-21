@@ -10,6 +10,7 @@
 #include <QWidget>
 
 #include "inline_image.h"
+#include "path_detect.h"
 #include "session_actions_logic.h"
 
 class QLineEdit;
@@ -66,6 +67,14 @@ public:
     void setTerminalFont(const QFont &font);
     QFont terminalFont() const { return font_; }
     void setAutoCopy(bool on) { autoCopy_ = on; }
+    // Path-click / paste context (batch B item 5): only a local
+    // host's paths can be opened on this machine; remote paths
+    // are copied with an honest tooltip instead of guessed at.
+    // Shell flavour (for quoting pasted/dropped file paths) is
+    // guessed from title/runtime/cwd; unknown = agent input.
+    void setPathContext(bool localHost, const QString &cwd,
+                        const QString &title, const QString &runtime,
+                        bool isShell);
     // Host terminal palette (Overview.terminalPalette): the
     // colours the host answers its agents' queries with, so output
     // is drawn against the background it was styled for. An
@@ -80,6 +89,15 @@ public:
     int cellWidthPx() const { return cellW_; }
     int cellHeightPx() const { return cellH_; }
     bool autoCopy() const { return autoCopy_; }
+    // Lightweight perf diagnostics (batch B item 7): always-on
+    // counters, read by tests/perf_bench.cpp; no UI surface.
+    struct PerfStats {
+        qint64 feedCalls = 0, feedBytes = 0, feedNs = 0;
+        qint64 paintCalls = 0, paintNs = 0;
+        qint64 updateRequests = 0; // feed()-driven update() calls
+    };
+    PerfStats perfStats() const { return perf_; }
+    void resetPerfStats() { perf_ = PerfStats(); }
 signals:
     void inputBytes(const QByteArray &data);
     void gridSizeChanged(int cols, int rows);
@@ -94,16 +112,22 @@ protected:
     void mouseReleaseEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;
     void leaveEvent(QEvent *) override;
+    void dragEnterEvent(QDragEnterEvent *) override;
+    void dragMoveEvent(QDragMoveEvent *) override;
+    void dropEvent(QDropEvent *) override;
     void contextMenuEvent(QContextMenuEvent *) override;
     bool event(QEvent *) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
     void focusInEvent(QFocusEvent *) override;
+    void showEvent(QShowEvent *) override;
     void focusOutEvent(QFocusEvent *) override;
 private:
     struct LinkSpan {
         int row = -1, startCol = 0, endCol = 0; // viewport coords, end excl.
-        QString url;
+        QString url;  // OSC 8 / plain-text URL (empty for paths)
+        QString path; // plain-text file path (empty for URLs)
+        bool isPath() const { return !path.isEmpty(); }
     };
 
     int cols_ = 80, rows_ = 24;
@@ -114,6 +138,10 @@ private:
     QString preceding_;
     QString preedit_;
     bool autoCopy_ = false;
+    PerfStats perf_;
+    bool localHost_ = false;
+    QString cwd_;
+    pathdetect::Shell shell_ = pathdetect::Shell::Unknown;
 
     GhosttyTerminalImpl *term_ = nullptr;
     GhosttyRenderStateImpl *render_ = nullptr;
@@ -157,6 +185,13 @@ private:
     bool mouseForward_ = false;  // forwarding press/drag/release to the app
     int wheelAccum_ = 0;
     QTimer *autoscrollTimer_ = nullptr;
+    // Feed-driven redraw coalescing (perf): at most ~60 fps while
+    // output streams; hidden panes skip update() entirely and
+    // repaint on show. VT state always advances in feed().
+    QTimer *feedUpdateTimer_ = nullptr;
+    bool paintDirty_ = false;
+    qint64 lastPaintMs_ = -1000;
+    void scheduleFeedUpdate();
 
     // Hover link (OSC 8 or plain-text URL) under the pointer.
     LinkSpan hoverLink_;
@@ -193,6 +228,14 @@ private:
     void copySelection();
     void clearSelection();
     void pasteClipboard();
+    // Bracketed-paste-aware insertion (mode 2004 respected).
+    void sendPasteText(const QString &text, bool confirmMultiline);
+    void insertFilePaths(const QStringList &paths);
+    // Local absolute path for a detected path, or empty when it
+    // cannot be mapped safely (remote host, relative w/o cwd).
+    QString resolveLocalPath(const QString &path) const;
+    void activateLink(const LinkSpan &link, bool reveal,
+                      const QPoint &globalPos);
 
     // Links.
     QString rowText(int viewportRow, QVector<int> *colOfChar) const;

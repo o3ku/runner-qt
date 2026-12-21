@@ -81,9 +81,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "url-detect-test failed" }
           .\build\inline-image-test.exe
           if ($LASTEXITCODE -ne 0) { throw "inline-image-test failed" }
+          .\build\path-detect-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "path-detect-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
           .\build\key-encoding-test.exe
           if ($LASTEXITCODE -ne 0) { throw "key-encoding-test failed" }
+          .\build\terminal-path-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "terminal-path-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `

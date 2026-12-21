@@ -4,6 +4,13 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileInfo>
+#include <QMimeData>
+#include <QProcess>
+#include <QToolTip>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QFontMetrics>
@@ -169,6 +176,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_InputMethodEnabled, true);
     setMouseTracking(true);
+    setAcceptDrops(true); // drop files -> quoted paths inserted
     font_ = QFont("Cascadia Mono", 11);
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
@@ -181,6 +189,12 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     animTimer_->setSingleShot(true);
     connect(animTimer_, &QTimer::timeout, this,
             [this] { update(); });
+    feedUpdateTimer_ = new QTimer(this);
+    feedUpdateTimer_->setSingleShot(true);
+    connect(feedUpdateTimer_, &QTimer::timeout, this, [this] {
+        if (isVisible()) update();
+        else paintDirty_ = true;
+    });
     autoscrollTimer_ = new QTimer(this);
     autoscrollTimer_->setInterval(50);
     connect(autoscrollTimer_, &QTimer::timeout, this, [this] {
@@ -280,6 +294,91 @@ void TerminalWidget::setPalette(const Palette &palette) {
     palette_ = palette;
     if (term_) applyTheme();
     update();
+}
+
+void TerminalWidget::setPathContext(bool localHost, const QString &cwd,
+                                    const QString &title,
+                                    const QString &runtime, bool isShell) {
+    localHost_ = localHost;
+    cwd_ = cwd;
+    shell_ = pathdetect::guessShell(title, runtime, isShell, cwd);
+}
+
+QString TerminalWidget::resolveLocalPath(const QString &path) const {
+    if (!localHost_ || path.isEmpty()) return QString();
+    QString p = path;
+    if (p.startsWith(QStringLiteral("~/")) ||
+        p.startsWith(QStringLiteral("~\\")))
+        return QDir::homePath() + p.mid(1);
+    QFileInfo info(p);
+    if (info.isAbsolute()) return QDir::cleanPath(p);
+    if (cwd_.isEmpty()) return QString();
+    return QDir::cleanPath(QDir(cwd_).filePath(p));
+}
+
+void TerminalWidget::activateLink(const LinkSpan &link, bool reveal,
+                                  const QPoint &globalPos) {
+    if (!link.isPath()) {
+        QDesktopServices::openUrl(QUrl(link.url));
+        return;
+    }
+    QString local = resolveLocalPath(link.path);
+    QFileInfo info(local);
+    if (!local.isEmpty() && info.exists()) {
+        if (reveal && !info.isDir()) {
+#ifdef Q_OS_WIN
+            QProcess::startDetached(
+                QStringLiteral("explorer.exe"),
+                {QStringLiteral("/select,") +
+                 QDir::toNativeSeparators(local)});
+#else
+            QDesktopServices::openUrl(
+                QUrl::fromLocalFile(info.absolutePath()));
+#endif
+        } else {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(local));
+        }
+        return;
+    }
+    // Remote path, or local path that does not exist here: never
+    // guess a mapping — copy it and say so.
+    QGuiApplication::clipboard()->setText(link.path);
+    QToolTip::showText(
+        globalPos,
+        (localHost_ ? QStringLiteral("本地不存在此路径，已复制：")
+                    : QStringLiteral("远程路径无法在本机打开，已复制：")) +
+            link.path,
+        this);
+}
+
+void TerminalWidget::insertFilePaths(const QStringList &paths) {
+    if (paths.isEmpty()) return;
+    // Quoted per session shell (PowerShell/cmd/POSIX/agent), one
+    // trailing space so the next typed word does not glue on.
+    sendPasteText(pathdetect::quotePaths(paths, shell_) + ' ', false);
+}
+
+void TerminalWidget::dragEnterEvent(QDragEnterEvent *event) {
+    if (event->mimeData()->hasUrls() || event->mimeData()->hasText())
+        event->acceptProposedAction();
+}
+void TerminalWidget::dragMoveEvent(QDragMoveEvent *event) {
+    if (event->mimeData()->hasUrls() || event->mimeData()->hasText())
+        event->acceptProposedAction();
+}
+void TerminalWidget::dropEvent(QDropEvent *event) {
+    setFocus();
+    const QMimeData *mime = event->mimeData();
+    QStringList paths;
+    for (const QUrl &url : mime->urls())
+        if (url.isLocalFile()) paths.append(url.toLocalFile());
+    if (!paths.isEmpty()) {
+        insertFilePaths(paths);
+        event->acceptProposedAction();
+    } else if (mime->hasText()) {
+        sendPasteText(mime->text(), true);
+        event->acceptProposedAction();
+    }
 }
 
 void TerminalWidget::applyTheme() {
@@ -423,6 +522,10 @@ void TerminalWidget::setTerminalFont(const QFont &font) {
 
 void TerminalWidget::feed(const QByteArray &data) {
     if (data.isEmpty()) return;
+    QElapsedTimer perfTimer;
+    perfTimer.start();
+    ++perf_.feedCalls;
+    perf_.feedBytes += data.size();
     // OSC 1337;File=...;inline=1 is intercepted (the library has no
     // iTerm2 image support); every other byte, Kitty graphics APC
     // included, goes to libghostty-vt in original order.
@@ -436,10 +539,37 @@ void TerminalWidget::feed(const QByteArray &data) {
                 size_t(seg.bytes.size()));
         }
     }
-    if (findOpen_) refreshSearchMatches();
-    update();
+    // Search refresh + repaint only for visible panes; a hidden
+    // pane (background tab) just advances VT state (measured:
+    // 0 paints, ~7 us/chunk) and refreshes on show.
+    if (findOpen_ && isVisible()) refreshSearchMatches();
+    ++perf_.updateRequests;
+    scheduleFeedUpdate();
+    perf_.feedNs += perfTimer.nsecsElapsed();
     if (hasFocus())
         QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+}
+
+void TerminalWidget::scheduleFeedUpdate() {
+    if (!isVisible()) {
+        paintDirty_ = true;
+        return;
+    }
+    qint64 sincePaint = animClock_.elapsed() - lastPaintMs_;
+    if (sincePaint >= 16) {
+        update(); // Qt coalesces repeats within one event turn
+    } else if (!feedUpdateTimer_->isActive()) {
+        feedUpdateTimer_->start(int(16 - sincePaint));
+    }
+}
+
+void TerminalWidget::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    if (findOpen_) refreshSearchMatches();
+    if (paintDirty_) {
+        paintDirty_ = false;
+        update();
+    }
 }
 
 bool TerminalWidget::viewportPinned() const {
@@ -726,6 +856,16 @@ QVector<TerminalWidget::ImageDraw> TerminalWidget::collectImages() {
 // fg/bg colors and styles. Selection comes from the row selection
 // range; search highlights and the hover link are overlaid after.
 void TerminalWidget::paintEvent(QPaintEvent *) {
+    QElapsedTimer perfTimer;
+    perfTimer.start();
+    ++perf_.paintCalls;
+    lastPaintMs_ = animClock_.elapsed();
+    paintDirty_ = false;
+    struct PaintTimerGuard {
+        TerminalWidget *self;
+        QElapsedTimer *timer;
+        ~PaintTimerGuard() { self->perf_.paintNs += timer->nsecsElapsed(); }
+    } paintGuard{this, &perfTimer};
     QPainter painter(this);
     // Advance Kitty graphics animations to now and schedule the
     // next frame; ticking mutates image storage, so it runs before
@@ -781,19 +921,22 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     QFontMetrics fm(font_);
     int baseline = fm.ascent();
 
-    struct CellDraw {
-        QRect rect;
-        QColor bg;
-        bool hasBg = false;
-        QString text;
+    // Batched draw lists (perf, batch B item 7: a full repaint was
+    // ~7.6 ms at 120x40 with one drawText + QString per cell).
+    // Contiguous same-style narrow cells merge into one text run;
+    // backgrounds and underline/strike segments stay per-cell.
+    struct BgFill { QRect rect; QColor bg; };
+    struct TextRun {
+        int x = 0, y = 0, endCol = 0; // endCol exclusive, for merging
         int fontKind = 0; // 0 normal, 1 bold, 2 italic, 3 both
         QColor fg;
-        int underline = 0;
-        QColor underlineColor;
-        bool strikethrough = false;
+        QString text;
     };
-    QVector<CellDraw> cells;
-    cells.reserve(cols_ * rows_);
+    struct LineSeg { QRect rect; QColor color; int kind = 0; }; // 1 ul, 2 ul2, 3 strike
+    QVector<BgFill> bgFills;
+    QVector<TextRun> runs;
+    QVector<LineSeg> lines;
+    runs.reserve(rows_ * 8);
 
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -845,11 +988,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 std::swap(drawBg, drawFg);
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = selection;
-            CellDraw cell;
-            cell.rect = cellRect;
-            cell.bg = drawBg;
-            cell.hasBg = drawBg != bg;
-            cell.fg = drawFg;
+            if (drawBg != bg) bgFills.append({cellRect, drawBg});
 
             if (graphemesLen > 0 &&
                 wide != GHOSTTY_CELL_WIDE_SPACER_TAIL &&
@@ -870,22 +1009,45 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                         GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                         &buf);
                 }
-                QString text;
-                for (size_t i = 0; i < buf.len && i < size_t(graphemeBuf.size());
-                     ++i)
-                    text += QString::fromUcs4(reinterpret_cast<const char32_t *>(&graphemeBuf[int(i)]), 1);
-                if (!text.trimmed().isEmpty()) {
+                bool isSpace = buf.len == 1 && graphemeBuf[0] == ' ';
+                if (!isSpace || !runs.isEmpty()) {
                     bool bold = style.flags & GHOSTTY_STYLE_FLAG_BOLD;
                     bool italic = style.flags & GHOSTTY_STYLE_FLAG_ITALIC;
-                    cell.fontKind = bold && italic ? 3 : bold ? 1 : italic ? 2 : 0;
+                    int fontKind = bold && italic ? 3 : bold ? 1 : italic ? 2 : 0;
                     QColor textFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
                         textFg = QColor::fromRgbF(
                             textFg.redF() * 0.58 + drawBg.redF() * 0.42,
                             textFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
                             textFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
-                    cell.fg = textFg;
-                    cell.text = text;
+                    // Merge into the previous run when contiguous,
+                    // same style, narrow cell. A space may extend a
+                    // run regardless of its own fg (nothing drawn).
+                    bool merge = !runs.isEmpty() && cellCols == 1 &&
+                                 runs.last().y == viewportY &&
+                                 runs.last().endCol == x &&
+                                 runs.last().fontKind == fontKind &&
+                                 (isSpace || runs.last().fg == textFg);
+                    if (!merge && !isSpace)
+                        runs.append(TextRun{x, viewportY, x, fontKind,
+                                            textFg, QString()});
+                    if (merge || !isSpace) {
+                        QString &runText = runs.last().text;
+                        for (size_t i = 0;
+                             i < buf.len && i < size_t(graphemeBuf.size());
+                             ++i) {
+                            uint32_t cp = graphemeBuf[int(i)];
+                            if (cp < 0x10000) {
+                                runText += QChar(ushort(cp));
+                            } else { // surrogate pair, no alloc
+                                cp -= 0x10000;
+                                runText += QChar(ushort(0xD800 + (cp >> 10)));
+                                runText += QChar(ushort(0xDC00 + (cp & 0x3FF)));
+                            }
+                        }
+                    }
+                    if (merge || !isSpace)
+                        runs.last().endCol = x + cellCols;
                 }
             }
             // Underline (single/double/curly/dotted/dashed all drawn
@@ -899,12 +1061,10 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                          GHOSTTY_STYLE_COLOR_PALETTE)
                     uc = toQColor(colors.palette[style.underline_color.value
                                                      .palette]);
-                cell.underline = underline;
-                cell.underlineColor = uc;
+                lines.append({cellRect, uc, underline == 2 ? 2 : 1});
             }
-            cell.strikethrough =
-                (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0;
-            cells.append(cell);
+            if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH)
+                lines.append({cellRect, drawFg, 3});
             // The iterator yields every cell, spacer tails included;
             // a wide glyph is drawn across its two cells.
             x += 1;
@@ -929,34 +1089,43 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         }
     };
     drawImages(0); // below background
-    for (const CellDraw &cell : cells)
-        if (cell.hasBg) painter.fillRect(cell.rect, cell.bg);
+    for (const BgFill &fill : bgFills)
+        painter.fillRect(fill.rect, fill.bg);
     drawImages(1); // below text
-    for (const CellDraw &cell : cells) {
-        if (!cell.text.isEmpty()) {
-            painter.setFont(cell.fontKind == 3   ? boldItalicFont
-                            : cell.fontKind == 1 ? boldFont
-                            : cell.fontKind == 2 ? italicFont
-                                                 : font_);
-            painter.setPen(cell.fg);
-            painter.drawText(cell.rect.x(), cell.rect.y() + baseline,
-                             cell.text);
+    int curFontKind = -1;
+    QColor curPen;
+    for (const TextRun &run : runs) {
+        if (run.fontKind != curFontKind) {
+            curFontKind = run.fontKind;
+            painter.setFont(curFontKind == 3   ? boldItalicFont
+                            : curFontKind == 1 ? boldFont
+                            : curFontKind == 2 ? italicFont
+                                               : font_);
         }
-        if (cell.underline != 0) {
-            painter.setPen(cell.underlineColor);
-            int uy = cell.rect.y() + baseline + 2;
-            painter.drawLine(cell.rect.x(), uy,
-                             cell.rect.x() + cell.rect.width() - 1, uy);
-            if (cell.underline == 2) // double
-                painter.drawLine(cell.rect.x(), uy + 2,
-                                 cell.rect.x() + cell.rect.width() - 1,
+        if (run.fg != curPen) {
+            curPen = run.fg;
+            painter.setPen(run.fg);
+        }
+        painter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
+                         run.text);
+    }
+    for (const LineSeg &seg : lines) {
+        if (seg.color != curPen) {
+            curPen = seg.color;
+            painter.setPen(seg.color);
+        }
+        if (seg.kind == 3) {
+            int sy = seg.rect.y() + cellH_ / 2;
+            painter.drawLine(seg.rect.x(), sy,
+                             seg.rect.x() + seg.rect.width() - 1, sy);
+        } else {
+            int uy = seg.rect.y() + baseline + 2;
+            painter.drawLine(seg.rect.x(), uy,
+                             seg.rect.x() + seg.rect.width() - 1, uy);
+            if (seg.kind == 2) // double underline
+                painter.drawLine(seg.rect.x(), uy + 2,
+                                 seg.rect.x() + seg.rect.width() - 1,
                                  uy + 2);
-        }
-        if (cell.strikethrough) {
-            painter.setPen(cell.fg);
-            int sy = cell.rect.y() + cellH_ / 2;
-            painter.drawLine(cell.rect.x(), sy,
-                             cell.rect.x() + cell.rect.width() - 1, sy);
         }
     }
     drawImages(2); // above text
@@ -1455,14 +1624,32 @@ void TerminalWidget::clearSelection() {
 }
 
 void TerminalWidget::pasteClipboard() {
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    // Files copied in Explorer/Finder: insert quoted paths, not
+    // the file contents and not a bare unquoted list.
+    QStringList paths;
+    if (mime)
+        for (const QUrl &url : mime->urls())
+            if (url.isLocalFile()) paths.append(url.toLocalFile());
+    if (!paths.isEmpty()) {
+        insertFilePaths(paths);
+        return;
+    }
     QString text = QGuiApplication::clipboard()->text();
+    if (!text.isEmpty()) sendPasteText(text, true);
+}
+
+void TerminalWidget::sendPasteText(const QString &text,
+                                   bool confirmMultiline) {
     if (text.isEmpty()) return;
     QByteArray utf8 = text.toUtf8();
     // Multi-line / unsafe paste confirmation (bracketed paste makes
     // it safe for the program, but the user still confirms content
     // that could execute line by line in a shell).
     bool multiline = text.contains('\n');
-    if (multiline || !ghostty_paste_is_safe(utf8.constData(), utf8.size())) {
+    if (confirmMultiline &&
+        (multiline || !ghostty_paste_is_safe(utf8.constData(),
+                                             utf8.size()))) {
         int lines = text.count('\n') + 1;
         auto answer = QMessageBox::question(
             this, QStringLiteral("粘贴确认"),
@@ -1497,7 +1684,7 @@ void TerminalWidget::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton && ctrl) {
         LinkSpan link = linkAt(event->pos());
         if (link.row >= 0) {
-            QDesktopServices::openUrl(QUrl(link.url));
+            activateLink(link, shift, event->globalPosition().toPoint());
             return;
         }
     }
@@ -1575,6 +1762,7 @@ void TerminalWidget::mouseReleaseEvent(QMouseEvent *event) {
 
 void TerminalWidget::leaveEvent(QEvent *) {
     hoverLink_ = LinkSpan();
+    setToolTip(QString());
     unsetCursor();
     update();
 }
@@ -1584,12 +1772,51 @@ void TerminalWidget::contextMenuEvent(QContextMenuEvent *event) {
         !(QApplication::keyboardModifiers() & Qt::ShiftModifier))
         return; // right-click belongs to the program
     QMenu menu(this);
+    LinkSpan link = linkAt(event->pos());
+    if (link.row >= 0) {
+        QPoint globalPos = event->globalPos();
+        if (link.isPath()) {
+            QString local = resolveLocalPath(link.path);
+            bool exists = !local.isEmpty() && QFileInfo::exists(local);
+            QAction *open = menu.addAction(
+                exists ? QStringLiteral("打开文件")
+                       : QStringLiteral("复制路径（远程/不存在）"));
+            connect(open, &QAction::triggered, this,
+                    [this, link, globalPos] {
+                        activateLink(link, false, globalPos);
+                    });
+            if (exists && !QFileInfo(local).isDir()) {
+                QAction *reveal =
+                    menu.addAction(QStringLiteral("在资源管理器中显示"));
+                connect(reveal, &QAction::triggered, this,
+                        [this, link, globalPos] {
+                            activateLink(link, true, globalPos);
+                        });
+            }
+            QAction *copyPath = menu.addAction(QStringLiteral("复制路径"));
+            connect(copyPath, &QAction::triggered, this, [link] {
+                QGuiApplication::clipboard()->setText(link.path);
+            });
+        } else {
+            QAction *open = menu.addAction(QStringLiteral("打开链接"));
+            connect(open, &QAction::triggered, this, [link] {
+                QDesktopServices::openUrl(QUrl(link.url));
+            });
+            QAction *copyUrl = menu.addAction(QStringLiteral("复制链接"));
+            connect(copyUrl, &QAction::triggered, this, [link] {
+                QGuiApplication::clipboard()->setText(link.url);
+            });
+        }
+        menu.addSeparator();
+    }
     QAction *copy = menu.addAction(QStringLiteral("复制\tCtrl+Shift+C"));
     copy->setEnabled(hasSelection());
     connect(copy, &QAction::triggered, this,
             &TerminalWidget::copySelection);
     QAction *paste = menu.addAction(QStringLiteral("粘贴\tCtrl+Shift+V"));
-    paste->setEnabled(!QGuiApplication::clipboard()->text().isEmpty());
+    const QMimeData *clipMime = QGuiApplication::clipboard()->mimeData();
+    paste->setEnabled(!QGuiApplication::clipboard()->text().isEmpty() ||
+                      (clipMime && clipMime->hasUrls()));
     connect(paste, &QAction::triggered, this,
             &TerminalWidget::pasteClipboard);
     QAction *selectAll = menu.addAction(QStringLiteral("全选\tCtrl+Shift+A"));
@@ -1749,11 +1976,20 @@ TerminalWidget::LinkSpan TerminalWidget::linkAt(const QPoint &pos) const {
             charPos = i;
     if (charPos < 0) return out;
     urldetect::Match m = urldetect::urlAt(text, charPos);
-    if (m.start < 0) return out;
+    if (m.start >= 0) {
+        out.row = cell.y();
+        out.startCol = colOfChar[m.start];
+        out.endCol = m.end < colOfChar.size() ? colOfChar[m.end] : cols_;
+        out.url = m.url;
+        return out;
+    }
+    // Plain-text file path (Windows/UNC/Unix/relative).
+    pathdetect::Match pm = pathdetect::pathAt(text, charPos);
+    if (pm.start < 0) return out;
     out.row = cell.y();
-    out.startCol = colOfChar[m.start];
-    out.endCol = m.end < colOfChar.size() ? colOfChar[m.end] : cols_;
-    out.url = m.url;
+    out.startCol = colOfChar[pm.start];
+    out.endCol = pm.end < colOfChar.size() ? colOfChar[pm.end] : cols_;
+    out.path = pm.path;
     return out;
 }
 
@@ -1764,8 +2000,28 @@ void TerminalWidget::updateHover(const QPoint &pos,
     bool changed = link.row != hoverLink_.row ||
                    link.startCol != hoverLink_.startCol ||
                    link.endCol != hoverLink_.endCol ||
-                   link.url != hoverLink_.url;
+                   link.url != hoverLink_.url ||
+                   link.path != hoverLink_.path;
     hoverLink_ = link;
+    if (changed) {
+        QString tip;
+        if (link.isPath()) {
+            QString local = resolveLocalPath(link.path);
+            if (!local.isEmpty() && QFileInfo::exists(local))
+                tip = QStringLiteral("Ctrl+点击打开 · "
+                                     "Ctrl+Shift+点击在资源管理器中显示\n") +
+                      link.path;
+            else if (localHost_)
+                tip = QStringLiteral("本地不存在，Ctrl+点击复制路径\n") +
+                      link.path;
+            else
+                tip = QStringLiteral("远程路径，Ctrl+点击复制\n") +
+                      link.path;
+        } else if (link.row >= 0) {
+            tip = QStringLiteral("Ctrl+点击打开\n") + link.url;
+        }
+        setToolTip(tip);
+    }
     if (link.row >= 0 && ctrlHeld_)
         setCursor(Qt::PointingHandCursor);
     else if (link.row >= 0)

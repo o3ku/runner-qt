@@ -4828,6 +4828,9 @@ private:
             pane->unread = chat->unread;
             pane->isShell = chat->isShell();
             pane->title = chat->title;
+            pane->term->setPathContext(pane->host == "local", chat->cwd,
+                                       chat->title, chat->runtime,
+                                       chat->isShell());
         }
         if (pane->status == "stopped") {
             pane->attached = false;
@@ -4994,6 +4997,9 @@ private:
         pane->status = chat.status;
         pane->unread = chat.unread;
         pane->isShell = chat.isShell();
+        pane->term->setPathContext(pane->host == "local", chat.cwd,
+                                   chat.title, chat.runtime,
+                                   chat.isShell());
         addTab(pane);
         if (chat.status == "stopped") {
             pane->showPlaceholder("会话已停止，右键标签可恢复。");
@@ -5026,6 +5032,9 @@ private:
         pane->status = chat.status;
         pane->unread = chat.unread;
         pane->isShell = chat.isShell();
+        pane->term->setPathContext(pane->host == "local", chat.cwd,
+                                   chat.title, chat.runtime,
+                                   chat.isShell());
         insertPaneIntoSplit(tab, pane, orientation);
         if (chat.status == "stopped")
             pane->showPlaceholder("会话已停止，右键标签可恢复。");
@@ -5228,6 +5237,9 @@ private:
             pane->status = chat->status;
             pane->unread = chat->unread;
             pane->isShell = chat->isShell();
+            pane->term->setPathContext(pane->host == "local", chat->cwd,
+                                       chat->title, chat->runtime,
+                                       chat->isShell());
             if (chat->status != "stopped" && !pane->attached)
                 attachPane(pane);
             if (chat->status == "stopped") pane->attached = false;

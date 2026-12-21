@@ -9,9 +9,33 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.13.0)
+## Status (prototype 0.14.0)
 
 Working (pending device verification on Windows):
+- File paths + perf (v0.14.0): Ctrl+click a path in terminal
+  output (Windows drive/UNC/Unix/~/relative, `:line:col` suffix
+  stripped, quoted paths may contain spaces; unquoted stop at
+  whitespace) — local-host paths that exist here open, Ctrl+Shift+
+  click reveals in Explorer, right-click offers open/reveal/copy;
+  remote or non-existent paths are copied with a tooltip saying
+  so (never guessed/mapped). Hover shows the action. Pasting
+  files copied in Explorer, or drag-dropping files onto the
+  terminal, inserts shell-quoted paths (PowerShell single-quote /
+  cmd double-quote / POSIX single-quote guessed from session
+  title/runtime/cwd; agent sessions get POSIX-style quoting) via
+  bracketed paste when the program enabled it. Known limit: cmd
+  still expands %VAR% inside double quotes.
+  Perf measured first (tests/perf_bench.cpp, offscreen Linux VM,
+  120x40, pi-like streams): 7 background (hidden-tab) panes fed
+  600 chunks each = 0 paints, ~7 us/chunk (~0.1% of a core at
+  20 chunks/s/pane); 1 MiB burst x7 hidden ~80 ms feed; 512 KiB
+  attach replay ~2.5 ms. The measured problem was the visible
+  pane: full repaint ~7.6 ms (one drawText+QString per cell), so
+  streaming at 20 chunks/s cost ~15% of a core in paint alone.
+  Fixes: text runs batched by style (~2.1-2.5 ms/repaint, ~3x),
+  feed-driven redraw coalesced to ~60 fps (600-chunk burst:
+  600 paints -> 1), hidden panes skip update()/search refresh
+  and repaint on show (VT state always advances).
 - Mission visibility + host palette + session actions (v0.13.0):
   Overview.missions member sessions/shells and pending asks show
   in the + picker (mission header with phase, ask rows opening

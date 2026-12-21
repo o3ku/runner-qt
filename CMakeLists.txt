@@ -165,3 +165,46 @@ add_test(NAME title-tabs-logic COMMAND title-tabs-logic-test)
 add_executable(session-actions-logic-test tests/session_actions_logic_test.cpp)
 target_include_directories(session-actions-logic-test PRIVATE app)
 add_test(NAME session-actions-logic COMMAND session-actions-logic-test)
+
+# Perf harness (batch B item 7): background-pane attach/redraw CPU
+# with pi-like streams. Manual run, prints numbers (not a ctest).
+add_executable(perf-bench tests/perf_bench.cpp app/terminal.cpp)
+target_include_directories(perf-bench PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(perf-bench PRIVATE GHOSTTY_STATIC)
+target_link_libraries(perf-bench PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(perf-bench PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(perf-bench
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(perf-bench
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+
+# Plain-text file-path detection + shell quoting (QtCore only).
+add_executable(path-detect-test tests/path_detect_test.cpp)
+target_include_directories(path-detect-test PRIVATE app)
+target_link_libraries(path-detect-test PRIVATE Qt6::Core)
+add_test(NAME path-detect COMMAND path-detect-test)
+
+# Path click / file paste / drag-drop in the real terminal widget.
+add_executable(terminal-path-test tests/terminal_path_test.cpp
+               app/terminal.cpp)
+target_include_directories(terminal-path-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(terminal-path-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(terminal-path-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(terminal-path-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(terminal-path-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(terminal-path-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME terminal-path COMMAND terminal-path-test)
