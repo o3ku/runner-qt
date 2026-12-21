@@ -6457,7 +6457,7 @@ int main(int argc, char *argv[]) {
             // not answer (still starting, or transport hiccup):
             // retry the wake, then exit either way -- a second
             // window/enrollment is worse than a missed focus.
-            singleInstance.tryWakeExisting(2000);
+            singleInstance.tryWakeExisting(2000, true);
             return 0;
         }
         if (result == SingleInstance::ListenResult::Failed &&

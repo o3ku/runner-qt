@@ -147,7 +147,7 @@ jobs:
           # actually linked into the exe, from the link map.
           if (Test-Path build\runner-qt.map) {
             $plugins = Select-String -Path build\runner-qt.map `
-              -Pattern "\b(q[a-z0-9]+):[a-z0-9_]+\.obj" -AllMatches |
+              -Pattern "\b(q[a-z0-9]+):[a-z0-9_.]+\.obj" -AllMatches |
               ForEach-Object { $_.Matches } |
               ForEach-Object { $_.Groups[1].Value } |
               Sort-Object -Unique

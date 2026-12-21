@@ -61,10 +61,12 @@ public:
 
     // True when a primary instance answered and was asked to
     // wake: the caller should exit without building a window.
-    bool tryWakeExisting(int timeoutMs = 400) {
-        // Retry until the deadline: a simultaneous launch may
-        // have claimed primary (mutex) a moment before its pipe
-        // starts listening.
+    // retry: keep trying until timeoutMs. Only for when a
+    // primary is known to exist (mutex owned) but its pipe may
+    // not be listening yet. The first-launch probe must NOT
+    // retry: no primary is the common case and retrying added
+    // a measured 440 ms to every cold start (CI perf log).
+    bool tryWakeExisting(int timeoutMs = 400, bool retry = false) {
         QElapsedTimer deadline;
         deadline.start();
         for (;;) {
@@ -77,7 +79,8 @@ public:
                 socket.disconnectFromServer();
                 return true;
             }
-            if (deadline.elapsed() >= timeoutMs) return false;
+            if (!retry || deadline.elapsed() >= timeoutMs)
+                return false;
             QThread::msleep(50);
         }
     }
