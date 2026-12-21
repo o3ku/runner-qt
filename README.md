@@ -14,7 +14,7 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.4)
+## Status (prototype 0.16.5)
 
 Working (pending device verification on Windows):
 - Box-drawing fix (v0.16.4): table borders (─│┌┬...) and block
@@ -23,11 +23,10 @@ Working (pending device verification on Windows):
   the cell width and left per-cell gaps (borders looked dashed).
   Light/heavy/double/dashed/diagonal and block/shade/quadrant
   ranges covered; continuity regression-tested offscreen.
-- UPX + bigger icon (v0.16.4): CI packs the exe with UPX -9
-  (pinned UPX 5.3.1, sha256-verified; packed exe smoke-tested in
-  CI; zip sha256 is computed after packing). Note: UPX-packed
-  binaries occasionally trip antivirus heuristics -- that is a
-  known false-positive class, the source and CI are public.
+- UPX removed (v0.16.5): v0.16.4's UPX -9 packed exe passed CI
+  offscreen smoke but failed to start on a real Windows machine
+  (0xc0000142, DLL initialization failed). CI now ships the exe
+  uncompressed. Bigger icon (v0.16.4) kept:
   Taskbar/app icon redrawn bigger: chevrons span ~76% of the
   canvas (was ~45% inside a dark tile that blended into dark
   taskbars), brightest chevron lifted to #f59e0b; titlebar
