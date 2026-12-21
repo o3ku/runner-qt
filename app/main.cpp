@@ -115,6 +115,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "overview_diff.h"
 #include "single_instance.h"
 #include "settings_logic.h"
+#include "tab_prefs_logic.h"
 #include <QThread>
 
 // UI font with a sane fallback chain: the chosen family first
@@ -277,6 +278,7 @@ static QString slugify(const QString &name) {
 // the whole window (opening it again focuses/moves it).
 struct SessionPane : QWidget {
     QString host, session, title, status = "idle";
+    QString labelColor; // colour label hex, empty = none (v0.22.0)
     bool unread = false, isShell = false;
     bool attached = false;  // attach sent to the host
     bool snapshotSeen = false; // snapshot/output actually arrived
@@ -369,6 +371,7 @@ struct TabPage {
     QSplitter *splitter = nullptr;
     QVector<SessionPane *> panes;
     int focused = 0;
+    bool pinned = false; // pinned tabs stay left (v0.22.0)
     Qt::Orientation orientation = Qt::Horizontal;
 };
 
@@ -462,6 +465,8 @@ inline constexpr int kPickerHintRole = Qt::UserRole + 19; // right label
 inline constexpr int kPickerMissionRole = Qt::UserRole + 20;
 inline constexpr int kPickerAskRole = Qt::UserRole + 21; // asker handle
 inline constexpr int kPickerHintColorRole = Qt::UserRole + 22;
+inline constexpr int kPickerPinnedRole = Qt::UserRole + 23;
+inline constexpr int kPickerLabelColorRole = Qt::UserRole + 24;
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -600,6 +605,13 @@ public:
                                .toString()
                                .isEmpty();
             int indent = member ? 16 : 0;
+            // Colour label: flat strip on the row's left edge;
+            // pin: small amber square+stem before the hint.
+            QColor labelColor =
+                idx.data(kPickerLabelColorRole).value<QColor>();
+            if (labelColor.isValid())
+                p->fillRect(QRect(r.left(), r.top(), 3, r.height()),
+                            labelColor);
             QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
             if (!icon.isNull())
                 icon.paint(p, QRect(r.left() + 16 + indent,
@@ -622,6 +634,14 @@ public:
                         p->fontMetrics().elidedText(
                             idx.data(Qt::DisplayRole).toString(),
                             Qt::ElideRight, w));
+            if (idx.data(kPickerPinnedRole).toBool()) {
+                int px = r.right() - hintW - 18;
+                int cy = r.center().y();
+                p->setPen(Qt::NoPen);
+                p->setBrush(QColor(0xd9, 0x77, 0x06));
+                p->drawRect(QRect(px, cy - 5, 8, 6));
+                p->drawRect(QRect(px + 3, cy + 1, 2, 5));
+            }
             if (!hint.isEmpty()) {
                 p->setFont(smallFont);
                 p->setPen(archived ? QColor(0x8a, 0x8d, 0x99)
@@ -791,6 +811,11 @@ public:
 
         resize(1340, 840);
         restoreLayout();
+        tabPrefs_ = QJsonDocument::fromJson(
+                        QSettings().value("tabs/prefs")
+                            .toString()
+                            .toUtf8())
+                        .object();
         buildTitleBar(centerStack_);
         // Restore open tabs/splits; panes attach (or get pruned)
         // when each host's overview arrives. Must run after
@@ -1303,6 +1328,10 @@ private:
     QStackedWidget *centerStack_ = nullptr;
     QTabWidget *tabs_ = nullptr;
     QVector<TabPage *> tabPages_;
+    // Per-session tab prefs (pin + colour label), keyed
+    // "host|session", persisted in QSettings "tabs/prefs" so
+    // they survive tab close and restart (v0.22.0).
+    QJsonObject tabPrefs_;
     QFont termFont_;
     bool autoCopy_ = false;
     bool layoutRestored_ = false; // saveLayout guard during startup
@@ -2441,6 +2470,10 @@ private:
             if (from < 0 || from >= tabPages_.size() || to < 0 ||
                 to >= tabPages_.size() || from == to)
                 return;
+            std::vector<bool> pinned;
+            for (auto *t : tabPages_) pinned.push_back(t->pinned);
+            to = tab_prefs_logic::clampDropIndex(from, to, pinned);
+            if (to == from) return;
             tabPages_.move(from, to);
             QWidget *page = tabs_->widget(from);
             QString text = tabs_->tabText(from);
@@ -3767,6 +3800,9 @@ private:
                                      flashOn_);
             info.active = i == tabs_->currentIndex();
             info.bold = worst->unread || worst->status == "needsYou";
+            info.pinned = tab->pinned;
+            if (!focused->labelColor.isEmpty())
+                info.labelColor = QColor(focused->labelColor);
             QStringList tips;
             for (auto *pane : tab->panes) {
                 QString tip = hostNames_.value(pane->host) + " · " +
@@ -3787,6 +3823,13 @@ private:
                                         tip += "\n待回答：" + ask.prompt;
                     }
                 }
+                if (tab->pinned) tip += "\n已固定";
+                if (!pane->labelColor.isEmpty())
+                    tip += "\n颜色标签：" +
+                           QString::fromUtf8(tab_prefs_logic::colorName(
+                                                 pane->labelColor
+                                                     .toStdString())
+                                                 .c_str());
                 QString route = routeTooltip(
                     hostRoutes_.value(pane->host),
                     hostRouteEndpoints_.value(pane->host));
@@ -4064,6 +4107,13 @@ private:
                 row->setData(chat.session, kPickerSessionRole);
                 row->setData(chat.missionId, kPickerMissionRole);
                 row->setData(open, kPickerOpenRole);
+                row->setData(sessionPinned(chat.host, chat.session),
+                             kPickerPinnedRole);
+                QString labelColor =
+                    sessionLabelColor(chat.host, chat.session);
+                if (!labelColor.isEmpty())
+                    row->setData(QColor(labelColor),
+                                 kPickerLabelColorRole);
                 if (chat.archived)
                     row->setData(QStringLiteral("已归档"),
                                  kPickerHintRole);
@@ -5077,6 +5127,9 @@ private:
                 item.hint = statusLabel(chat.status, chat.unread) +
                             (paneFor(chat.host, chat.session)
                                  ? " · 已打开"
+                                 : "") +
+                            (sessionPinned(chat.host, chat.session)
+                                 ? " · 已固定"
                                  : "");
                 item.icon = QIcon(tintedPixmap(
                     chat.isShell() ? "terminal.svg" : "bot.svg",
@@ -5378,6 +5431,7 @@ private:
     SessionPane *makePane(const QString &host, const QString &session,
                           const QString &title) {
         auto *pane = new SessionPane(host, session, title, this);
+        pane->labelColor = sessionLabelColor(host, session);
         pane->term->setPalette(followHostPalette_
                                    ? hostPalettes_.value(host)
                                    : session_actions_logic::Palette{});
@@ -5759,12 +5813,130 @@ private:
         auto *tab = new TabPage;
         tab->page = new QWidget(tabs_);
         tab->panes.append(pane);
-        tabPages_.append(tab);
+        tab->pinned = sessionPinned(pane->host, pane->session);
+        std::vector<bool> existing;
+        for (auto *t : tabPages_) existing.push_back(t->pinned);
+        int at = tab_prefs_logic::insertIndex(tab->pinned, existing);
+        tabPages_.insert(at, tab);
         rebuildTabPage(tab);
-        tabs_->addTab(tab->page, pane->title);
-        refreshTab(int(tabPages_.size()) - 1);
+        tabs_->insertTab(at, tab->page, pane->title);
+        refreshTab(at);
         centerStack_->setCurrentWidget(tabs_);
         return tab;
+    }
+
+    // ---- tab pin + colour label (v0.22.0) ----
+    static QString prefKey(const QString &host,
+                           const QString &session) {
+        return host + "|" + session;
+    }
+    bool sessionPinned(const QString &host,
+                       const QString &session) const {
+        return tabPrefs_.value(prefKey(host, session))
+            .toObject()["pinned"]
+            .toBool();
+    }
+    QString sessionLabelColor(const QString &host,
+                              const QString &session) const {
+        return QString::fromUtf8(tab_prefs_logic::normalizeColor(
+                                     tabPrefs_
+                                         .value(prefKey(host, session))
+                                         .toObject()["color"]
+                                         .toString()
+                                         .toStdString())
+                                     .c_str());
+    }
+    void saveTabPrefs() {
+        QSettings settings;
+        settings.setValue(
+            "tabs/prefs",
+            QString::fromUtf8(QJsonDocument(tabPrefs_).toJson(
+                QJsonDocument::Compact)));
+        settings.sync();
+    }
+    void updatePref(const QString &host, const QString &session,
+                    const std::function<void(QJsonObject &)> &fn) {
+        QJsonObject pref =
+            tabPrefs_.value(prefKey(host, session)).toObject();
+        fn(pref);
+        if (pref.isEmpty())
+            tabPrefs_.remove(prefKey(host, session));
+        else
+            tabPrefs_[prefKey(host, session)] = pref;
+        saveTabPrefs();
+    }
+    // Restore the pinned-prefix invariant after pin/unpin,
+    // split moves or restore: stable partition, QTabWidget
+    // order rebuilt to match, current tab preserved.
+    void enforcePinOrder() {
+        std::vector<bool> pinned;
+        for (auto *t : tabPages_) pinned.push_back(t->pinned);
+        auto order = tab_prefs_logic::pinOrder(pinned);
+        bool sorted = true;
+        for (int i = 0; i < int(order.size()); ++i)
+            if (order[i] != i) sorted = false;
+        if (sorted) return;
+        TabPage *current = activeTab();
+        QVector<TabPage *> reordered;
+        for (int i : order) reordered.append(tabPages_[i]);
+        tabPages_ = reordered;
+        QSignalBlocker blocker(tabs_);
+        while (tabs_->count() > 0) tabs_->removeTab(0);
+        for (auto *t : tabPages_)
+            tabs_->addTab(t->page,
+                          t->panes.isEmpty() ? QString()
+                                             : t->panes.first()->title);
+        int at = tabPages_.indexOf(current);
+        if (at >= 0) tabs_->setCurrentIndex(at);
+        refreshTitleTabs();
+    }
+    void setSessionPinned(const QString &host,
+                          const QString &session, bool pinned) {
+        SessionPane *pane = paneFor(host, session);
+        TabPage *tab = nullptr;
+        if (pane) {
+            int idx = tabIndexOfPane(pane);
+            if (idx >= 0) tab = tabPages_[idx];
+        }
+        if (tab) {
+            tab->pinned = pinned;
+            for (auto *p : tab->panes)
+                updatePref(p->host, p->session,
+                           [pinned](QJsonObject &pref) {
+                               if (pinned)
+                                   pref["pinned"] = true;
+                               else
+                                   pref.remove("pinned");
+                           });
+        } else {
+            updatePref(host, session, [pinned](QJsonObject &pref) {
+                if (pinned)
+                    pref["pinned"] = true;
+                else
+                    pref.remove("pinned");
+            });
+        }
+        enforcePinOrder();
+        refreshTitleTabs();
+        if (picker_) refreshPicker();
+        saveLayout();
+    }
+    void setSessionLabelColor(const QString &host,
+                              const QString &session,
+                              const QString &hex) {
+        QString color = QString::fromUtf8(
+            tab_prefs_logic::normalizeColor(hex.toStdString()).c_str());
+        updatePref(host, session, [color](QJsonObject &pref) {
+            if (color.isEmpty())
+                pref.remove("color");
+            else
+                pref["color"] = color;
+        });
+        if (SessionPane *pane = paneFor(host, session))
+            pane->labelColor = color;
+        refreshTitleTabs();
+        if (picker_) refreshPicker();
+        saveLayout();
     }
 
     // Make `pane` the focused pane of its tab (activating the tab)
@@ -5922,6 +6094,16 @@ private:
             showToast("已替换未聚焦分屏（原会话仍在运行，可从 + 选择器重开）");
         }
         tab->orientation = orientation;
+        if (sessionPinned(pane->host, pane->session) &&
+            !tab->pinned) {
+            tab->pinned = true;
+            for (auto *p : tab->panes)
+                updatePref(p->host, p->session,
+                           [](QJsonObject &pref) {
+                               pref["pinned"] = true;
+                           });
+            enforcePinOrder();
+        }
         tab->panes.append(pane);
         tab->focused = int(tab->panes.size()) - 1;
         rebuildTabPage(tab);
@@ -6175,10 +6357,12 @@ private:
             for (auto *pane : tab->panes)
                 panes.append(QJsonObject{{"host", pane->host},
                                          {"session", pane->session},
-                                         {"title", pane->title}});
+                                         {"title", pane->title},
+                                         {"color", pane->labelColor}});
             QJsonObject entry{{"vertical",
                                tab->orientation == Qt::Vertical},
                               {"focused", tab->focused},
+                              {"pinned", tab->pinned},
                               {"panes", panes}};
             if (tab->splitter) {
                 QJsonArray sizes;
@@ -6245,12 +6429,28 @@ private:
                 }
             }
             if (!tab) continue;
+            // Layout carries pin/colour as a fallback; prefs
+            // (tabs/prefs) win when present.
+            QJsonArray layoutTabs = root["tabs"].toArray();
+            QJsonObject entry = i < layoutTabs.size()
+                                    ? layoutTabs.at(i).toObject()
+                                    : QJsonObject();
+            if (entry["pinned"].toBool() && !tab->pinned) {
+                tab->pinned = true;
+                for (auto *pane : tab->panes)
+                    if (!sessionPinned(pane->host, pane->session))
+                        updatePref(pane->host, pane->session,
+                                   [](QJsonObject &pref) {
+                                       pref["pinned"] = true;
+                                   });
+            }
             tab->orientation = clean[i].vertical ? Qt::Vertical
                                                  : Qt::Horizontal;
             tab->focused = clean[i].focused;
             rebuildTabPage(tab, wantedSizes.value(i));
         }
         if (tabPages_.isEmpty()) return;
+        enforcePinOrder();
         int active = tabs_logic::clampIndex(root["active"].toInt(),
                                             int(tabPages_.size()));
         TabPage *tab = tabPages_[active];
@@ -6395,6 +6595,38 @@ private:
                 closePicker(false);
                 stopSession(chat);
             });
+        {
+            bool pinned = sessionPinned(chat.host, chat.session);
+            menu.addAction(pinned ? "取消固定标签" : "固定标签",
+                           this, [this, chat, pinned] {
+                               setSessionPinned(chat.host,
+                                                chat.session, !pinned);
+                           });
+            QMenu *colorMenu = menu.addMenu("颜色标签");
+            QString current =
+                sessionLabelColor(chat.host, chat.session);
+            for (const auto &c : tab_prefs_logic::labelColors()) {
+                QString hex = QString::fromUtf8(c.first.c_str());
+                QPixmap swatch(12, 12);
+                swatch.fill(QColor(hex));
+                QAction *act = colorMenu->addAction(
+                    QIcon(swatch), QString::fromUtf8(c.second.c_str()),
+                    this, [this, chat, hex] {
+                        setSessionLabelColor(chat.host, chat.session,
+                                             hex);
+                    });
+                act->setCheckable(true);
+                act->setChecked(current == hex);
+            }
+            colorMenu->addSeparator();
+            QAction *clear = colorMenu->addAction(
+                "清除颜色", this, [this, chat] {
+                    setSessionLabelColor(chat.host, chat.session,
+                                         QString());
+                });
+            clear->setEnabled(!current.isEmpty());
+            menu.addSeparator();
+        }
         if (actions.rename)
             menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
                            [this, chat] {

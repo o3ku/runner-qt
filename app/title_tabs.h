@@ -33,6 +33,7 @@
 #include <functional>
 #include <vector>
 
+#include "tab_prefs_logic.h"
 #include "title_tabs_logic.h"
 
 // Shared vertical inset for titlebar highlight backgrounds
@@ -49,6 +50,8 @@ struct TitleTabInfo {
     QColor color;    // status dot
     bool active = false;
     bool bold = false; // unread / needsYou
+    bool pinned = false;    // pinned tabs stay left (v0.22.0)
+    QColor labelColor;      // colour label, invalid = none
 };
 
 class TitleTabBar : public QWidget {
@@ -216,7 +219,12 @@ protected:
             (event->pos() - pressPos_).manhattanLength() > 6)
             dragging_ = true;
         if (dragging_) {
-            dragTarget_ = dropTarget(event->pos().x() + offset_);
+            // Drag never crosses the pinned/unpinned boundary.
+            std::vector<bool> pinned;
+            for (const auto &t : tabs_) pinned.push_back(t.pinned);
+            dragTarget_ = tab_prefs_logic::clampDropIndex(
+                dragFrom_, dropTarget(event->pos().x() + offset_),
+                pinned);
             update();
         }
     }
@@ -263,7 +271,8 @@ private:
         QFontMetrics fm(f);
         QFont smallFont = font();
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-        int content = 26 + fm.horizontalAdvance(info.title) +
+        int content = 26 + (info.pinned ? 14 : 0) +
+                      fm.horizontalAdvance(info.title) +
                       (info.node.isEmpty()
                            ? 0
                            : QFontMetrics(smallFont).horizontalAdvance(
@@ -334,13 +343,29 @@ private:
                                   -kTitleBarHighlightInset),
                        QColor(0xec, 0xed, 0xf1));
         }
+        // Colour label: flat square strip on the tab's left
+        // edge (no rounded backing), full highlight height.
+        if (info.labelColor.isValid())
+            p.fillRect(QRect(r.left(), r.top() + kTitleBarHighlightInset,
+                             3, r.height() - 2 * kTitleBarHighlightInset),
+                       info.labelColor);
+        const qreal cy = r.top() + r.height() / 2.0;
+        int dotX = r.left() + 11;
+        if (info.pinned) {
+            // Pin marker: flat square head + stem, amber like
+            // the brand mark; drawn, not an emoji/icon font.
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0xd9, 0x77, 0x06));
+            p.drawRect(QRectF(r.left() + 8, cy - 5, 8, 6));
+            p.drawRect(QRectF(r.left() + 11, cy + 1, 2, 5));
+            dotX += 14;
+        }
         // Status dot, geometric centre of the tab height.
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setPen(Qt::NoPen);
         p.setBrush(info.color);
-        const qreal cy = r.top() + r.height() / 2.0;
-        p.drawEllipse(QRectF(r.left() + 11, cy - 4, 8, 8));
-        int x = r.left() + 26;
+        p.drawEllipse(QRectF(dotX, cy - 4, 8, 8));
+        int x = dotX + 15;
         int closeW = 24;
         QFont f = font();
         f.setBold(info.bold || info.active);
@@ -352,7 +377,8 @@ private:
         int nodeW = info.node.isEmpty()
                         ? 0
                         : sfm.horizontalAdvance(info.node) + 6;
-        int titleW = qMax(0, r.width() - 26 - nodeW - closeW - 4);
+        int titleW = qMax(0, r.width() - (x - r.left()) - nodeW -
+                                 closeW - 4);
         p.setPen(info.active || info.bold ? QColor(0x1c, 0x1d, 0x22)
                                           : QColor(0x3c, 0x3e, 0x47));
         // Baseline from ascent/descent (no leading): AlignVCenter

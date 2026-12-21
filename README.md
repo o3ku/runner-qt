@@ -14,9 +14,20 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.21.0)
+## Status (prototype 0.22.0)
 
 Working (pending device verification on Windows):
+- Tab pin + colour labels (v0.22.0): right-click a tab (or a
+  picker session) to pin/unpin it -- pinned tabs stay left
+  (amber pin marker), drag-reorder never crosses the
+  pinned/unpinned boundary, and a newly opened pinned
+  session joins the pinned prefix. Colour labels from the
+  same menu (8 colours + clear) show as a flat square strip
+  on the tab's left edge and in the picker row; the palette
+  marks pinned sessions 已固定. Pin/colour persist per
+  session (host+session, QSettings tabs/prefs) across tab
+  close and restart; ordering/clamping rules are pure logic
+  in app/tab_prefs_logic.h, unit-tested.
 - Settings simplification (v0.21.0): nav 7 -> 5 pages --
   Appearance merged into the top of the Terminal page,
   Agents (detected + custom) and terminal types merged into
@@ -500,7 +511,8 @@ tab/split layout persist across restarts.
 | Ctrl+点击 | 打开终端中的链接 |
 | ↑ / ↓ 或 Ctrl+N / Ctrl+P | 命令面板 / 节点切换 / 会话选择器中移动选择 |
 | Enter / Esc | 命令面板 / 节点切换 / 会话选择器中确认 / 关闭 |
-| 拖动标签 | 重新排序标签；标签横向滚动，+ 固定在设置左侧 |
+| 拖动标签 | 重新排序标签（固定标签保持在左侧，拖动不跨界）；标签横向滚动，+ 固定在设置左侧 |
+| 右键标签 | 固定/取消固定、颜色标签、分屏、关闭等 |
 | 中键点击标签 | 关闭该标签（仅分离） |
 
 `Ctrl+W` / `Ctrl+F` pass through to the VT (VT-first).

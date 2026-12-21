@@ -130,6 +130,11 @@ endif()
 
 enable_testing()
 
+# Tab pin ordering / drag clamping / colour labels (v0.22.0).
+add_executable(tab-prefs-logic-test tests/tab_prefs_logic_test.cpp)
+target_include_directories(tab-prefs-logic-test PRIVATE app)
+add_test(NAME tab-prefs-logic COMMAND tab-prefs-logic-test)
+
 # Settings nav shape (v0.21.0): 5 pages, merged sections.
 add_executable(settings-logic-test tests/settings_logic_test.cpp)
 target_include_directories(settings-logic-test PRIVATE app)

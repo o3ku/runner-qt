@@ -83,6 +83,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tabs-logic-test failed" }
           .\build\settings-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "settings-logic-test failed" }
+          .\build\tab-prefs-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "tab-prefs-logic-test failed" }
           .\build\palette-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "palette-logic-test failed" }
           .\build\update-logic-test.exe
