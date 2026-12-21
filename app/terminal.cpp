@@ -543,6 +543,7 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     // and the pane stayed blank on switch (remote vt-feed path
     // set paintDirty_ via scheduleFeedUpdate, local did not).
     paintDirty_ = true;
+    scrollToBottom();
     update();
     return true;
 }

@@ -57,6 +57,11 @@ public:
     // terminal handle. Returns false on decode failure (caller
     // falls back to VT feed).
     void setGridSize(int cols, int rows);
+    // Recompute cols/rows from the widget's current size (call
+    // before attach so the host snapshot is made for the real
+    // grid, not the 80x24 default of a not-yet-laid-out pane).
+    void syncGrid() { syncGridToWidget(); }
+    void scrollToBottom();
     bool restoreGhosttySnapshot(const QByteArray &data);
     int cols() const { return cols_; }
     int rows() const { return rows_; }
@@ -240,7 +245,6 @@ private:
     void applyTheme();
     void updateCellSize();
     void syncGridToWidget();
-    void scrollToBottom();
     bool viewportPinned() const;
     bool mouseTracking() const;
     bool altScreen() const;

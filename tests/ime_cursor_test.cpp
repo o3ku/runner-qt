@@ -2,6 +2,7 @@
 // the candidate anchor must stay inside the widget even with a
 // wrap-pending / hidden / stale cursor.
 #include <QApplication>
+#include <QKeyEvent>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
@@ -62,6 +63,26 @@ int main(int argc, char **argv) {
     r = query();
     CHECK(r.x() == 9 * term.cellWidthPx());
     CHECK(r.y() == 4 * term.cellHeightPx());
+
+    // Attach regression: many lines, scrolled up, then pin to
+    // bottom (snapshot path) -- cursor anchor at the last row.
+    for (int i = 0; i < 60; ++i)
+        term.feed(QByteArray("line ") + QByteArray::number(i) + "\r\n");
+    term.feed("PS C:\\> ");
+    QApplication::processEvents();
+    QKeyEvent pgup(QEvent::KeyPress, Qt::Key_PageUp, Qt::ShiftModifier);
+    QApplication::sendEvent(&term, &pgup);
+    QApplication::processEvents();
+    term.scrollToBottom();
+    QApplication::processEvents();
+    r = query();
+    CHECK(r.y() >= (term.rows() - 2) * term.cellHeightPx());
+    // Grid resize (host resized echo): cursor stays in bounds.
+    term.setGridSize(40, 10);
+    QApplication::processEvents();
+    r = query();
+    CHECK(r.x() + r.width() <= 40 * term.cellWidthPx());
+    CHECK(r.y() + r.height() <= 10 * term.cellHeightPx());
 
     if (!failures)
         std::printf("ime_cursor_test: all checks passed\n");

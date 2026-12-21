@@ -14,9 +14,15 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.2)
+## Status (prototype 0.16.3)
 
 Working (pending device verification on Windows):
+- Attach size fix (v0.16.3): pwsh prompt/cursor split after
+  connect -- local attach now carries the pane's real grid,
+  resizes sent before the daemon assigns a subscriber are
+  remembered and flushed with the snapshot instead of dropped,
+  snapshot handling syncs the grid, pins to bottom and
+  re-asserts the viewport, and host "resized" events are adopted.
 - IME anchor fix (v0.16.2): candidate window no longer jumps to
   the window's right edge on remote sessions -- cursor position
   refreshes on feed/focus (not only paint), wrap-pending/hidden/

@@ -391,6 +391,14 @@ fn emit_error(tag: &str, message: &str) {
 struct Attach {
     session: String,
     subscriber: u64,
+    /// Desired viewport from Qt. The daemon assigns the
+    /// subscriber id only with the snapshot, so a resize sent
+    /// before that (subscriber 0) can be dropped and the host
+    /// keeps its old size -- snapshot/cursor then map onto the
+    /// wrong grid (pwsh prompt/cursor split after connect).
+    /// Remember it and send RESIZE once the subscriber is known.
+    pending_cols: u64,
+    pending_rows: u64,
     snapshot_meta: Option<Value>,
     snapshot_buf: Vec<u8>,
     output_buf: Vec<u8>,
@@ -491,7 +499,7 @@ impl Session {
         self.maybe_emit_overview();
     }
 
-    fn attach(&mut self, session: &str) {
+    fn attach(&mut self, session: &str, cols: u64, rows: u64) {
         if self.attach_by_session.contains_key(session) {
             // Re-attach: drop the old subscription first.
             self.detach(session);
@@ -504,6 +512,8 @@ impl Session {
         self.attaches.insert(id, Attach {
             session: session.to_string(),
             subscriber: 0,
+            pending_cols: cols,
+            pending_rows: rows,
             snapshot_meta: None,
             snapshot_buf: Vec::new(),
             output_buf: Vec::new(),
@@ -512,6 +522,19 @@ impl Session {
         if self.send(&frame).is_err() {
             self.attaches.remove(&id);
             self.attach_by_session.remove(session);
+        }
+    }
+
+    fn send_resize(&self, session: &str, subscriber: u64,
+                   cols: u64, rows: u64) {
+        if subscriber == 0 { return; }
+        if let Ok(mut payload) = session_payload(session) {
+            payload.extend_from_slice(&subscriber.to_le_bytes());
+            payload.extend_from_slice(&(cols as u16).to_le_bytes());
+            payload.extend_from_slice(&(rows as u16).to_le_bytes());
+            payload.extend_from_slice(&9u16.to_le_bytes()); // cell w
+            payload.extend_from_slice(&18u16.to_le_bytes()); // cell h
+            let _ = self.send(&Frame { kind: RESIZE, payload });
         }
     }
 
@@ -698,8 +721,15 @@ impl Session {
                 let unfinished = bin.u64()?;
                 let preceding = char::from_u32(bin.u32()?)
                     .map(|c| c.to_string()).unwrap_or_default();
+                let mut flush = None;
                 if let Some(attach) = self.attaches.get_mut(&id) {
                     attach.subscriber = subscriber;
+                    if (attach.pending_cols, attach.pending_rows)
+                        != (cols as u64, rows as u64) {
+                        flush = Some((attach.session.clone(),
+                                      attach.pending_cols,
+                                      attach.pending_rows));
+                    }
                     attach.snapshot_buf.clear();
                     attach.snapshot_meta = Some(json!({
                         "session": attach.session.clone(),
@@ -708,6 +738,9 @@ impl Session {
                         "unfinishedLen": unfinished,
                         "precedingChar": preceding,
                     }));
+                }
+                if let Some((session, c, r)) = flush {
+                    self.send_resize(&session, subscriber, c, r);
                 }
             }
             SNAPSHOT_DATA => {
@@ -758,7 +791,10 @@ impl Session {
                 let id = bin.u64()?;
                 if let Some(attach) = self.attaches.get(&id) {
                     let session = attach.session.clone();
-                    self.attach(&session);
+                    let (c, r) = self.attaches.get(&id)
+                        .map(|a| (a.pending_cols, a.pending_rows))
+                        .unwrap_or((80, 24));
+                    self.attach(&session, c, r);
                 }
             }
             TERMINAL_CLOSED => {
@@ -794,7 +830,7 @@ impl Session {
         let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
         match cmd["cmd"].as_str().unwrap_or("") {
             "openSession" => {
-                self.attach(session);
+                self.attach(session, cols, rows);
                 let _ = self.request("mark_direct_sessions_viewed",
                     json!({"session_ids":[session]}), "");
             }
@@ -814,16 +850,17 @@ impl Session {
             }
             "resize" | "takeControl" => {
                 if let Some(id) = self.attach_by_session.get(session).copied() {
-                    let subscriber = self.attaches.get(&id)
-                        .map(|a| a.subscriber).unwrap_or(0);
-                    if let Ok(mut payload) = session_payload(session) {
-                        payload.extend_from_slice(&subscriber.to_le_bytes());
-                        payload.extend_from_slice(&(cols as u16).to_le_bytes());
-                        payload.extend_from_slice(&(rows as u16).to_le_bytes());
-                        payload.extend_from_slice(&9u16.to_le_bytes()); // cell w
-                        payload.extend_from_slice(&18u16.to_le_bytes()); // cell h
-                        let _ = self.send(&Frame { kind: RESIZE, payload });
-                    }
+                    let subscriber = match self.attaches.get_mut(&id) {
+                        Some(a) => {
+                            a.pending_cols = cols;
+                            a.pending_rows = rows;
+                            a.subscriber
+                        }
+                        None => 0,
+                    };
+                    // subscriber 0 = snapshot not arrived yet;
+                    // the pending size flushes with the snapshot.
+                    self.send_resize(session, subscriber, cols, rows);
                 }
             }
             "createChat" => {

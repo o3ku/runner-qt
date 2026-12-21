@@ -1023,10 +1023,12 @@ public:
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 QByteArray data = QByteArray::fromBase64(ev["data"].toString().toLatin1());
                 int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
+                pane->term->syncGrid();
                 if (ev["format"].toString() == "ghostty" &&
                     !ev["unavailable"].toBool() &&
                     pane->term->restoreGhosttySnapshot(data)) {
                     pane->attached = true;
+                    resendViewport(pane);
                     if (pane == focusedPane() && isVisible() && isActiveWindow())
                         pane->term->setFocus();
                     maybeSendPendingShellCommand(pane);
@@ -1036,13 +1038,21 @@ public:
                 pane->term->feed(data.left(data.size() - unfinished));
                 pane->term->setPrecedingChar(ev["precedingChar"].toString());
                 if (unfinished > 0) pane->term->feed(data.right(unfinished));
+                pane->term->scrollToBottom();
                 pane->attached = true;
+                resendViewport(pane);
                 // Only the focused pane grabs keyboard focus; a
                 // background tab attaching must not steal typing.
                 if (pane == focusedPane() && isVisible() && isActiveWindow())
                     pane->term->setFocus();
                 maybeSendPendingShellCommand(pane);
             }
+        } else if (type == "resized") {
+            // Host accepted a (possibly other-controller) size:
+            // adopt it so cursor/content mapping stays true.
+            if (SessionPane *pane = paneFor(host, ev["session"].toString()))
+                pane->term->setGridSize(ev["cols"].toInt(),
+                                        ev["rows"].toInt());
         } else if (type == "output") {
             if (SessionPane *pane = paneFor(host, ev["session"].toString()))
                 pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
@@ -5150,6 +5160,19 @@ private:
         return pane;
     }
 
+    // After a snapshot, re-assert our viewport: the snapshot may
+    // have been made for another size (official app, pre-layout
+    // default) and the host only redraws pwsh/PSReadLine prompts
+    // on a resize it actually receives.
+    void resendViewport(SessionPane *pane) {
+        if (tabIndexOfPane(pane) != tabs_->currentIndex()) return;
+        pane->term->syncGrid();
+        sendCommand({{"cmd", "resize"}, {"host", pane->host},
+                     {"session", pane->session},
+                     {"cols", pane->term->cols()},
+                     {"rows", pane->term->rows()}});
+    }
+
     void attachPane(SessionPane *pane) {
         const ChatInfo *chat = findChat(pane->host, pane->session);
         if (chat) {
@@ -5165,6 +5188,10 @@ private:
             pane->attached = false;
             return;
         }
+        // Grid must match the laid-out widget before attach:
+        // a snapshot made for the 80x24 default, then resized,
+        // leaves pwsh prompts/cursor split across grids.
+        pane->term->syncGrid();
         // Even if the host channel is not up yet, the hostState
         // "connected" handler re-attaches; send now for the common
         // already-connected case.
