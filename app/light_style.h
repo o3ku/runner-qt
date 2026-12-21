@@ -63,16 +63,21 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: #ffffff; border: 1p
               border-radius: 0; padding: 3px 6px; color: #1c1d22;
               min-height: 20px; max-height: 20px; }
 QSpinBox, QDoubleSpinBox, QComboBox { padding-right: 26px; }
+/* Button strip lives INSIDE the 1px frame: subcontrol-origin
+   padding (not border) + explicit heights. With origin:border
+   and no height, the Windows native style sized the strip past
+   the frame and painted over the right border (boss screenshot
+   v0.16.10); Fusion + these explicit rects keep it inset. */
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
 QComboBox::drop-down {
-              subcontrol-origin: border; width: 20px; border: none;
+              subcontrol-origin: padding; width: 19px; border: none;
               border-left: 1px solid #e6e8ee; background: #f8f8fa; }
 QSpinBox::up-button, QDoubleSpinBox::up-button {
-              subcontrol-position: top right; }
+              subcontrol-position: top right; height: 13px; }
 QSpinBox::down-button, QDoubleSpinBox::down-button {
-              subcontrol-position: bottom right; }
-QComboBox::drop-down { subcontrol-position: top right; }
+              subcontrol-position: bottom right; height: 13px; }
+QComboBox::drop-down { subcontrol-position: top right; height: 26px; }
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover,
 QComboBox::drop-down:hover { background: #ecedf1; }
@@ -81,11 +86,11 @@ QDoubleSpinBox::up-button:pressed,
 QDoubleSpinBox::down-button:pressed { background: #d6d9e0; }
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
               image: url(:/icons/chevron-up.svg);
-              width: 10px; height: 10px; }
+              width: 8px; height: 8px; }
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow,
 QComboBox::down-arrow {
               image: url(:/icons/chevron-down.svg);
-              width: 10px; height: 10px; }
+              width: 8px; height: 8px; }
 QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
 QDialog { background: #f8f8fa; }

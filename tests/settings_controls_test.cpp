@@ -10,8 +10,11 @@
 #include <QLineEdit>
 #include <QSpinBox>
 #include <QStyle>
+#include <QStyleFactory>
 #include <QStyleOptionComboBox>
 #include <QStyleOptionSpinBox>
+#include <QPixmap>
+#include <QColor>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
@@ -30,6 +33,8 @@ static int failures = 0;
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    if (QStyle *fusion = QStyleFactory::create("Fusion"))
+        app.setStyle(fusion);
     QFont font;
     font.setFamilies({"Microsoft YaHei", "Noto Sans CJK SC",
                       "DejaVu Sans"});
@@ -82,11 +87,21 @@ int main(int argc, char **argv) {
         QStyle::CC_SpinBox, &so, QStyle::SC_SpinBoxDown, size);
     CHECK(arrow.width() == up.width());
     CHECK(up.width() == down.width());
-    // Button strip stays inside the control (not taller than it),
-    // and the two spin halves exactly tile the height.
-    CHECK(arrow.height() == cur->height());
-    CHECK(up.y() == 0 && down.y() + down.height() == size->height());
-    CHECK(up.height() + down.height() == size->height());
+    // Button strip stays INSIDE the 1px frame on every side: it
+    // must not paint over the right/top/bottom border (boss
+    // screenshot v0.16.10), and spin halves tile the inner height.
+    CHECK(arrow.y() == 1 && arrow.height() == cur->height() - 2);
+    CHECK(arrow.x() + arrow.width() == cur->width() - 1);
+    CHECK(up.y() == 1 && down.y() + down.height() == size->height() - 1);
+    CHECK(up.x() + up.width() == size->width() - 1);
+    CHECK(down.x() + down.width() == size->width() - 1);
+    CHECK(up.height() + down.height() == size->height() - 2);
+    // Rendered pixels: right border column is frame colour, not
+    // button-strip background, at mid height.
+    QPixmap shot = cur->grab();
+    QColor edge = shot.toImage().pixelColor(cur->width() - 1,
+                                            cur->height() / 2);
+    CHECK(edge == QColor("#c6c9d1"));
     std::printf("height=%d buttonW=%d\n", cur->height(), arrow.width());
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;

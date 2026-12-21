@@ -63,6 +63,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStyleFactory>
 #include <QStandardPaths>
 #include <QScrollBar>
 #include <QStackedWidget>
@@ -5858,6 +5859,12 @@ static void eventCallback(const char *json, void *ctx) {
 
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
+    // Fusion base: the Windows native style ignores QSS subcontrol
+    // heights and paints combo/spin button strips over the frame
+    // border; Fusion honours the explicit inset geometry in
+    // kLightStyle identically on every platform.
+    if (QStyle *fusion = QStyleFactory::create("Fusion"))
+        app.setStyle(fusion);
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
     app.setWindowIcon(runnerIcon("app-icon.png"));

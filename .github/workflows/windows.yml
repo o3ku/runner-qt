@@ -100,6 +100,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ime-cursor-test failed" }
           .\build\box-drawing-test.exe
           if ($LASTEXITCODE -ne 0) { throw "box-drawing-test failed" }
+          .\build\settings-controls-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "settings-controls-test failed" }
+          .\build\cursor-blink-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "cursor-blink-test failed" }
           # Bounded: a hang here must fail fast with the step log,
           # not eat the whole job timeout.
           $proc = Start-Process .\build\terminal-image-test.exe -NoNewWindow -PassThru `

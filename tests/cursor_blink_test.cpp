@@ -55,6 +55,18 @@ int main(int argc, char **argv) {
     QColor offPhase = cursorCell();
     CHECK(onPhase != offPhase);
 
+    // Blink ON but keyboard focus elsewhere in the window (real
+    // app: titlebar/MainWindow holds it): must still blink.
+    term.clearFocus();
+    QApplication::processEvents();
+    pump(50);
+    QColor unfocusedOn = cursorCell();
+    pump(600);
+    QColor unfocusedOff = cursorCell();
+    CHECK(unfocusedOn != unfocusedOff);
+    term.setFocus();
+    QApplication::processEvents();
+
     // Blink OFF, program asked blinking block (CSI 1 q): steady.
     settings.cursorBlink = false;
     term.applySettings(settings);

@@ -197,7 +197,12 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     blinkTimer_->setInterval(530);
     connect(blinkTimer_, &QTimer::timeout, this, [this] {
         blinkPhase_ = !blinkPhase_;
-        if (isVisible() && hasFocus()) update();
+        // Not hasFocus(): in the real window keyboard focus often
+        // sits on the titlebar/MainWindow while this pane is the
+        // active one, which silently froze the blink (boss report
+        // v0.16.10, after the DECSCUSR fix). Visible + enabled is
+        // enough; paint decides cursor visibility.
+        if (isVisible() && settings_.cursorBlink) update();
     });
     blinkTimer_->start();
     feedUpdateTimer_ = new QTimer(this);
@@ -333,6 +338,7 @@ void TerminalWidget::applyTerminalOptions() {
 void TerminalWidget::applySettings(const Settings &settings) {
     settings_ = settings;
     blinkPhase_ = true; // cursor visible immediately after toggle
+    if (blinkTimer_) blinkTimer_->start(); // phase from toggle
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings.copyOnSelect;
     applyTerminalOptions();
@@ -1420,7 +1426,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // program win made the Settings toggle appear dead. Style
     // still follows the program; blink does not.
     const bool effectiveBlink = settings_.cursorBlink;
-    if (cursor.visible && cursor.viewport_has_value && hasFocus() &&
+    if (cursor.visible && cursor.viewport_has_value &&
+        (hasFocus() || isActiveWindow()) &&
         !(effectiveBlink && !blinkPhase_)) {
         int cx = cursor.viewport_x, cy = cursor.viewport_y;
         QRect cellRect(cx * cellW_, cy * cellH_, cellW_, cellH_);
