@@ -66,6 +66,7 @@ int main(int argc, char **argv) {
     CHECK(guessShell("PowerShell", "shell", true, "C:\\work") ==
           Shell::PowerShell);
     CHECK(guessShell("cmd", "shell", true, "") == Shell::Cmd);
+    CHECK(guessShell("cmd (custom)", "shell", true, "C:\\x") == Shell::Cmd);
     CHECK(guessShell("bash", "shell", true, "/home/u") == Shell::Posix);
     CHECK(guessShell("pi", "pi", false, "C:\\work") == Shell::Unknown);
     CHECK(guessShell("shell", "shell", true, "C:\\work") ==

@@ -355,7 +355,13 @@ void TerminalWidget::insertFilePaths(const QStringList &paths) {
     if (paths.isEmpty()) return;
     // Quoted per session shell (PowerShell/cmd/POSIX/agent), one
     // trailing space so the next typed word does not glue on.
-    sendPasteText(pathdetect::quotePaths(paths, shell_) + ' ', false);
+    // Windows shells get native separators (Qt URLs use '/').
+    QStringList adjusted = paths;
+    if (shell_ == pathdetect::Shell::PowerShell ||
+        shell_ == pathdetect::Shell::Cmd)
+        for (QString &path : adjusted)
+            path = QDir::toNativeSeparators(path);
+    sendPasteText(pathdetect::quotePaths(adjusted, shell_) + ' ', false);
 }
 
 void TerminalWidget::dragEnterEvent(QDragEnterEvent *event) {

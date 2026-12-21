@@ -10,6 +10,7 @@
 // contain spaces; unquoted paths stop at whitespace (a space in an
 // unquoted path is genuinely ambiguous). URLs are url_detect.h's
 // job and win in the widget when both match.
+#include <QRegularExpression>
 #include <QString>
 #include <QVector>
 
@@ -73,7 +74,7 @@ inline QString stripLineSuffix(const QString &s, int *suffixLen) {
         int j = i;
         while (j > 0 && s[j - 1].isDigit()) --j;
         if (j == i || j == 0 || s[j - 1] != ':') break;
-        if (j - 1 == 1 && s.size() > 2 && isSep(s[2])) break; // C:\
+        if (j - 1 == 1 && s.size() > 2 && isSep(s[2])) break; // drive colon
         *suffixLen = s.size() - (j - 1);
         i = j - 1;
     }
@@ -312,8 +313,10 @@ inline Shell guessShell(const QString &title, const QString &runtime,
     if (hay.contains(QStringLiteral("powershell")) ||
         hay.contains(QStringLiteral("pwsh")))
         return Shell::PowerShell;
+    QStringList words = hay.split(QRegularExpression(
+        QStringLiteral("[^a-z0-9]+")), Qt::SkipEmptyParts);
     if (hay.contains(QStringLiteral("cmd.exe")) ||
-        title.trimmed().toLower() == QStringLiteral("cmd") ||
+        words.contains(QStringLiteral("cmd")) ||
         hay.contains(QStringLiteral("command prompt")))
         return Shell::Cmd;
     if (hay.contains(QStringLiteral("bash")) ||
