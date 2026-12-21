@@ -1,33 +1,31 @@
 #!/usr/bin/env python3
 """Regenerate app/icons/app-icon.png + app-icon.ico.
 
-Boss feedback (v0.16.4): taskbar logo looked small -- the dark rounded
-tile filled the canvas but the amber chevrons occupied only the middle
-~45%, and on a dark taskbar the tile blends in, leaving a tiny mark.
-Fix: chevrons span ~76% of the width / ~52% of the height, tile radius
-shrunk so more of the canvas is artwork, brightest chevron lifted to
-#f59e0b (brand amber C, hue 36) for dark-taskbar contrast.
+Boss feedback (v0.16.4): taskbar logo looked small -- chevrons now span
+~76% of the width / ~52% of the height. Boss ruling (v0.16.10, mockup
+variant B): drop the dark tile, transparent background, same size;
+chevrons solid gradient deep amber -> #f59e0b (brand amber C, hue 36)
+instead of alpha steps, which washed out on light backgrounds.
 """
 from PIL import Image, ImageDraw
 
 S = 1024  # supersample, downscale for antialiasing
-BG = (23, 18, 13, 255)        # near-black warm tile
-AMBER = (245, 158, 11)        # #f59e0b
+CHEVRONS = [(180, 83, 9),     # #b45309 deep amber
+            (217, 119, 6),    # #d97706
+            (245, 158, 11)]   # #f59e0b brightest
 
 
 def draw(size=S):
     im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle([0, 0, size - 1, size - 1],
-                        radius=int(size * 0.12), fill=BG)
     # Three chevrons: x span 12%..88%, y span 24%..76%.
     stroke = int(size * 0.115)
     top, mid, bot = size * 0.24, size * 0.50, size * 0.76
     # Each chevron: left x, tip x. Width per chevron 30%, step 23%.
-    for i, alpha in enumerate((90, 165, 255)):
+    for i, rgb in enumerate(CHEVRONS):
         x0 = size * (0.12 + 0.23 * i)
         xt = x0 + size * 0.30
-        col = AMBER + (alpha,)
+        col = rgb + (255,)
         d.line([(x0, top), (xt, mid), (x0, bot)], fill=col,
                width=stroke, joint="curve")
         for cx, cy in ((x0, top), (xt, mid), (x0, bot)):
