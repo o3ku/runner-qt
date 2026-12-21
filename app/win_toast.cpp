@@ -44,9 +44,9 @@ bool win_toast::show(const QString &, const QString &, const QString &,
 #include <vector>
 
 // combase / shell32 entry points not in the default import set we
-// link; declared here, linked via CMake (combase is in windowsapp
-// on newer SDKs, combase.lib on older -- CMake links both names
-// through the SDK's combase.lib which always exists).
+// link; declared here, linked via CMake (runtimeobject.lib;
+// there is no combase.lib in the SDK)
+
 extern "C" {
 HRESULT WINAPI WindowsCreateString(const WCHAR *, UINT32, void **);
 HRESULT WINAPI WindowsDeleteString(void *);

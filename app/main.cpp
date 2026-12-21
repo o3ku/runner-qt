@@ -2554,7 +2554,7 @@ private:
     void openSettings(int page = 0) {
         if (picker_) closePicker(false);
         frameless::Dialog dialog(this, "设置");
-        dialog.resize(760, 520);
+        dialog.resize(820, 600);
         auto *body = new QWidget(&dialog);
         auto *layout = new QHBoxLayout(body);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -2892,9 +2892,14 @@ private:
             detected->setHorizontalHeaderLabels(
                 {"Agent", "状态", "路径", "启用"});
             detected->horizontalHeader()->setSectionResizeMode(
-                QHeaderView::Stretch);
+                0, QHeaderView::ResizeToContents);
+            detected->horizontalHeader()->setSectionResizeMode(
+                1, QHeaderView::ResizeToContents);
+            detected->horizontalHeader()->setSectionResizeMode(
+                2, QHeaderView::Stretch);
             detected->horizontalHeader()->setSectionResizeMode(
                 3, QHeaderView::ResizeToContents);
+            detected->setMinimumHeight(180);
             detected->verticalHeader()->hide();
             detected->verticalHeader()->setDefaultSectionSize(28);
             detected->setEditTriggers(QAbstractItemView::NoEditTriggers);

@@ -51,7 +51,7 @@ if(WIN32)
     # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
                           kernel32 dwmapi comctl32 shell32 ole32 uuid
-                          propsys combase)
+                          propsys runtimeobject)
     # (compiler_rt.obj is stripped from ghostty-vt-static.lib by
     # scripts/build-ghostty-vt.ps1: its weak helpers conflict with
     # Rust's compiler_builtins at MSVC link time, LNK1227.)
@@ -221,6 +221,6 @@ add_executable(win-toast-test tests/win_toast_test.cpp app/win_toast.cpp)
 target_include_directories(win-toast-test PRIVATE app)
 target_link_libraries(win-toast-test PRIVATE Qt6::Core)
 if(WIN32)
-    target_link_libraries(win-toast-test PRIVATE shell32 ole32 uuid propsys combase)
+    target_link_libraries(win-toast-test PRIVATE shell32 ole32 uuid propsys runtimeobject)
 endif()
 add_test(NAME win-toast COMMAND win-toast-test)
