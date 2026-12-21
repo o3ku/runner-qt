@@ -38,7 +38,7 @@ if(NOT EXISTS "${RQ_GHOSTTY_VT_LIB}")
         "scripts/build-ghostty-vt.sh (Linux, needs zig 0.17.0).")
 endif()
 
-add_executable(runner-qt app/main.cpp app/terminal.cpp app/win_toast.cpp app/session_info.h app/title_tabs.h app/icons.qrc)
+add_executable(runner-qt app/main.cpp app/terminal.cpp app/win_toast.cpp app/session_info.h app/title_tabs.h app/single_instance.h app/overview_diff.h app/icons.qrc)
 target_include_directories(runner-qt PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
@@ -452,7 +452,7 @@ endif()
 add_test(NAME overview-diff COMMAND overview-diff-test)
 
 # Single-instance wake (v0.20.0): QLocalServer/QLocalSocket only.
-add_executable(single-instance-test tests/single_instance_test.cpp)
+add_executable(single-instance-test tests/single_instance_test.cpp app/single_instance.h)
 target_include_directories(single-instance-test PRIVATE app)
 target_link_libraries(single-instance-test PRIVATE Qt6::Core Qt6::Network)
 add_test(NAME single-instance COMMAND single-instance-test)
