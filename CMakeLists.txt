@@ -224,3 +224,27 @@ if(WIN32)
     target_link_libraries(win-toast-test PRIVATE shell32 ole32 uuid propsys runtimeobject)
 endif()
 add_test(NAME win-toast COMMAND win-toast-test)
+
+# Double-click word delimiters: pure logic + real-widget selection.
+add_executable(word-delimiters-test tests/word_delimiters_test.cpp)
+target_include_directories(word-delimiters-test PRIVATE app)
+target_link_libraries(word-delimiters-test PRIVATE Qt6::Core)
+add_test(NAME word-delimiters COMMAND word-delimiters-test)
+
+add_executable(terminal-word-test tests/terminal_word_test.cpp
+               app/terminal.cpp)
+target_include_directories(terminal-word-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(terminal-word-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(terminal-word-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(terminal-word-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(terminal-word-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(terminal-word-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME terminal-word COMMAND terminal-word-test)

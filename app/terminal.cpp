@@ -182,6 +182,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
     settings_ = loadSettings();
+    wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings_.copyOnSelect;
     updateCellSize();
     createTerminal();
@@ -235,6 +236,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
             tick, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT, &vp);
         ghostty_selection_gesture_event_set(
             tick, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo);
+        setGestureWordBoundaries(tick);
         GhosttySelection sel{};
         if (ghostty_selection_gesture_event(gesture_, term_, tick, &sel) ==
             GHOSTTY_SUCCESS)
@@ -305,6 +307,9 @@ TerminalWidget::Settings TerminalWidget::loadSettings() {
     out.copyOnSelect = s.value("terminal/autoCopy", false).toBool();
     out.pasteConfirm = s.value("terminal/pasteConfirm", true).toBool();
     out.middleClickPaste = s.value("terminal/middleClickPaste", true).toBool();
+    out.wordDelimiters = s.value("terminal/wordDelimiters",
+                                 worddelimiters::defaultDelimiters())
+                             .toString();
     return out;
 }
 
@@ -326,6 +331,7 @@ void TerminalWidget::applyTerminalOptions() {
 
 void TerminalWidget::applySettings(const Settings &settings) {
     settings_ = settings;
+    wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings.copyOnSelect;
     applyTerminalOptions();
     updateCellSize();
@@ -1580,6 +1586,15 @@ static int toGhosttyButton(Qt::MouseButton button) {
     }
 }
 
+void TerminalWidget::setGestureWordBoundaries(void *event) const {
+    if (wordBoundary_.isEmpty()) return; // library defaults
+    GhosttyCodepoints cps{wordBoundary_.constData(),
+                          size_t(wordBoundary_.size())};
+    ghostty_selection_gesture_event_set(
+        static_cast<GhosttySelectionGestureEvent>(event),
+        GHOSTTY_SELECTION_GESTURE_EVENT_OPT_WORD_BOUNDARY_CODEPOINTS, &cps);
+}
+
 void TerminalWidget::gesturePress(const QPoint &pos) {
     GhosttyGridRef ref{};
     if (!gridRefAt(pos, &ref)) return;
@@ -1605,6 +1620,7 @@ void TerminalWidget::gesturePress(const QPoint &pos) {
     ghostty_selection_gesture_event_set(
         ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
         &repeatIntervalNs);
+    setGestureWordBoundaries(ev);
     GhosttySelection sel{};
     if (ghostty_selection_gesture_event(gesture_, term_, ev, &sel) ==
         GHOSTTY_SUCCESS)
@@ -1630,6 +1646,7 @@ void TerminalWidget::gestureDrag(const QPoint &pos) {
         ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &p);
     ghostty_selection_gesture_event_set(
         ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo);
+    setGestureWordBoundaries(ev);
     GhosttySelection sel{};
     if (ghostty_selection_gesture_event(gesture_, term_, ev, &sel) ==
         GHOSTTY_SUCCESS)

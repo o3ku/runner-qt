@@ -12,6 +12,7 @@
 #include "inline_image.h"
 #include "path_detect.h"
 #include "session_actions_logic.h"
+#include "word_delimiters.h"
 
 class QLineEdit;
 class QLabel;
@@ -80,6 +81,9 @@ public:
         bool copyOnSelect = false;
         bool pasteConfirm = true;
         bool middleClickPaste = true;
+        // Double-click word delimiters (libghostty-vt boundary
+        // codepoints); empty = library defaults.
+        QString wordDelimiters = worddelimiters::defaultDelimiters();
     };
     static Settings loadSettings();
     void applySettings(const Settings &settings);
@@ -160,6 +164,7 @@ private:
     QString preedit_;
     bool autoCopy_ = false;
     Settings settings_;
+    QVector<uint32_t> wordBoundary_; // cached delimiter scalars
     bool programCursor_ = false; // DECSCUSR seen since last reset
     bool blinkPhase_ = true;
     QTimer *blinkTimer_ = nullptr;
@@ -247,6 +252,7 @@ private:
     void sendFocus(bool gained);
 
     // Selection / clipboard / paste.
+    void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);
     void gestureDrag(const QPoint &pos);
     void gestureRelease(const QPoint &pos);

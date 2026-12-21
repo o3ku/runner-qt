@@ -14,9 +14,14 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.16.0)
+## Status (prototype 0.16.1)
 
 Working (pending device verification on Windows):
+- Word delimiters (v0.16.1): Settings -> 终端 -> 双击选词分词符
+  (Windows Terminal wordDelimiters style), defaulting to
+  space ,(){}[]'"，。"";：；【】｛｝（）; wired to libghostty-vt's
+  native selection-gesture boundary codepoints, reset button,
+  empty = library defaults. Triple-click line selection unchanged.
 - Palette speed + hierarchy (v0.16.0): Ctrl+Shift+P shows
   instantly (items built after show; agent discovery cached
   60 s instead of a full PATH scan per host; tinted icons

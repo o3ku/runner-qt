@@ -2662,6 +2662,28 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("铃声（BEL）", bell);
+        auto *delimRow = new QWidget(termPage);
+        auto *delimLayout = new QHBoxLayout(delimRow);
+        delimLayout->setContentsMargins(0, 0, 0, 0);
+        auto *delimiters = new QLineEdit(termPage);
+        delimiters->setFixedWidth(240);
+        delimiters->setText(termSettings_.wordDelimiters);
+        auto *delimReset = new QPushButton("恢复默认", termPage);
+        delimLayout->addWidget(delimiters);
+        delimLayout->addWidget(delimReset);
+        delimLayout->addStretch();
+        connect(delimiters, &QLineEdit::textChanged, this,
+                [this, saveSetting](const QString &v) {
+                    termSettings_.wordDelimiters = v;
+                    saveSetting("terminal/wordDelimiters", v);
+                    applyTerminalSettings();
+                });
+        connect(delimReset, &QPushButton::clicked, delimiters,
+                [delimiters] {
+                    delimiters->setText(
+                        worddelimiters::defaultDelimiters());
+                });
+        tForm->addRow("双击选词分词符", delimRow);
         auto addTermCheck = [this, tForm, termPage, saveSetting](
                                 const QString &label, bool checked,
                                 const QString &key,
