@@ -1308,16 +1308,35 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                      !qFuzzyCompare(frameCache_.devicePixelRatio(), dpr) ||
                      !images.isEmpty() || lastPaintHadImages_ ||
                      !lastColorsValid_ || colorsHash != lastColorsHash_;
+    // Band = dirty +-1 (bg-filled and redrawn); collect =
+    // dirty +-2. Glyph/underline ink can overflow one row up
+    // or down (Windows metrics put the underline on the next
+    // row's first pixel): the band's bg fill erases overflow
+    // from the rows just outside the band, so those rows are
+    // collected too and their ink is redrawn clipped to the
+    // band, and band ink may overflow one row out. Without
+    // this, partial != full by single pixels at band edges.
     QVector<bool> rowsToPaint(rows_, fullPaint);
+    QVector<bool> rowsToCollect(rows_, fullPaint);
     if (!fullPaint && pendingDirtyRows_.size() == rows_) {
         for (int y = 0; y < rows_; ++y) {
             if (!pendingDirtyRows_[y]) continue;
-            for (int dy = -1; dy <= 1; ++dy) {
+            for (int dy = -2; dy <= 2; ++dy) {
                 int ry = y + dy;
-                if (ry >= 0 && ry < rows_) rowsToPaint[ry] = true;
+                if (ry < 0 || ry >= rows_) continue;
+                rowsToCollect[ry] = true;
+                if (dy >= -1 && dy <= 1) rowsToPaint[ry] = true;
             }
         }
     }
+    auto bandRegion = [&](const QVector<bool> &rows) {
+        QRegion region;
+        for (int y = 0; y < rows_; ++y)
+            if (rows[y])
+                region += QRect(0, y * cellH_, cols_ * cellW_,
+                                cellH_);
+        return region;
+    };
     int rowsPainted = 0;
     for (bool on : rowsToPaint) rowsPainted += on ? 1 : 0;
     if (frameCache_.size() != cacheSize ||
@@ -1349,15 +1368,15 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // ~7.6 ms at 120x40 with one drawText + QString per cell).
     // Contiguous same-style narrow cells merge into one text run;
     // backgrounds and underline/strike segments stay per-cell.
-    struct BgFill { QRect rect; QColor bg; };
+    struct BgFill { QRect rect; QColor bg; int row = 0; };
     struct TextRun {
         int x = 0, y = 0, endCol = 0; // endCol exclusive, for merging
         int fontKind = 0; // 0 normal, 1 bold, 2 italic, 3 both
         QColor fg;
         QString text;
     };
-    struct LineSeg { QRect rect; QColor color; int kind = 0; }; // 1 ul, 2 ul2, 3 strike
-    struct BoxDraw { QRect rect; uint32_t cp; QColor fg; bool bold; };
+    struct LineSeg { QRect rect; QColor color; int kind = 0; int row = 0; }; // 1 ul, 2 ul2, 3 strike
+    struct BoxDraw { QRect rect; uint32_t cp; QColor fg; bool bold; int row = 0; };
     QVector<BoxDraw> boxDraws;
     QVector<BgFill> bgFills;
     QVector<TextRun> runs;
@@ -1373,7 +1392,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         ghostty_render_state_row_get(
             rowIter_, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &viewportY);
         if (viewportY < 0 || viewportY >= rows_) continue;
-        if (!rowsToPaint[viewportY]) continue; // clean row: cache
+        if (!rowsToCollect[viewportY]) continue; // clean row: cache
         GhosttyRenderStateRowSelection rowSel{};
         rowSel.size = sizeof(rowSel);
         bool hasSel = ghostty_render_state_row_get(
@@ -1415,7 +1434,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 std::swap(drawBg, drawFg);
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = selection;
-            if (drawBg != bg) bgFills.append({cellRect, drawBg});
+            if (drawBg != bg && rowsToPaint[viewportY])
+                bgFills.append({cellRect, drawBg, viewportY});
 
             if (graphemesLen > 0 &&
                 wide != GHOSTTY_CELL_WIDE_SPACER_TAIL &&
@@ -1446,7 +1466,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                             boxFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
                     boxDraws.append({cellRect, graphemeBuf[0], boxFg,
                                      bool(style.flags &
-                                          GHOSTTY_STYLE_FLAG_BOLD)});
+                                          GHOSTTY_STYLE_FLAG_BOLD),
+                                     viewportY});
                 } else {
                 bool isSpace = buf.len == 1 && graphemeBuf[0] == ' ';
                 if (!isSpace || !runs.isEmpty()) {
@@ -1501,10 +1522,10 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                          GHOSTTY_STYLE_COLOR_PALETTE)
                     uc = toQColor(colors.palette[style.underline_color.value
                                                      .palette]);
-                lines.append({cellRect, uc, underline == 2 ? 2 : 1});
+                lines.append({cellRect, uc, underline == 2 ? 2 : 1, viewportY});
             }
             if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH)
-                lines.append({cellRect, drawFg, 3});
+                lines.append({cellRect, drawFg, 3, viewportY});
             // The iterator yields every cell, spacer tails included;
             // a wide glyph is drawn across its two cells.
             x += 1;
@@ -1517,16 +1538,33 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // the render state; iTerm2 images sit above text.
     cachePainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     cachePainter.save();
+    const QRegion collectClip = bandRegion(rowsToCollect);
+    const QRegion bandClip = bandRegion(rowsToPaint);
     if (fullPaint) {
         cachePainter.setClipRect(
             QRect(0, 0, cols_ * cellW_, rows_ * cellH_));
     } else {
-        QRegion clip;
-        for (int y = 0; y < rows_; ++y)
-            if (rowsToPaint[y])
-                clip += QRect(0, y * cellH_, cols_ * cellW_, cellH_);
-        cachePainter.setClipRegion(clip);
+        cachePainter.setClipRegion(collectClip);
     }
+    // Per-row ink clip (partial only): band rows may overflow
+    // one row out; rows outside the band redraw only the ink
+    // that overflows into the band (their own row is already
+    // correct in the cache and must not be double-drawn).
+    int clipRow = -2;
+    auto clipForRow = [&](int y) {
+        if (fullPaint || y == clipRow) return;
+        clipRow = y;
+        if (!rowsToPaint[y]) {
+            cachePainter.setClipRegion(bandClip);
+            return;
+        }
+        QRegion clip;
+        for (int ry = y - 1; ry <= y + 1; ++ry)
+            if (ry >= 0 && ry < rows_ && rowsToCollect[ry])
+                clip += QRect(0, ry * cellH_, cols_ * cellW_,
+                              cellH_);
+        cachePainter.setClipRegion(clip);
+    };
     auto drawImages = [&](int layer) {
         for (const ImageDraw &draw : images) {
             if (draw.layer != layer || draw.image.isNull()) continue;
@@ -1543,6 +1581,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     int curFontKind = -1;
     QColor curPen;
     for (const TextRun &run : runs) {
+        clipForRow(run.y);
         if (run.fontKind != curFontKind) {
             curFontKind = run.fontKind;
             cachePainter.setFont(curFontKind == 3   ? boldItalicFont
@@ -1557,9 +1596,12 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         cachePainter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
                          run.text);
     }
-    for (const BoxDraw &bd : boxDraws)
+    for (const BoxDraw &bd : boxDraws) {
+        clipForRow(bd.row);
         drawBoxOrBlock(cachePainter, bd.rect, bd.cp, bd.fg, bd.bold);
+    }
     for (const LineSeg &seg : lines) {
+        clipForRow(seg.row);
         if (seg.color != curPen) {
             curPen = seg.color;
             cachePainter.setPen(seg.color);
@@ -1578,6 +1620,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                                  uy + 2);
         }
     }
+    if (!fullPaint) cachePainter.setClipRegion(collectClip);
     drawImages(2); // above text
     cachePainter.restore();
     cachePainter.end();
