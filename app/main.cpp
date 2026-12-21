@@ -1347,7 +1347,7 @@ private:
     // Download state (one at a time; mirror first, direct fallback).
     bool downloading_ = false;
     bool downloadCancelled_ = false;
-    int downloadAttempt_ = 0; // 0 = ghfast mirror, 1 = direct GitHub
+    int downloadAttempt_ = 0; // index into update_logic sources
     QNetworkReply *downloadReply_ = nullptr;
     QFile *downloadFile_ = nullptr;
     QString downloadZipPath_;   // final verified zip location
@@ -1654,8 +1654,8 @@ private:
     // ---- auto-update: GitHub Releases check / download / apply ----
     // Check api.github.com/repos/syrr/runner-qt/releases/latest on
     // startup (once a day, toggle in Settings → 关于） and manually.
-    // Download goes through the ghfast mirror with direct-GitHub
-    // fallback; the zip's SHA-256 (asset digest / .sha256 asset /
+    // Download goes through domestic mirrors (gh-proxy.com,
+    // gh-proxy.org, ghfast.top) with direct-GitHub fallback; the zip's SHA-256 (asset digest / .sha256 asset /
     // release notes) must verify before anything is applied, and
     // applying always waits for an explicit confirmation. The old
     // exe is kept as runner-qt.exe.old-v<version> for rollback.
@@ -1848,10 +1848,8 @@ private:
     }
 
     void fetchChecksum(int attempt) {
-        QString url = attempt == 0
-            ? QString::fromStdString(
-                  update_logic::mirrorUrl(update_.sha256Url.toStdString()))
-            : update_.sha256Url;
+        QString url = QString::fromStdString(update_logic::mirrorUrl(
+            update_.sha256Url.toStdString(), attempt));
         QNetworkRequest req{QUrl(url)};
         req.setHeader(QNetworkRequest::UserAgentHeader,
                       "RunnerQt/" + currentVersion());
@@ -1876,8 +1874,9 @@ private:
             if (status == 200 && !hash.isEmpty()) {
                 update_.sha256 = hash;
                 startDownloadAttempt(0);
-            } else if (attempt == 0) {
-                fetchChecksum(1);
+            } else if (attempt + 1 <
+                       update_logic::downloadAttemptCount()) {
+                fetchChecksum(attempt + 1);
             } else {
                 downloading_ = false;
                 closeDownloadDialog();
@@ -1978,15 +1977,12 @@ private:
                              "无法写入临时目录：" + dir, {"确定"});
             return;
         }
-        QString url = attempt == 0
-            ? QString::fromStdString(
-                  update_logic::mirrorUrl(update_.assetUrl.toStdString()))
-            : update_.assetUrl;
-        setDownloadStatus(attempt == 0
-                              ? "正在经 ghfast 镜像下载 v" +
-                                    update_.version + "…"
-                              : "镜像失败，正在直连 GitHub 下载 v" +
-                                    update_.version + "…");
+        QString url = QString::fromStdString(update_logic::mirrorUrl(
+            update_.assetUrl.toStdString(), attempt));
+        setDownloadStatus("正在经 " +
+                          QString::fromStdString(
+                              update_logic::attemptLabel(attempt)) +
+                          " 下载 v" + update_.version + "…");
         if (downloadBar_) downloadBar_->setValue(0);
         QNetworkRequest req{QUrl(url)};
         req.setHeader(QNetworkRequest::UserAgentHeader,
@@ -2007,8 +2003,9 @@ private:
             setDownloadStatus(
                 QString("正在下载 v%1（%2）：%3 / %4 MB")
                     .arg(update_.version,
-                         downloadAttempt_ == 0 ? "ghfast 镜像"
-                                               : "GitHub 直连")
+                         QString::fromStdString(
+                             update_logic::attemptLabel(
+                                 downloadAttempt_)))
                     .arg(received / 1048576.0, 0, 'f', 1)
                     .arg(total > 0 ? QString::number(total / 1048576.0,
                                                      'f', 1)
@@ -2040,8 +2037,9 @@ private:
             };
             if (!ok) {
                 discardPart();
-                if (attempt == 0) {
-                    startDownloadAttempt(1); // direct-GitHub fallback
+                if (attempt + 1 <
+                    update_logic::downloadAttemptCount()) {
+                    startDownloadAttempt(attempt + 1);
                     return;
                 }
                 downloading_ = false;
@@ -2049,7 +2047,7 @@ private:
                 refreshUpdateUi();
                 framelessMessage(
                     this, "更新",
-                    "下载失败（镜像与直连均失败）：" + errorText +
+                    "下载失败（全部镜像与直连均失败）：" + errorText +
                         "\n可稍后重试，或打开发行说明手动下载。",
                     {"确定"});
                 return;

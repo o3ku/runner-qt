@@ -93,10 +93,44 @@ inline bool autoCheckDue(bool enabled, int64_t lastCheckEpoch,
     return nowEpoch - lastCheckEpoch >= 24 * 3600;
 }
 
-// ghfast mirror for a GitHub release-asset URL (boss's network
-// reaches GitHub releases unreliably; direct is the fallback).
-inline std::string mirrorUrl(const std::string &assetUrl) {
-    return "https://ghfast.top/" + assetUrl;
+// Download sources for a GitHub release-asset URL, in order:
+// domestic mirrors first (boss's network reaches GitHub releases
+// unreliably and ghfast.top stopped resolving 2026-12-21), direct
+// GitHub last. Each mirror is a plain URL prefix. SHA-256
+// verification gates applying, so a bad mirror can only fail the
+// download, never substitute bytes.
+inline const std::vector<std::string> &mirrorPrefixes() {
+    static const std::vector<std::string> prefixes = {
+        "https://gh-proxy.com/",
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+    };
+    return prefixes;
+}
+
+// Total download attempts: every mirror, then direct.
+inline int downloadAttemptCount() {
+    return static_cast<int>(mirrorPrefixes().size()) + 1;
+}
+
+inline bool isDirectAttempt(int attempt) {
+    return attempt >= static_cast<int>(mirrorPrefixes().size());
+}
+
+// Short label for status text, e.g. "gh-proxy.com 镜像".
+inline std::string attemptLabel(int attempt) {
+    if (isDirectAttempt(attempt)) return "GitHub 直连";
+    const std::string &prefix = mirrorPrefixes()[attempt];
+    // Strip scheme and trailing slash: https://gh-proxy.com/ -> gh-proxy.com
+    size_t begin = prefix.find("://");
+    begin = begin == std::string::npos ? 0 : begin + 3;
+    size_t end = prefix.find('/', begin);
+    return prefix.substr(begin, end - begin) + " 镜像";
+}
+
+inline std::string mirrorUrl(const std::string &assetUrl, int attempt) {
+    if (isDirectAttempt(attempt)) return assetUrl;
+    return mirrorPrefixes()[attempt] + assetUrl;
 }
 
 inline bool isHexDigit(char c) {

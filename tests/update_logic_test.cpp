@@ -44,11 +44,18 @@ int main() {
     CHECK(autoCheckDue(true, 100000, 100000 + day));
     CHECK(!autoCheckDue(true, 100000 + day, 100000)); // clock went back
 
-    // Mirror URL is a plain prefix of the asset URL.
-    CHECK(mirrorUrl("https://github.com/syrr/runner-qt/releases/"
-                    "download/v0.10.0/runner-qt-windows.zip") ==
-          "https://ghfast.top/https://github.com/syrr/runner-qt/"
-          "releases/download/v0.10.0/runner-qt-windows.zip");
+    // Mirror URLs are plain prefixes; direct is the last attempt.
+    const std::string asset =
+        "https://github.com/syrr/runner-qt/releases/download/"
+        "v0.10.0/runner-qt-windows.zip";
+    CHECK(downloadAttemptCount() == 4);
+    CHECK(mirrorUrl(asset, 0) == "https://gh-proxy.com/" + asset);
+    CHECK(mirrorUrl(asset, 1) == "https://gh-proxy.org/" + asset);
+    CHECK(mirrorUrl(asset, 2) == "https://ghfast.top/" + asset);
+    CHECK(mirrorUrl(asset, 3) == asset);
+    CHECK(!isDirectAttempt(0) && isDirectAttempt(3));
+    CHECK(attemptLabel(0) == "gh-proxy.com 镜像");
+    CHECK(attemptLabel(3) == "GitHub 直连");
 
     // SHA-256 extraction: notes line, sha256sum file, API digest.
     const std::string hash =

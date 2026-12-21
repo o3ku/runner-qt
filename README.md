@@ -256,7 +256,7 @@ Working (pending device verification on Windows):
   offline/rate-limit fails silently) plus manual check there and
   in the command palette. A newer release shows a banner (dismiss
   per version) and a Settings badge; download goes through the
-  ghfast.top mirror with direct-GitHub fallback, progress +
+  domestic mirrors (gh-proxy.com, gh-proxy.org, ghfast.top) with direct-GitHub fallback, progress +
   cancel, and the zip must match the published SHA-256 (asset
   digest / runner-qt-windows.zip.sha256 / release notes) or it is
   discarded. Nothing installs silently: after download + verify
