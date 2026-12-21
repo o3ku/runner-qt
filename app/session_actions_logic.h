@@ -1,0 +1,129 @@
+#pragma once
+
+// Pure logic for session actions (fork / restart / stop / resume /
+// rename / archive / restore-archived) and host terminal-palette
+// parsing, kept free of Qt so it can be unit-tested
+// (tests/session_actions_logic_test.cpp). The widget side lives in
+// app/main.cpp; the wire side in core/src/lib.rs (companion) and
+// core/src/local.rs (local runnerd).
+//
+// Protocol facts behind the rules:
+// - Companion ActionRequest has fork/restart/stop/resume/rename/
+//   archive (target kind tab|session|mission) but NO unarchive and
+//   no archived-session listing: archived restore is local-only
+//   (session_list_archived + session_unarchive on the daemon).
+// - Fork/restart are agent-conversation operations; shells have no
+//   conversation to fork, so they never offer them.
+// - Archiving a mission member is not a session operation (that is
+//   crew editing: removeMissionRole), so members don't offer it.
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace session_actions_logic {
+
+struct SessionFacts {
+    std::string kind;   // chat | agent | shell
+    std::string status; // working|starting|needsYou|idle|stopped|error
+    bool archived = false;
+    bool missionMember = false;
+    bool hasTab = false;  // direct tab session (archive/rename target)
+    bool localHost = false;
+    // Host-reported forkability when known (local entry `forkable`);
+    // companion sessions don't carry it, so default to offering
+    // fork and let the host error surface if it cannot.
+    bool forkable = true;
+};
+
+struct Actions {
+    bool resume = false;   // stopped -> resume
+    bool fork = false;
+    bool restart = false;
+    bool stop = false;
+    bool rename = false;
+    bool archive = false;  // delete （归档） direct tab chat
+    bool restoreArchived = false;
+    // Destructive confirmations: stop always (kills the running
+    // process); restart only while something is in flight.
+    bool confirmStop = false;
+    bool confirmRestart = false;
+};
+
+inline bool isShell(const SessionFacts &f) { return f.kind == "shell"; }
+inline bool isLive(const SessionFacts &f) {
+    return f.status == "working" || f.status == "starting" ||
+           f.status == "needsYou" || f.status == "idle" ||
+           f.status == "error";
+}
+
+inline Actions availableActions(const SessionFacts &f) {
+    Actions a;
+    if (f.archived) {
+        // Only the local daemon can list + unarchive; companion
+        // hosts never surface archived sessions at all.
+        a.restoreArchived = f.localHost;
+        return a;
+    }
+    a.resume = f.status == "stopped";
+    a.fork = !isShell(f) && f.forkable;
+    a.restart = !isShell(f);
+    a.stop = isLive(f);
+    a.confirmStop = a.stop;
+    a.confirmRestart = a.restart && f.status != "stopped" &&
+                       f.status != "idle";
+    a.rename = true; // tab target, else session target
+    a.archive = f.hasTab && !f.missionMember;
+    return a;
+}
+
+// ---- host terminal palette (Overview.terminalPalette) ----
+// Wire shape: {background:[r,g,b], foreground, cursor,
+// cursorAccent, selection, ansi:[[r,g,b] x16]}. Tolerant: any
+// missing/malformed component rejects the whole palette so the
+// caller falls back to the built-in Rosé Pine Dawn instead of
+// mixing half a host palette with defaults.
+struct Rgb {
+    uint8_t r = 0, g = 0, b = 0;
+    bool operator==(const Rgb &o) const {
+        return r == o.r && g == o.g && b == o.b;
+    }
+    bool operator!=(const Rgb &o) const { return !(*this == o); }
+};
+
+struct Palette {
+    bool valid = false;
+    Rgb background, foreground, cursor, cursorAccent, selection;
+    std::array<Rgb, 16> ansi{};
+    bool operator==(const Palette &o) const {
+        return valid == o.valid && background == o.background &&
+               foreground == o.foreground && cursor == o.cursor &&
+               cursorAccent == o.cursorAccent &&
+               selection == o.selection && ansi == o.ansi;
+    }
+    bool operator!=(const Palette &o) const { return !(*this == o); }
+    // Relative luminance of the background: drives the terminal
+    // color-scheme report (OSC 997 / DSR) so programs pick a
+    // matching light/dark variant.
+    bool isDark() const {
+        auto lin = [](uint8_t v) {
+            double s = v / 255.0;
+            return s <= 0.03928 ? s / 12.92
+                                : ((s + 0.055) / 1.055) *
+                                      ((s + 0.055) / 1.055);
+        };
+        double lum = 0.2126 * lin(background.r) +
+                     0.7152 * lin(background.g) +
+                     0.0722 * lin(background.b);
+        return lum < 0.18;
+    }
+};
+
+// Validate one [r,g,b] triple given as three ints; -1 = malformed.
+inline bool parseRgb(const int (&v)[3], Rgb *out) {
+    for (int c : v)
+        if (c < 0 || c > 255) return false;
+    *out = Rgb{uint8_t(v[0]), uint8_t(v[1]), uint8_t(v[2])};
+    return true;
+}
+
+}  // namespace session_actions_logic

@@ -10,6 +10,7 @@
 #include <QWidget>
 
 #include "inline_image.h"
+#include "session_actions_logic.h"
 
 class QLineEdit;
 class QLabel;
@@ -65,6 +66,14 @@ public:
     void setTerminalFont(const QFont &font);
     QFont terminalFont() const { return font_; }
     void setAutoCopy(bool on) { autoCopy_ = on; }
+    // Host terminal palette (Overview.terminalPalette): the
+    // colours the host answers its agents' queries with, so output
+    // is drawn against the background it was styled for. An
+    // invalid palette (host sent none) falls back to the built-in
+    // Rosé Pine Dawn. No-op when unchanged, so overview ticks and
+    // tab switches never flicker.
+    void setPalette(const session_actions_logic::Palette &palette);
+    session_actions_logic::Palette palette() const { return palette_; }
     // Open the find bar (Ctrl+Shift+F, also dispatched by the main
     // window when focus is outside the terminal).
     void openFind();
@@ -100,6 +109,8 @@ private:
     int cols_ = 80, rows_ = 24;
     int cellW_ = 9, cellH_ = 18;
     QFont font_;
+    // Effective palette; valid=false means built-in fallback.
+    session_actions_logic::Palette palette_;
     QString preceding_;
     QString preedit_;
     bool autoCopy_ = false;

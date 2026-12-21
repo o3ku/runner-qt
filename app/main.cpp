@@ -97,6 +97,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "tabs_logic.h"
 #include "terminal.h"
 #include "update_logic.h"
+#include "session_actions_logic.h"
 #include "session_info.h"
 #include "title_tabs.h"
 
@@ -508,13 +509,18 @@ public:
 // session) and session rows (status icon, title, 已打开 marker).
 // Model/view: QStandardItemModel + this delegate; row identity in
 // roles so refreshes can rebuild without losing the query.
-inline constexpr int kPickerKindRole = Qt::UserRole + 11; // node|chat|empty
+inline constexpr int kPickerKindRole = Qt::UserRole + 11; // node|chat|mission|ask|section|empty
 inline constexpr int kPickerHostRole = Qt::UserRole + 12;
 inline constexpr int kPickerSessionRole = Qt::UserRole + 13;
 inline constexpr int kPickerOpenRole = Qt::UserRole + 14;
 inline constexpr int kPickerPlusRole = Qt::UserRole + 15; // node can create
 inline constexpr int kPickerRouteRole = Qt::UserRole + 16;
 inline constexpr int kPickerOnlineRole = Qt::UserRole + 17;
+inline constexpr int kPickerSubRole = Qt::UserRole + 18;  // second line
+inline constexpr int kPickerHintRole = Qt::UserRole + 19; // right label
+inline constexpr int kPickerMissionRole = Qt::UserRole + 20;
+inline constexpr int kPickerAskRole = Qt::UserRole + 21; // asker handle
+inline constexpr int kPickerHintColorRole = Qt::UserRole + 22;
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -526,8 +532,12 @@ public:
     }
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &idx) const override {
-        bool node = idx.data(kPickerKindRole).toString() == "node";
-        return QSize(option.rect.width(), node ? 32 : 34);
+        QString kind = idx.data(kPickerKindRole).toString();
+        int h = kind == "node" ? 32
+                : kind == "ask" ? 44
+                : kind == "section" ? 26
+                                    : 34;
+        return QSize(option.rect.width(), h);
     }
     void paint(QPainter *p, const QStyleOptionViewItem &option,
                const QModelIndex &idx) const override {
@@ -579,6 +589,65 @@ public:
                 p->setFont(pf);
                 p->drawText(plus, Qt::AlignCenter, QStringLiteral("+"));
             }
+        } else if (kind == "mission" || kind == "section") {
+            bool mission = kind == "mission";
+            int x = r.left() + 12;
+            if (mission) {
+                QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
+                if (!icon.isNull())
+                    icon.paint(p, QRect(x, r.center().y() - 8, 16, 16));
+                x += 24;
+            }
+            QFont f = opt.font;
+            f.setBold(mission);
+            if (!mission) f.setPointSizeF(f.pointSizeF() * 0.85);
+            p->setFont(f);
+            p->setPen(mission ? QColor(0x1c, 0x1d, 0x22)
+                              : QColor(0x8a, 0x8d, 0x99));
+            QString hint = idx.data(kPickerHintRole).toString();
+            int hintW = hint.isEmpty()
+                            ? 0
+                            : p->fontMetrics().horizontalAdvance(hint) + 20;
+            int w = qMax(0, r.width() - (x - r.left()) - hintW - 12);
+            p->drawText(QRect(x, r.top(), w, r.height()),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(
+                            idx.data(Qt::DisplayRole).toString(),
+                            Qt::ElideRight, w));
+            if (!hint.isEmpty()) {
+                p->setFont(smallFont);
+                QColor hintColor =
+                    idx.data(kPickerHintColorRole).value<QColor>();
+                p->setPen(hintColor.isValid()
+                              ? hintColor
+                              : QColor(0x8a, 0x8d, 0x99));
+                p->drawText(QRect(r.right() - hintW, r.top(),
+                                  hintW - 12, r.height()),
+                            Qt::AlignVCenter | Qt::AlignRight, hint);
+            }
+        } else if (kind == "ask") {
+            // Pending mission question: orange ? marker, prompt on
+            // line one, asker/choices on line two. Clicking opens
+            // the asker's session to answer there.
+            p->setFont(opt.font);
+            p->setPen(QColor(0xe0, 0x7b, 0x00));
+            p->drawText(QRect(r.left() + 28, r.top() + 3, 16, 20),
+                        Qt::AlignCenter, QStringLiteral("?"));
+            int x = r.left() + 48;
+            int w = qMax(0, r.width() - 48 - 12);
+            p->setPen(QColor(0x1c, 0x1d, 0x22));
+            p->drawText(QRect(x, r.top() + 3, w, 20),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(
+                            idx.data(Qt::DisplayRole).toString(),
+                            Qt::ElideRight, w));
+            p->setFont(smallFont);
+            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->drawText(QRect(x, r.top() + 23, w, 17),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        p->fontMetrics().elidedText(
+                            idx.data(kPickerSubRole).toString(),
+                            Qt::ElideRight, w));
         } else if (kind == "chat") {
             bool open = idx.data(kPickerOpenRole).toBool();
             // Status by icon colour alone (boss: no backing chip
@@ -586,28 +655,39 @@ public:
             // stroke at build time so the colour reads; it stays
             // full strength on already-open rows (only the title
             // greys) so status remains scannable.
+            bool member = !idx.data(kPickerMissionRole)
+                               .toString()
+                               .isEmpty();
+            int indent = member ? 16 : 0;
             QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
             if (!icon.isNull())
-                icon.paint(p, QRect(r.left() + 16, r.center().y() - 9,
-                                    18, 18));
-            int x = r.left() + 42;
-            int hintW = open ? 52 : 0;
-            int w = qMax(0, r.width() - 42 - hintW - 12);
+                icon.paint(p, QRect(r.left() + 16 + indent,
+                                    r.center().y() - 9, 18, 18));
+            int x = r.left() + 42 + indent;
+            QString hint = idx.data(kPickerHintRole).toString();
+            if (hint.isEmpty() && open) hint = QStringLiteral("已打开");
+            p->setFont(smallFont);
+            int hintW = hint.isEmpty()
+                            ? 0
+                            : p->fontMetrics().horizontalAdvance(hint) + 20;
+            int w = qMax(0, r.width() - 42 - indent - hintW - 12);
             p->setFont(opt.font);
-            p->setPen(open ? QColor(0x8a, 0x8d, 0x99)
-                           : QColor(0x1c, 0x1d, 0x22));
+            bool archived =
+                hint == QStringLiteral("已归档");
+            p->setPen(open || archived ? QColor(0x8a, 0x8d, 0x99)
+                                       : QColor(0x1c, 0x1d, 0x22));
             p->drawText(QRect(x, r.top(), w, r.height()),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(
                             idx.data(Qt::DisplayRole).toString(),
                             Qt::ElideRight, w));
-            if (open) {
+            if (!hint.isEmpty()) {
                 p->setFont(smallFont);
-                p->setPen(QColor(0x00, 0xa6, 0x6a));
-                p->drawText(QRect(r.right() - hintW, r.top(), hintW - 12,
-                                  r.height()),
-                            Qt::AlignVCenter | Qt::AlignRight,
-                            QStringLiteral("已打开"));
+                p->setPen(archived ? QColor(0x8a, 0x8d, 0x99)
+                                   : QColor(0x00, 0xa6, 0x6a));
+                p->drawText(QRect(r.right() - hintW, r.top(),
+                                  hintW - 12, r.height()),
+                            Qt::AlignVCenter | Qt::AlignRight, hint);
             }
         } else { // empty / hint row
             p->setFont(opt.font);
@@ -881,6 +961,7 @@ public:
                 if (chat.session == ev["session"].toString()) {
                     chat.status = ev["status"].toString();
                     chat.unread = ev["unread"].toBool();
+                    applyAskOverride(chat);
                     collectNotification(chat, pending);
                 }
             }
@@ -888,6 +969,9 @@ public:
             refreshSessionUi();
             if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
                 pane->status = ev["status"].toString();
+                if (const ChatInfo *chat =
+                        findChat(host, pane->session))
+                    pane->status = chat->status; // ask override
                 pane->unread = ev["unread"].toBool();
                 pane->refreshHeader(flashOn_);
                 refreshTab(tabIndexOfPane(pane));
@@ -935,12 +1019,64 @@ public:
         } else if (type == "result") {
             QString tag = ev["tag"].toString();
             QJsonObject result = ev["result"].toObject();
-            if (tag == "startChat" || tag == "startShell") {
+            if (tag == "startChat" || tag == "startShell" ||
+                tag == "fork") {
                 QString session = result["session"].toString();
                 if (!session.isEmpty()) {
-                    pendingOpenHost_ = host;
-                    pendingOpenSession_ = session;
+                    if (tag == "fork")
+                        showToast("已派生新会话，正在打开…");
+                    if (const ChatInfo *chat = findChat(host, session)) {
+                        ChatInfo copy = *chat;
+                        openChat(copy);
+                    } else {
+                        pendingOpenHost_ = host;
+                        pendingOpenSession_ = session;
+                    }
                 }
+            } else if (tag == "restart") {
+                QString session = result["session"].toString();
+                SessionPane *pane =
+                    host == pendingRestartHost_
+                        ? paneFor(host, pendingRestartSession_)
+                        : nullptr;
+                if (pane && !session.isEmpty() &&
+                    session != pane->session) {
+                    // Retarget the existing tab at the restarted
+                    // session instead of opening a duplicate; guard
+                    // against a stale overview pruning it before
+                    // the new id shows up there.
+                    detachPane(pane);
+                    pane->session = session;
+                    pane->status = "starting";
+                    pane->attached = false;
+                    pruneGuard_[host + "|" + session] =
+                        QDateTime::currentMSecsSinceEpoch() + 15000;
+                    attachPane(pane);
+                    saveLayout();
+                    refreshSessionUi();
+                } else if (pane && !session.isEmpty()) {
+                    pane->status = "starting";
+                    pane->attached = false;
+                    attachPane(pane);
+                    refreshSessionUi();
+                } else if (!session.isEmpty()) {
+                    if (const ChatInfo *chat = findChat(host, session)) {
+                        ChatInfo copy = *chat;
+                        openChat(copy);
+                    } else {
+                        pendingOpenHost_ = host;
+                        pendingOpenSession_ = session;
+                    }
+                }
+                pendingRestartHost_.clear();
+                pendingRestartSession_.clear();
+                showToast("会话已重启");
+            } else if (tag == "stop") {
+                showToast("已停止会话");
+            } else if (tag == "unarchive") {
+                showToast("已恢复归档会话，正在打开…");
+                // pendingOpen was set when the restore was asked;
+                // the next overview carries the session again.
             } else if (tag == "createRole") {
                 if (host == pendingRoleHost_ && !pendingRoleHandle_.isEmpty()) {
                     sendCommand({{"cmd", "createChat"}, {"host", host},
@@ -959,6 +1095,14 @@ public:
                              {"cols", newSessionCols()}, {"rows", newSessionRows()}});
                 pendingRoleHost_.clear(); pendingRoleHandle_.clear();
                 return;
+            }
+            if (tag == "restart") {
+                pendingRestartHost_.clear();
+                pendingRestartSession_.clear();
+            }
+            if (tag == "fork" || tag == "unarchive") {
+                pendingOpenHost_.clear();
+                pendingOpenSession_.clear();
             }
             if (isVisible())
                 showToast("错误：" + ev["message"].toString());
@@ -1104,6 +1248,17 @@ private:
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
+    // Mission visibility (Overview.missions) + archived direct
+    // sessions (local daemon only) + per-host terminal palette
+    // (Overview.terminalPalette; absent = built-in fallback).
+    QMap<QString, QVector<MissionInfo>> missionsByHost_;
+    QMap<QString, QVector<ChatInfo>> archivedByHost_;
+    QMap<QString, session_actions_logic::Palette> hostPalettes_;
+    // Panes retargeted by restart: don't prune on a stale
+    // overview that predates the new session id (host|session ->
+    // expiry epoch ms).
+    QMap<QString, qint64> pruneGuard_;
+    QString pendingRestartHost_, pendingRestartSession_;
     QString currentHost_, currentSession_, pendingPinHost_;
     QString pendingOpenHost_, pendingOpenSession_;
     QString pendingRoleHost_, pendingRoleHandle_;
@@ -1374,8 +1529,16 @@ private:
         notify_logic::Kind kind = notifyTracker_.observe(
             chat.host.toStdString(), chat.session.toStdString(),
             {chat.status.toStdString(), chat.unread}, viewing);
-        if (kind != notify_logic::Kind::None)
-            out.append({kind, chat.host, chat.session, chat.title});
+        if (kind != notify_logic::Kind::None) {
+            QString title = chat.title;
+            if (chat.isMissionMember())
+                title += "（Mission：" + chat.missionTitle +
+                         (chat.handle.isEmpty()
+                              ? QString()
+                              : " · @" + chat.handle) +
+                         "）";
+            out.append({kind, chat.host, chat.session, title});
+        }
     }
 
     static QString notifyLabel(notify_logic::Kind kind) {
@@ -2884,41 +3047,206 @@ private:
         return out;
     }
 
+    // Parse Overview.terminalPalette tolerantly: any malformed
+    // component rejects the whole palette (built-in fallback),
+    // never a half-host mix.
+    static session_actions_logic::Palette parseHostPalette(
+            const QJsonValue &value) {
+        using namespace session_actions_logic;
+        Palette palette;
+        QJsonObject obj = value.toObject();
+        auto rgb = [&obj](const char *key, Rgb *out) {
+            QJsonArray a = obj[QLatin1String(key)].toArray();
+            if (a.size() != 3) return false;
+            int v[3] = {a[0].toInt(-1), a[1].toInt(-1), a[2].toInt(-1)};
+            // toInt(-1) also masks non-numbers as malformed.
+            for (int i = 0; i < 3; ++i)
+                if (!a[i].isDouble()) return false;
+            return parseRgb(v, out);
+        };
+        if (!rgb("background", &palette.background) ||
+            !rgb("foreground", &palette.foreground) ||
+            !rgb("cursor", &palette.cursor) ||
+            !rgb("cursorAccent", &palette.cursorAccent) ||
+            !rgb("selection", &palette.selection))
+            return Palette{};
+        QJsonArray ansi = obj["ansi"].toArray();
+        if (ansi.size() != 16) return Palette{};
+        for (int i = 0; i < 16; ++i) {
+            QJsonArray a = ansi[i].toArray();
+            if (a.size() != 3) return Palette{};
+            int v[3] = {a[0].toInt(-1), a[1].toInt(-1), a[2].toInt(-1)};
+            for (int k = 0; k < 3; ++k)
+                if (!a[k].isDouble()) return Palette{};
+            if (!parseRgb(v, &palette.ansi[i])) return Palette{};
+        }
+        palette.valid = true;
+        return palette;
+    }
+
+    // A pending mission ask means the asker needs the user, even
+    // if its session status hasn't flipped to needsYou yet. Route
+    // it through the existing status chain (tab dot, picker icon,
+    // notification) instead of inventing a parallel signal.
+    void applyAskOverride(ChatInfo &chat) {
+        if (chat.missionId.isEmpty() || chat.handle.isEmpty() ||
+            chat.status == "stopped" || chat.status == "error")
+            return;
+        for (const MissionInfo &mission : missionsByHost_.value(chat.host)) {
+            if (mission.id != chat.missionId) continue;
+            for (const AskInfo &ask : mission.asks)
+                if (ask.from == chat.handle) {
+                    chat.status = "needsYou";
+                    return;
+                }
+        }
+    }
+
     void onOverview(const QString &host, const QJsonObject &overview) {
+        // Host terminal palette: follow it per pane; absent or
+        // malformed reverts to the built-in palette. setPalette
+        // no-ops when unchanged, so ticks don't flicker.
+        session_actions_logic::Palette palette =
+            parseHostPalette(overview["terminalPalette"]);
+        if (palette.valid)
+            hostPalettes_[host] = palette;
+        else
+            hostPalettes_.remove(host);
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->host == host)
+                    pane->term->setPalette(palette);
+
         QMap<QString, QString> projectNames;
         for (const auto &p : overview["projects"].toArray())
             projectNames[p.toObject()["id"].toString()] = p.toObject()["name"].toString();
         QJsonObject sessions = overview["sessions"].toObject();
+        auto fillFromSession = [&](ChatInfo &chat, const QJsonObject &info) {
+            chat.title = info["title"].toString();
+            chat.status = info["status"].toString("idle");
+            chat.kind = info["kind"].toString("chat");
+            chat.runtime = info["runtime"].toString();
+            chat.cwd = info["cwd"].toString();
+            chat.unread = info["unread"].toBool();
+            if (info["forkable"].isBool())
+                chat.forkable = info["forkable"].toBool();
+            QJsonObject checkout = info["checkout"].toObject();
+            chat.branch = checkout["branch"].toString();
+            chat.commit = checkout["commit"].toString();
+            chat.checkoutTop = checkout["top"].toString();
+        };
         QVector<ChatInfo> chats;
         QSet<QString> seen;
         for (const auto &t : overview["tabs"].toArray()) {
             QJsonObject tab = t.toObject();
             QStringList ids = paneSessions(tab["panes"].toObject());
-            for (const auto &s : tab["shells"].toArray()) ids.append(s.toString());
+            for (const auto &sh : tab["shells"].toArray()) ids.append(sh.toString());
             for (const QString &id : ids) {
                 if (seen.contains(id) || !sessions.contains(id)) continue;
                 seen.insert(id);
-                QJsonObject info = sessions[id].toObject();
                 ChatInfo chat;
                 chat.host = host;
                 chat.session = id;
                 chat.tab = tab["id"].toString();
-                chat.title = info["title"].toString();
+                fillFromSession(chat, sessions[id].toObject());
                 if (chat.title.isEmpty()) chat.title = tab["name"].toString();
                 if (chat.title.isEmpty()) chat.title = id.left(8);
-                chat.status = info["status"].toString("idle");
-                chat.kind = info["kind"].toString("chat");
-                chat.runtime = info["runtime"].toString();
-                chat.cwd = info["cwd"].toString();
                 chat.project = projectNames.value(tab["project"].toString());
-                chat.unread = info["unread"].toBool();
-                QJsonObject checkout = info["checkout"].toObject();
-                chat.branch = checkout["branch"].toString();
-                chat.commit = checkout["commit"].toString();
-                chat.checkoutTop = checkout["top"].toString();
                 chats.append(chat);
             }
         }
+        // Missions: member sessions + shells become regular chats
+        // annotated with mission/handle (visibility only; no
+        // feed/crew editing). A member already in a tab keeps its
+        // tab and just gains the annotation.
+        QVector<MissionInfo> missions;
+        for (const auto &m : overview["missions"].toArray()) {
+            QJsonObject obj = m.toObject();
+            MissionInfo mission;
+            mission.host = host;
+            mission.id = obj["id"].toString();
+            if (mission.id.isEmpty()) continue;
+            mission.title = obj["title"].toString();
+            if (mission.title.isEmpty()) mission.title = mission.id.left(8);
+            mission.crew = obj["crew"].toString();
+            mission.state = obj["state"].toString();
+            mission.phase = obj["phase"].toString();
+            mission.project =
+                projectNames.value(obj["project"].toString());
+            for (const auto &a : obj["asks"].toArray()) {
+                QJsonObject askObj = a.toObject();
+                AskInfo ask;
+                ask.question = askObj["question"].toString();
+                ask.from = askObj["from"].toString();
+                ask.prompt = askObj["prompt"].toString();
+                for (const auto &c : askObj["choices"].toArray())
+                    ask.choices.append(c.toString());
+                if (!ask.prompt.isEmpty() || !ask.from.isEmpty())
+                    mission.asks.append(ask);
+            }
+            auto addMember = [&](const QString &id, const QString &handle,
+                                 bool lead, bool shell) {
+                if (id.isEmpty()) return;
+                mission.memberSessions.append(id);
+                for (ChatInfo &existing : chats) {
+                    if (existing.session == id) {
+                        existing.missionId = mission.id;
+                        existing.missionTitle = mission.title;
+                        existing.handle = handle;
+                        existing.lead = lead;
+                        return;
+                    }
+                }
+                if (!sessions.contains(id)) return;
+                ChatInfo chat;
+                chat.host = host;
+                chat.session = id;
+                fillFromSession(chat, sessions[id].toObject());
+                if (chat.kind.isEmpty() || chat.kind == "chat")
+                    chat.kind = shell ? "shell" : "agent";
+                if (chat.title.isEmpty())
+                    chat.title = handle.isEmpty() ? id.left(8) : handle;
+                chat.missionId = mission.id;
+                chat.missionTitle = mission.title;
+                chat.handle = handle;
+                chat.lead = lead;
+                chat.project = mission.project;
+                chats.append(chat);
+            };
+            for (const auto &mem : obj["members"].toArray()) {
+                QJsonObject member = mem.toObject();
+                addMember(member["session"].toString(),
+                          member["handle"].toString(),
+                          member["lead"].toBool(), false);
+            }
+            for (const auto &sh : obj["shells"].toArray())
+                addMember(sh.toString(), QString(), false, true);
+            missions.append(mission);
+        }
+        missionsByHost_[host] = missions;
+        for (ChatInfo &chat : chats) applyAskOverride(chat);
+        // Archived direct sessions (local daemon only; companion
+        // overviews never carry this). Kept apart from chats so
+        // pane pruning still treats archiving as "gone".
+        QVector<ChatInfo> archived;
+        for (const auto &a : overview["archived"].toArray()) {
+            QJsonObject obj = a.toObject();
+            ChatInfo chat;
+            chat.host = host;
+            chat.session = obj["session"].toString();
+            if (chat.session.isEmpty()) continue;
+            chat.title = obj["title"].toString();
+            if (chat.title.isEmpty()) chat.title = chat.session.left(8);
+            chat.status = "stopped";
+            chat.kind = obj["runtime"].toString() == "shell"
+                            ? "shell" : "chat";
+            chat.runtime = obj["runtime"].toString();
+            chat.cwd = obj["cwd"].toString();
+            chat.project = projectNames.value(obj["project"].toString());
+            chat.archived = true;
+            archived.append(chat);
+        }
+        archivedByHost_[host] = archived;
         QVector<PendingNotification> pending;
         std::set<std::string> present;
         for (const auto &chat : chats) {
@@ -2985,6 +3313,20 @@ private:
                               pane->title + "（" +
                               statusLabel(pane->status, pane->unread) +
                               "）";
+                if (const ChatInfo *chat =
+                        findChat(pane->host, pane->session)) {
+                    if (chat->isMissionMember()) {
+                        tip += "\nMission：" + chat->missionTitle;
+                        if (!chat->handle.isEmpty())
+                            tip += " · @" + chat->handle;
+                        for (const MissionInfo &mission :
+                             missionsByHost_.value(pane->host))
+                            if (mission.id == chat->missionId)
+                                for (const AskInfo &ask : mission.asks)
+                                    if (ask.from == chat->handle)
+                                        tip += "\n待回答：" + ask.prompt;
+                    }
+                }
                 QString route = routeTooltip(
                     hostRoutes_.value(pane->host),
                     hostRouteEndpoints_.value(pane->host));
@@ -3041,7 +3383,7 @@ private:
         pickerFooter_ = new QLabel(frame);
         pickerFooter_->setObjectName("pickerFooter");
         pickerFooter_->setText(
-            "↑↓ 选择 · Enter 打开 · 节点行 + 新建 · Esc 关闭");
+            "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
         layout->addWidget(pickerFooter_);
         connect(pickerEdit_, &QLineEdit::textChanged, this,
                 [this] { refreshPicker(); });
@@ -3063,12 +3405,26 @@ private:
         connect(pickerList_, &QWidget::customContextMenuRequested,
                 this, [this](const QPoint &pos) {
                     QModelIndex idx = pickerList_->indexAt(pos);
-                    if (!idx.isValid() ||
-                        idx.data(kPickerKindRole).toString() != "chat")
-                        return;
-                    const ChatInfo *chat = findChat(
-                        idx.data(kPickerHostRole).toString(),
-                        idx.data(kPickerSessionRole).toString());
+                    if (!idx.isValid()) return;
+                    QString kind =
+                        idx.data(kPickerKindRole).toString();
+                    QString host =
+                        idx.data(kPickerHostRole).toString();
+                    const ChatInfo *chat = nullptr;
+                    if (kind == "chat") {
+                        chat = findChat(
+                            host,
+                            idx.data(kPickerSessionRole).toString());
+                        if (!chat)
+                            chat = findArchived(
+                                host,
+                                idx.data(kPickerSessionRole).toString());
+                    } else if (kind == "mission" || kind == "ask") {
+                        chat = missionOpenTarget(
+                            host,
+                            idx.data(kPickerMissionRole).toString(),
+                            idx.data(kPickerAskRole).toString());
+                    }
                     if (chat)
                         showSessionContextMenu(
                             *chat,
@@ -3118,12 +3474,15 @@ private:
     int pickerHeight() {
         int rows = 0;
         if (pickerModel_)
-            for (int r = 0; r < pickerModel_->rowCount(); ++r)
-                rows += pickerModel_->item(r)
-                                ->data(kPickerKindRole)
-                                .toString() == "node"
-                            ? 32
-                            : 34;
+            for (int r = 0; r < pickerModel_->rowCount(); ++r) {
+                QString kind = pickerModel_->item(r)
+                                   ->data(kPickerKindRole)
+                                   .toString();
+                rows += kind == "node" ? 32
+                        : kind == "ask" ? 44
+                        : kind == "section" ? 26
+                                            : 34;
+            }
         int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
         int footer =
             pickerFooter_ ? pickerFooter_->sizeHint().height() : 24;
@@ -3140,11 +3499,18 @@ private:
         if (cur.isValid())
             selKey = cur.data(kPickerKindRole).toString() + "|" +
                      cur.data(kPickerHostRole).toString() + "|" +
-                     cur.data(kPickerSessionRole).toString();
+                     cur.data(kPickerSessionRole).toString() + "|" +
+                     cur.data(kPickerMissionRole).toString() + "|" +
+                     cur.data(kPickerAskRole).toString();
         pickerModel_->clear();
         auto matches = [&query](const QString &hay) {
             return query.isEmpty() ||
                    hay.contains(query, Qt::CaseInsensitive);
+        };
+        auto chatHay = [](const ChatInfo &chat, const QString &node) {
+            return chat.title + " " + chat.project + " " + chat.cwd +
+                   " " + chat.runtime + " " + chat.missionTitle +
+                   " @" + chat.handle + " " + node;
         };
         int sessionCount = 0;
         for (const QJsonObject &host : orderedHosts()) {
@@ -3153,14 +3519,51 @@ private:
             bool self = hostIsSelf(host);
             bool online = host["online"].toBool() || self;
             QVector<ChatInfo> sessions = sessionsOf(id);
-            QVector<ChatInfo> shown;
+            QVector<MissionInfo> missions = missionsByHost_.value(id);
+            QVector<ChatInfo> archived = archivedByHost_.value(id);
             bool nodeMatches = matches(name);
+            // Decide visibility per group first so an empty node
+            // header never appears under a search.
+            QVector<ChatInfo> direct;
             for (const ChatInfo &chat : sessions)
-                if (nodeMatches ||
-                    matches(chat.title + " " + chat.project + " " +
-                            chat.cwd + " " + chat.runtime + " " + name))
-                    shown.append(chat);
-            if (!query.isEmpty() && shown.isEmpty() && !nodeMatches)
+                if (!chat.isMissionMember() &&
+                    (nodeMatches || matches(chatHay(chat, name))))
+                    direct.append(chat);
+            struct MissionRows {
+                MissionInfo mission;
+                QVector<ChatInfo> members;
+                QVector<AskInfo> asks;
+            };
+            QVector<MissionRows> missionRows;
+            for (const MissionInfo &mission : missions) {
+                MissionRows rows;
+                rows.mission = mission;
+                bool missionMatches =
+                    nodeMatches || matches(mission.title + " " +
+                                           mission.crew + " " + name);
+                for (const QString &sid : mission.memberSessions)
+                    for (const ChatInfo &chat : sessions)
+                        if (chat.session == sid &&
+                            (missionMatches ||
+                             matches(chatHay(chat, name))))
+                            rows.members.append(chat);
+                for (const AskInfo &ask : mission.asks)
+                    if (missionMatches ||
+                        matches(ask.prompt + " @" + ask.from + " " +
+                                mission.title))
+                        rows.asks.append(ask);
+                if (!rows.members.isEmpty() || !rows.asks.isEmpty() ||
+                    (query.isEmpty() && !mission.memberSessions.isEmpty()))
+                    missionRows.append(rows);
+            }
+            QVector<ChatInfo> shownArchived;
+            for (const ChatInfo &chat : archived)
+                if (nodeMatches || matches(chatHay(chat, name) +
+                                           " 已归档 archived"))
+                    shownArchived.append(chat);
+            if (!query.isEmpty() && direct.isEmpty() &&
+                missionRows.isEmpty() && shownArchived.isEmpty() &&
+                !nodeMatches)
                 continue;
             QString route = routeShortLabel(hostRoutes_.value(id));
             if (id == "local" && !online)
@@ -3182,30 +3585,102 @@ private:
             if (!tip.isEmpty()) nodeRow->setToolTip(tip);
             nodeRow->setEditable(false);
             pickerModel_->appendRow(nodeRow);
-            for (const ChatInfo &chat : shown) {
+            auto addChatRow = [&](const ChatInfo &chat) {
                 ++sessionCount;
                 bool open = paneFor(chat.host, chat.session) != nullptr;
                 QColor color =
                     statusColor(chat.status, chat.unread, flashOn_);
-                // 36px source painted into 18px, stroke 2 -> 2.75:
-                // crisp and legible with colour as the only cue.
+                QString label = chat.title;
+                if (chat.isMissionMember() && !chat.handle.isEmpty() &&
+                    !chat.title.contains(chat.handle))
+                    label = "@" + chat.handle + " · " + chat.title;
                 auto *row = new QStandardItem(
                     QIcon(tintedPixmap(
                         chat.isShell() ? "terminal.svg" : "bot.svg",
                         color, 36, 2.75)),
-                    chat.title);
+                    label);
                 row->setData("chat", kPickerKindRole);
                 row->setData(chat.host, kPickerHostRole);
                 row->setData(chat.session, kPickerSessionRole);
+                row->setData(chat.missionId, kPickerMissionRole);
                 row->setData(open, kPickerOpenRole);
+                if (chat.archived)
+                    row->setData(QStringLiteral("已归档"),
+                                 kPickerHintRole);
                 QStringList tipParts{name,
                                      statusLabel(chat.status,
                                                  chat.unread)};
+                if (chat.isMissionMember())
+                    tipParts << "Mission：" + chat.missionTitle +
+                                    (chat.handle.isEmpty()
+                                         ? QString()
+                                         : " · @" + chat.handle);
                 if (!chat.project.isEmpty()) tipParts << chat.project;
                 if (!chat.cwd.isEmpty()) tipParts << chat.cwd;
                 row->setToolTip(tipParts.join(" · "));
                 row->setEditable(false);
                 pickerModel_->appendRow(row);
+            };
+            for (const ChatInfo &chat : direct) addChatRow(chat);
+            for (const MissionRows &rows : missionRows) {
+                const MissionInfo &mission = rows.mission;
+                auto *header = new QStandardItem(
+                    QIcon(tintedPixmap(
+                        "message-square.svg",
+                        missionPhaseColor(mission.phase, mission.state),
+                        36, 2.75)),
+                    mission.title);
+                header->setData("mission", kPickerKindRole);
+                header->setData(id, kPickerHostRole);
+                header->setData(mission.id, kPickerMissionRole);
+                QString hint =
+                    missionPhaseLabel(mission.phase, mission.state);
+                if (!mission.asks.isEmpty())
+                    hint += QString(" · %1 个问题")
+                                .arg(mission.asks.size());
+                header->setData(hint, kPickerHintRole);
+                header->setData(
+                    mission.asks.isEmpty()
+                        ? missionPhaseColor(mission.phase,
+                                            mission.state)
+                        : QColor(0xe0, 0x7b, 0x00),
+                    kPickerHintColorRole);
+                QStringList tip{"Mission", name};
+                if (!mission.crew.isEmpty()) tip << mission.crew;
+                if (!mission.project.isEmpty()) tip << mission.project;
+                tip << "点击打开成员会话";
+                header->setToolTip(tip.join(" · "));
+                header->setEditable(false);
+                pickerModel_->appendRow(header);
+                for (const AskInfo &ask : rows.asks) {
+                    auto *row = new QStandardItem(ask.prompt);
+                    row->setData("ask", kPickerKindRole);
+                    row->setData(id, kPickerHostRole);
+                    row->setData(mission.id, kPickerMissionRole);
+                    row->setData(ask.from, kPickerAskRole);
+                    QString sub = "@" + ask.from + " 待回答";
+                    if (!ask.choices.isEmpty())
+                        sub += " · " + ask.choices.join(" / ");
+                    sub += " · 点击打开其会话";
+                    row->setData(sub, kPickerSubRole);
+                    row->setToolTip(mission.title + " · " + ask.prompt);
+                    row->setEditable(false);
+                    pickerModel_->appendRow(row);
+                }
+                for (const ChatInfo &chat : rows.members)
+                    addChatRow(chat);
+            }
+            if (!shownArchived.isEmpty()) {
+                auto *section =
+                    new QStandardItem(QStringLiteral("已归档"));
+                section->setData("section", kPickerKindRole);
+                section->setData(id, kPickerHostRole);
+                section->setToolTip(
+                    "点击已归档会话可恢复并打开（仅本机）");
+                section->setEditable(false);
+                pickerModel_->appendRow(section);
+                for (const ChatInfo &chat : shownArchived)
+                    addChatRow(chat);
             }
         }
         if (pickerModel_->rowCount() == 0) {
@@ -3223,7 +3698,10 @@ private:
             QStandardItem *item = pickerModel_->item(r);
             QString key = item->data(kPickerKindRole).toString() + "|" +
                           item->data(kPickerHostRole).toString() + "|" +
-                          item->data(kPickerSessionRole).toString();
+                          item->data(kPickerSessionRole).toString() +
+                          "|" +
+                          item->data(kPickerMissionRole).toString() +
+                          "|" + item->data(kPickerAskRole).toString();
             if (!selKey.isEmpty() && key == selKey) select = r;
             if (firstChat < 0 &&
                 item->data(kPickerKindRole).toString() == "chat")
@@ -3277,9 +3755,32 @@ private:
         QString kind = idx.data(kPickerKindRole).toString();
         QString host = idx.data(kPickerHostRole).toString();
         if (kind == "chat") {
-            const ChatInfo *chat = findChat(
-                host, idx.data(kPickerSessionRole).toString());
+            QString session = idx.data(kPickerSessionRole).toString();
+            if (!findChat(host, session)) {
+                if (const ChatInfo *archived =
+                        findArchived(host, session)) {
+                ChatInfo copy = *archived;
+                closePicker(false);
+                    QTimer::singleShot(0, this, [this, copy] {
+                        restoreArchived(copy);
+                    });
+                    return;
+                }
+            }
+            const ChatInfo *chat = findChat(host, session);
             if (!chat) return;
+            ChatInfo copy = *chat;
+            closePicker(false);
+            QTimer::singleShot(0, this,
+                               [this, copy] { openChat(copy); });
+        } else if (kind == "mission" || kind == "ask") {
+            const ChatInfo *chat = missionOpenTarget(
+                host, idx.data(kPickerMissionRole).toString(),
+                idx.data(kPickerAskRole).toString());
+            if (!chat) {
+                showToast("该 Mission 暂无可打开的成员会话");
+                return;
+            }
             ChatInfo copy = *chat;
             closePicker(false);
             QTimer::singleShot(0, this,
@@ -3424,6 +3925,37 @@ private:
         for (const auto &chat : chatsByHost_.value(host))
             if (chat.session == session) return &chat;
         return nullptr;
+    }
+    const ChatInfo *findArchived(const QString &host,
+                                 const QString &session) {
+        for (const auto &chat : archivedByHost_.value(host))
+            if (chat.session == session) return &chat;
+        return nullptr;
+    }
+    const MissionInfo *findMission(const QString &host,
+                                   const QString &missionId) {
+        for (const auto &mission : missionsByHost_.value(host))
+            if (mission.id == missionId) return &mission;
+        return nullptr;
+    }
+    // The member a mission/ask row opens: the asker for an ask,
+    // else needsYou first, then lead, then roster order.
+    const ChatInfo *missionOpenTarget(const QString &host,
+                                      const QString &missionId,
+                                      const QString &asker = {}) {
+        const MissionInfo *mission = findMission(host, missionId);
+        if (!mission) return nullptr;
+        const ChatInfo *lead = nullptr, *first = nullptr;
+        for (const QString &sid : mission->memberSessions) {
+            const ChatInfo *chat = findChat(host, sid);
+            if (!chat) continue;
+            if (!first) first = chat;
+            if (!asker.isEmpty() && chat->handle == asker) return chat;
+            if (chat->status == "needsYou" && asker.isEmpty())
+                return chat;
+            if (chat->lead && !lead) lead = chat;
+        }
+        return lead ? lead : first;
     }
 
     // ---- session tabs & split view ----
@@ -4016,6 +4548,11 @@ private:
                 PaletteItem item;
                 item.title = chat.title;
                 QStringList parts{"会话", hostName};
+                if (chat.isMissionMember())
+                    parts << "Mission：" + chat.missionTitle +
+                                 (chat.handle.isEmpty()
+                                      ? QString()
+                                      : " · @" + chat.handle);
                 if (!chat.project.isEmpty()) parts << chat.project;
                 if (!chat.cwd.isEmpty()) parts << chat.cwd;
                 item.subtitle = parts.join(" · ");
@@ -4028,8 +4565,46 @@ private:
                     statusColor(chat.status, chat.unread, flashOn_)));
                 item.search = item.title + " " + item.subtitle + " " +
                               chat.runtime +
-                              " session chat agent terminal 会话";
+                              " session chat agent terminal mission 会话";
                 item.run = [this, chat] { openChat(chat); };
+                items.append(item);
+            }
+            // Pending mission asks: open the asker's session.
+            for (const MissionInfo &mission :
+                 missionsByHost_.value(hostId)) {
+                for (const AskInfo &ask : mission.asks) {
+                    const ChatInfo *target = missionOpenTarget(
+                        hostId, mission.id, ask.from);
+                    if (!target) continue;
+                    ChatInfo chat = *target;
+                    PaletteItem item;
+                    item.title = ask.prompt;
+                    item.subtitle = "Mission 待回答 · " + hostName +
+                                    " · " + mission.title + " · @" +
+                                    ask.from;
+                    item.hint = "需要决定";
+                    item.icon = QIcon(tintedPixmap(
+                        "message-square.svg", QColor(0xe0, 0x7b, 0x00)));
+                    item.search = item.title + " " + item.subtitle +
+                                  " mission ask question 待回答 问题";
+                    item.run = [this, chat] { openChat(chat); };
+                    items.append(item);
+                }
+            }
+            // Archived (local only): restore + open.
+            for (const ChatInfo &chat : archivedByHost_.value(hostId)) {
+                PaletteItem item;
+                item.title = chat.title;
+                item.subtitle = "已归档会话 · " + hostName +
+                                (chat.project.isEmpty()
+                                     ? QString()
+                                     : " · " + chat.project);
+                item.hint = "恢复归档";
+                item.icon = QIcon(tintedPixmap(
+                    "bot.svg", QColor(0xc3, 0xc6, 0xcf)));
+                item.search = item.title + " " + item.subtitle +
+                              " archived restore 已归档 恢复";
+                item.run = [this, chat] { restoreArchived(chat); };
                 items.append(item);
             }
         }
@@ -4220,6 +4795,7 @@ private:
     SessionPane *makePane(const QString &host, const QString &session,
                           const QString &title) {
         auto *pane = new SessionPane(host, session, title, this);
+        pane->term->setPalette(hostPalettes_.value(host));
         pane->term->setTerminalFont(termFont_);
         pane->term->setAutoCopy(autoCopy_);
         // Pane FocusIn tracking: application event filter.
@@ -4568,6 +5144,9 @@ private:
                     headerAdded = true;
                 }
                 QString label = chat.title +
+                    (chat.isMissionMember()
+                         ? "（Mission：" + chat.missionTitle + "）"
+                         : "") +
                     (existing ? "（移入分屏）" : "") +
                     (chat.status == "stopped" ? "（已停止）" : "");
                 menu.addAction(
@@ -4599,35 +5178,7 @@ private:
         const ChatInfo *found =
             pane ? findChat(pane->host, pane->session) : nullptr;
         if (found) {
-            ChatInfo chat = *found;
-            if (chat.status == "stopped")
-                menu.addAction(runnerIcon("play.svg"), "恢复会话",
-                               this, [this, chat] {
-                    sendCommand({{"cmd", "resumeSession"},
-                                 {"host", chat.host},
-                                 {"session", chat.session},
-                                 {"cols", newSessionCols()},
-                                 {"rows", newSessionRows()}});
-                });
-            menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
-                           [this, chat] {
-                bool ok = false;
-                QString name = framelessInput(this, "重命名", "新名称：",
-                                              chat.title, &ok);
-                if (ok && !name.trimmed().isEmpty())
-                    sendCommand({{"cmd", "renameChat"},
-                                 {"host", chat.host},
-                                 {"tab", chat.tab},
-                                 {"name", name.trimmed()}});
-            });
-            menu.addAction("删除（归档）…", this, [this, chat] {
-                if (framelessMessage(this, "删除",
-                        "归档「" + chat.title + "」？",
-                        {"归档", "取消"}) == 0)
-                    sendCommand({{"cmd", "deleteChat"},
-                                 {"host", chat.host},
-                                 {"tab", chat.tab}});
-            });
+            addSessionActions(menu, *found, false);
             menu.addSeparator();
         }
         menu.addAction("向右分屏…", this,
@@ -4663,6 +5214,13 @@ private:
             for (const auto &c : chats)
                 if (c.session == pane->session) { chat = &c; break; }
             if (!chat) {
+                // Restart retarget: a stale overview may not know
+                // the new session id yet; keep the pane briefly.
+                qint64 guard = pruneGuard_.value(
+                    host + "|" + pane->session, 0);
+                if (guard > QDateTime::currentMSecsSinceEpoch())
+                    continue;
+                pruneGuard_.remove(host + "|" + pane->session);
                 closePane(pane);
                 continue;
             }
@@ -4778,24 +5336,105 @@ private:
                          {"name", hostNames_.value(host)}, {"pin", pin.trimmed()}});
     }
 
-    void showSessionContextMenu(const ChatInfo &chat,
-                                const QPoint &global) {
-        QMenu menu(this);
-        menu.addAction("打开", this, [this, chat] {
-            closePicker(false);
-            openChat(chat);
-        });
-        menu.addAction(runnerIcon("split-right.svg"),
-                       "在右侧分屏打开", this, [this, chat] {
-                           closePicker(false);
-                           openInSplit(chat, Qt::Horizontal);
-                       });
-        menu.addAction(runnerIcon("split-down.svg"),
-                       "在下方分屏打开", this, [this, chat] {
-                           closePicker(false);
-                           openInSplit(chat, Qt::Vertical);
-                       });
-        if (chat.status == "stopped")
+    // ---- session actions (fork/restart/stop/restore) ----
+    // Availability from session_actions_logic (protocol facts);
+    // destructive stop always confirms, restart confirms while
+    // work is in flight.
+    session_actions_logic::Actions actionsFor(const ChatInfo &chat) {
+        session_actions_logic::SessionFacts facts;
+        facts.kind = chat.kind.toStdString();
+        facts.status = chat.status.toStdString();
+        facts.archived = chat.archived;
+        facts.missionMember = chat.isMissionMember();
+        facts.hasTab = !chat.tab.isEmpty();
+        facts.localHost = chat.host == "local";
+        facts.forkable = chat.forkable;
+        return session_actions_logic::availableActions(facts);
+    }
+    void forkSession(const ChatInfo &chat) {
+        if (!ensureConnected(chat.host)) return;
+        sendCommand({{"cmd", "forkSession"}, {"host", chat.host},
+                     {"session", chat.session},
+                     {"cols", newSessionCols()},
+                     {"rows", newSessionRows()}});
+        showToast("正在派生「" + chat.title + "」…");
+    }
+    void restartSession(const ChatInfo &chat) {
+        if (!ensureConnected(chat.host)) return;
+        if (actionsFor(chat).confirmRestart &&
+            framelessMessage(
+                this, "重启会话",
+                "重启「" + chat.title +
+                    "」？当前运行将被终止，之后以新进程继续该会话。",
+                {"重启", "取消"}) != 0)
+            return;
+        pendingRestartHost_ = chat.host;
+        pendingRestartSession_ = chat.session;
+        sendCommand({{"cmd", "restartSession"}, {"host", chat.host},
+                     {"session", chat.session},
+                     {"cols", newSessionCols()},
+                     {"rows", newSessionRows()}});
+    }
+    void stopSession(const ChatInfo &chat) {
+        if (!ensureConnected(chat.host)) return;
+        QString text = "停止「" + chat.title +
+                       "」？当前运行将被终止；会话保留，可之后恢复。";
+        if (chat.isMissionMember())
+            text += "\n这是 Mission「" + chat.missionTitle +
+                    "」的成员，停止可能影响该 Mission。";
+        if (framelessMessage(this, "停止会话", text,
+                             {"停止", "取消"}) != 0)
+            return;
+        sendCommand({{"cmd", "stopSession"}, {"host", chat.host},
+                     {"session", chat.session}});
+    }
+    void restoreArchived(const ChatInfo &chat) {
+        if (!ensureConnected(chat.host)) return;
+        pendingOpenHost_ = chat.host;
+        pendingOpenSession_ = chat.session;
+        sendCommand({{"cmd", "unarchiveSession"}, {"host", chat.host},
+                     {"session", chat.session}});
+        showToast("正在恢复「" + chat.title + "」…");
+    }
+    // Shared action block for picker + tab context menus.
+    // `openActions` adds 打开/分屏 (picker); tab menu has its own
+    // split/close block instead.
+    void addSessionActions(QMenu &menu, const ChatInfo &chat,
+                           bool openActions) {
+        auto actions = actionsFor(chat);
+        if (chat.archived) {
+            if (actions.restoreArchived)
+                menu.addAction(runnerIcon("play.svg"),
+                               "恢复归档并打开", this,
+                               [this, chat] {
+                                   closePicker(false);
+                                   restoreArchived(chat);
+                               });
+            else {
+                QAction *none = menu.addAction(
+                    "远程节点不支持恢复归档");
+                none->setEnabled(false);
+            }
+            return;
+        }
+        if (openActions) {
+            menu.addAction("打开", this, [this, chat] {
+                closePicker(false);
+                openChat(chat);
+            });
+            menu.addAction(runnerIcon("split-right.svg"),
+                           "在右侧分屏打开", this, [this, chat] {
+                               closePicker(false);
+                               openInSplit(chat, Qt::Horizontal);
+                           });
+            menu.addAction(runnerIcon("split-down.svg"),
+                           "在下方分屏打开", this, [this, chat] {
+                               closePicker(false);
+                               openInSplit(chat, Qt::Vertical);
+                           });
+            menu.addSeparator();
+        }
+        if (actions.resume)
             menu.addAction(runnerIcon("play.svg"), "恢复会话", this,
                            [this, chat] {
                 sendCommand({{"cmd", "resumeSession"},
@@ -4804,22 +5443,52 @@ private:
                              {"cols", newSessionCols()},
                              {"rows", newSessionRows()}});
             });
-        menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
-                       [this, chat] {
-            bool ok = false;
-            QString name = framelessInput(this, "重命名", "新名称：",
-                                          chat.title, &ok);
-            if (ok && !name.trimmed().isEmpty())
-                sendCommand({{"cmd", "renameChat"}, {"host", chat.host},
-                             {"tab", chat.tab},
-                             {"name", name.trimmed()}});
-        });
-        menu.addAction("删除（归档）…", this, [this, chat] {
-            if (framelessMessage(this, "删除",
-                    "归档「" + chat.title + "」？", {"归档", "取消"}) == 0)
-                sendCommand({{"cmd", "deleteChat"}, {"host", chat.host},
-                             {"tab", chat.tab}});
-        });
+        if (actions.fork)
+            menu.addAction("Fork（派生新会话）", this,
+                           [this, chat] {
+                               closePicker(false);
+                               forkSession(chat);
+                           });
+        if (actions.restart)
+            menu.addAction(runnerIcon("refresh-cw.svg"),
+                           "重启会话…", this, [this, chat] {
+                               closePicker(false);
+                               restartSession(chat);
+                           });
+        if (actions.stop)
+            menu.addAction("停止会话…", this, [this, chat] {
+                closePicker(false);
+                stopSession(chat);
+            });
+        if (actions.rename)
+            menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
+                           [this, chat] {
+                bool ok = false;
+                QString name = framelessInput(this, "重命名", "新名称：",
+                                              chat.title, &ok);
+                if (ok && !name.trimmed().isEmpty())
+                    sendCommand({{"cmd", "renameChat"},
+                                 {"host", chat.host},
+                                 {"tab", chat.tab},
+                                 {"session", chat.session},
+                                 {"name", name.trimmed()}});
+            });
+        if (actions.archive)
+            menu.addAction("删除（归档）…", this, [this, chat] {
+                if (framelessMessage(this, "删除",
+                        "归档「" + chat.title + "」？",
+                        {"归档", "取消"}) == 0)
+                    sendCommand({{"cmd", "deleteChat"},
+                                 {"host", chat.host},
+                                 {"tab", chat.tab},
+                                 {"session", chat.session}});
+            });
+    }
+
+    void showSessionContextMenu(const ChatInfo &chat,
+                                const QPoint &global) {
+        QMenu menu(this);
+        addSessionActions(menu, chat, true);
         menu.exec(global);
     }
 };

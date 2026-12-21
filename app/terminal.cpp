@@ -34,22 +34,38 @@
 #endif
 #include <ghostty/vt.h>
 
-// Rosé Pine Dawn (upstream Runner Light terminal palette).
-static const QColor kBg(0xf5, 0xf1, 0xeb);
-static const QColor kFg(0x57, 0x52, 0x79);
-static const QColor kCursor(0x57, 0x52, 0x79);
-static const QColor kSelection(0xdf, 0xda, 0xd9);
+// Rosé Pine Dawn (upstream Runner Light terminal palette): the
+// fallback when a host's Overview carries no terminalPalette
+// (older hosts, and the local daemon, which has no palette
+// getter). Hosts that do send one override it per pane.
 static const QColor kSearchHit(0xf6, 0xc1, 0x77);     // gold, translucent use
 static const QColor kSearchCurrent(0xea, 0x9d, 0x34); // gold
-static const GhosttyColorRgb kAnsi[16] = {
-    {0xf2, 0xe9, 0xe1}, {0xb4, 0x63, 0x7a}, {0x28, 0x69, 0x83},
-    {0xea, 0x9d, 0x34}, {0x56, 0x94, 0x9f}, {0x90, 0x7a, 0xa9},
-    {0xd7, 0x82, 0x7e}, {0x57, 0x52, 0x79}, {0x98, 0x93, 0xa5},
-    {0xb4, 0x63, 0x7a}, {0x28, 0x69, 0x83}, {0xea, 0x9d, 0x34},
-    {0x56, 0x94, 0x9f}, {0x90, 0x7a, 0xa9}, {0xd7, 0x82, 0x7e},
-    {0x57, 0x52, 0x79}};
+
+using Palette = session_actions_logic::Palette;
+using Rgb = session_actions_logic::Rgb;
+
+static Palette defaultPalette() {
+    Palette p;
+    p.valid = true;
+    p.background = {0xf5, 0xf1, 0xeb};
+    p.foreground = {0x57, 0x52, 0x79};
+    p.cursor = {0x57, 0x52, 0x79};
+    p.cursorAccent = {0xf5, 0xf1, 0xeb};
+    p.selection = {0xdf, 0xda, 0xd9};
+    p.ansi = {Rgb{0xf2, 0xe9, 0xe1}, Rgb{0xb4, 0x63, 0x7a},
+              Rgb{0x28, 0x69, 0x83}, Rgb{0xea, 0x9d, 0x34},
+              Rgb{0x56, 0x94, 0x9f}, Rgb{0x90, 0x7a, 0xa9},
+              Rgb{0xd7, 0x82, 0x7e}, Rgb{0x57, 0x52, 0x79},
+              Rgb{0x98, 0x93, 0xa5}, Rgb{0xb4, 0x63, 0x7a},
+              Rgb{0x28, 0x69, 0x83}, Rgb{0xea, 0x9d, 0x34},
+              Rgb{0x56, 0x94, 0x9f}, Rgb{0x90, 0x7a, 0xa9},
+              Rgb{0xd7, 0x82, 0x7e}, Rgb{0x57, 0x52, 0x79}};
+    return p;
+}
 
 static QColor toQColor(GhosttyColorRgb c) { return QColor(c.r, c.g, c.b); }
+static QColor toQColor(Rgb c) { return QColor(c.r, c.g, c.b); }
+static GhosttyColorRgb toGhostty(Rgb c) { return {c.r, c.g, c.b}; }
 
 static GhosttyMods toMods(Qt::KeyboardModifiers mods) {
     GhosttyMods out = 0;
@@ -69,8 +85,15 @@ static void onWritePty(GhosttyTerminal, void *userdata, const uint8_t *data,
     emit self->inputBytes(
         QByteArray(reinterpret_cast<const char *>(data), int(len)));
 }
-static bool onColorScheme(GhosttyTerminal, void *, GhosttyColorScheme *out) {
-    *out = GHOSTTY_COLOR_SCHEME_LIGHT;
+static bool onColorScheme(GhosttyTerminal, void *userdata,
+                          GhosttyColorScheme *out) {
+    // Follow the effective palette: a dark host palette must
+    // report dark so programs pick matching variants.
+    auto *self = static_cast<TerminalWidget *>(userdata);
+    Palette p = self->palette();
+    if (!p.valid) p = defaultPalette();
+    *out = p.isDark() ? GHOSTTY_COLOR_SCHEME_DARK
+                      : GHOSTTY_COLOR_SCHEME_LIGHT;
     return true;
 }
 static bool onSize(GhosttyTerminal, void *userdata, GhosttySizeReportSize *out) {
@@ -252,15 +275,23 @@ void TerminalWidget::createTerminal() {
                             uint32_t(cellW_), uint32_t(cellH_));
 }
 
+void TerminalWidget::setPalette(const Palette &palette) {
+    if (palette_ == palette) return; // overview ticks: no flicker
+    palette_ = palette;
+    if (term_) applyTheme();
+    update();
+}
+
 void TerminalWidget::applyTheme() {
-    GhosttyColorRgb fg{0x57, 0x52, 0x79};
-    GhosttyColorRgb bg{0xf5, 0xf1, 0xeb};
-    GhosttyColorRgb cursor{0x57, 0x52, 0x79};
+    Palette p = palette_.valid ? palette_ : defaultPalette();
+    GhosttyColorRgb fg = toGhostty(p.foreground);
+    GhosttyColorRgb bg = toGhostty(p.background);
+    GhosttyColorRgb cursor = toGhostty(p.cursor);
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &fg);
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &bg);
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor);
     GhosttyColorRgb palette[256];
-    for (int i = 0; i < 16; ++i) palette[i] = kAnsi[i];
+    for (int i = 0; i < 16; ++i) palette[i] = toGhostty(p.ansi[i]);
     for (int i = 0; i < 216; ++i) {
         auto ch = [](int v) { return uint8_t(v == 0 ? 0 : 55 + 40 * v); };
         palette[16 + i] = {ch(i / 36), ch((i / 6) % 6), ch(i % 6)};
@@ -721,7 +752,9 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     GhosttyRenderStateColors colors{};
     colors.size = sizeof(colors);
-    QColor bg = kBg, fg = kFg;
+    Palette pal = palette_.valid ? palette_ : defaultPalette();
+    QColor bg = toQColor(pal.background), fg = toQColor(pal.foreground);
+    QColor selection = toQColor(pal.selection);
     if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_COLORS,
                                  &colors) == GHOSTTY_SUCCESS) {
         bg = toQColor(colors.background);
@@ -811,7 +844,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE)
                 std::swap(drawBg, drawFg);
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
-            if (selected) drawBg = kSelection;
+            if (selected) drawBg = selection;
             CellDraw cell;
             cell.rect = cellRect;
             cell.bg = drawBg;
@@ -947,7 +980,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     // Hover link underline (Ctrl held: pointer cursor set in move).
     if (hoverLink_.row >= 0 && ctrlHeld_) {
-        painter.setPen(kFg);
+        painter.setPen(fg);
         int y = (hoverLink_.row + 1) * cellH_ - 2;
         painter.drawLine(hoverLink_.startCol * cellW_, y,
                          hoverLink_.endCol * cellW_ - 1, y);
@@ -960,7 +993,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QRect cellRect(cx * cellW_, cy * cellH_, cellW_, cellH_);
         QColor cursorColor = colors.cursor_has_value
                                  ? toQColor(colors.cursor)
-                                 : kCursor;
+                                 : toQColor(pal.cursor);
         switch (cursor.visual_style) {
         case GHOSTTY_CURSOR_STYLE_BAR:
             painter.fillRect(QRect(cellRect.x(), cellRect.y(), 2, cellH_),
@@ -975,7 +1008,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             painter.setPen(cursorColor);
             painter.drawRect(cellRect.adjusted(0, 0, -1, -1));
             break;
-        default: { // block: redraw the cell glyph in bg color
+        default: { // block: redraw glyph in cursor-accent colour
             painter.fillRect(cellRect, cursorColor);
             QVector<int> colOfChar;
             QString row = rowText(cy, &colOfChar);
@@ -984,7 +1017,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 if (colOfChar[i] == cx) { text = row.mid(i, 1); break; }
             if (!text.trimmed().isEmpty()) {
                 painter.setFont(font_);
-                painter.setPen(bg);
+                painter.setPen(toQColor(pal.cursorAccent));
                 painter.drawText(cellRect.x(), cellRect.y() + baseline, text);
             }
             break;
@@ -999,8 +1032,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             w += ghostty_unicode_codepoint_width(cp);
         QRect rect(cursorCol_ * cellW_, cursorRow_ * cellH_,
                    qMax(cellW_, w * cellW_), cellH_);
-        painter.fillRect(rect, kSelection);
-        painter.setPen(kFg);
+        painter.fillRect(rect, selection);
+        painter.setPen(fg);
         QFont underline = font_;
         underline.setUnderline(true);
         painter.setFont(underline);

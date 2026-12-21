@@ -159,11 +159,41 @@ pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool) {
     (status.into(), unread)
 }
 
+fn entry_title(entry: &Value, fallback: &str) -> String {
+    entry["title"].as_str()
+        .filter(|t| !t.is_empty())
+        .or_else(|| entry["live_title"].as_str().filter(|t| !t.is_empty()))
+        .or_else(|| entry["display_name"].as_str().filter(|t| !t.is_empty()))
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Local MissionPhase is snake_case; companion wire is camelCase.
+fn map_phase(phase: &str) -> &str {
+    match phase {
+        "needs_you" => "needsYou",
+        other => other, // failed/interrupted/working/settled/ended
+    }
+}
+
 /// Build a companion-shaped overview from daemon list responses.
 /// `projects`: project_list result; `entries`:
 /// session_list_recent_direct result; `statuses`:
-/// session_status_snapshot result (map session -> AgentStatus).
-pub fn synthesize_overview(projects: &Value, entries: &Value, statuses: &Value) -> Value {
+/// session_status_snapshot result (map session -> AgentStatus);
+/// `mission_snapshots`: mission_status result per mission
+/// (MissionStatusSnapshot: mission/phase/crew/sessions/
+/// pending_asks); `archived`: session_list_archived result.
+/// All tolerant: missing/malformed parts degrade to empty, never
+/// fail the whole overview. No terminalPalette: the daemon has
+/// no palette getter (terminal_palette is an app->daemon setter),
+/// so the UI falls back to its built-in palette for 本机.
+pub fn synthesize_overview(
+    projects: &Value,
+    entries: &Value,
+    statuses: &Value,
+    mission_snapshots: &[Value],
+    archived: &Value,
+) -> Value {
     let mut project_rows = Vec::new();
     if let Some(list) = projects.as_array() {
         for p in list {
@@ -180,11 +210,7 @@ pub fn synthesize_overview(projects: &Value, entries: &Value, statuses: &Value) 
             if entry["archived_at"].is_string() { continue; }
             let runtime = entry["agent_runtime"].as_str().unwrap_or("");
             let kind = if runtime == "shell" { "shell" } else { "chat" };
-            let title = entry["title"].as_str()
-                .filter(|t| !t.is_empty())
-                .or_else(|| entry["live_title"].as_str().filter(|t| !t.is_empty()))
-                .or_else(|| entry["display_name"].as_str())
-                .unwrap_or(id);
+            let title = entry_title(entry, id);
             let (status, unread) = map_status(
                 statuses.get(id),
                 entry["status"].as_str().unwrap_or(""),
@@ -197,6 +223,7 @@ pub fn synthesize_overview(projects: &Value, entries: &Value, statuses: &Value) 
                 "cwd": entry["cwd"],
                 "unread": unread,
                 "resumable": entry["resumable"],
+                "forkable": entry["forkable"],
             }));
             tabs.push(json!({
                 "id": id,
@@ -207,10 +234,100 @@ pub fn synthesize_overview(projects: &Value, entries: &Value, statuses: &Value) 
             }));
         }
     }
+    // Missions: member sessions join the sessions map (kind
+    // agent/shell) so picker/tabs/notifications treat them like
+    // any session; asks ride along for visibility.
+    let mut missions = Vec::new();
+    for snapshot in mission_snapshots {
+        let mission = &snapshot["mission"];
+        let Some(mission_id) = mission["id"].as_str() else { continue };
+        if mission["archived_at"].is_string() { continue; }
+        let mut members = Vec::new();
+        let mut shells = Vec::new();
+        if let Some(rows) = snapshot["sessions"].as_array() {
+            for row in rows {
+                let Some(id) = row["id"].as_str() else { continue };
+                let runtime = row["runtime"].as_str().unwrap_or("");
+                let handle = row["handle"].as_str().unwrap_or("");
+                let is_shell = runtime == "shell";
+                if is_shell {
+                    shells.push(json!(id));
+                } else {
+                    members.push(json!({
+                        "handle": handle, "session": id,
+                        "lead": row["lead"].as_bool().unwrap_or(false),
+                    }));
+                }
+                if !sessions.contains_key(id) {
+                    let title = row["live_title"].as_str()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(if handle.is_empty() { id } else { handle });
+                    let (status, unread) = map_status(
+                        statuses.get(id),
+                        row["status"].as_str().unwrap_or(""),
+                    );
+                    sessions.insert(id.to_string(), json!({
+                        "title": title,
+                        "status": status,
+                        "kind": if is_shell { "shell" } else { "agent" },
+                        "runtime": runtime,
+                        "cwd": row["cwd"],
+                        "unread": unread,
+                    }));
+                }
+            }
+        }
+        let mut asks = Vec::new();
+        if let Some(list) = snapshot["pending_asks"].as_array() {
+            for ask in list {
+                asks.push(json!({
+                    "question": ask["question_id"],
+                    "from": ask["asker"],
+                    "prompt": ask["prompt"],
+                    "choices": ask["choices"],
+                }));
+            }
+        }
+        let phase = snapshot["phase"].as_str().map(map_phase);
+        missions.push(json!({
+            "id": mission_id,
+            "project": mission["project_id"],
+            "title": mission["title"].as_str().unwrap_or(mission_id),
+            "crew": snapshot["crew"]["name"].as_str().unwrap_or(""),
+            "state": if mission["status"].as_str() == Some("running") {
+                "running"
+            } else {
+                "stopped"
+            },
+            "pinned": !mission["pinned_at"].is_null(),
+            "members": members,
+            "asks": asks,
+            "shells": shells,
+            "phase": phase,
+            "cwd": mission["cwd"],
+        }));
+    }
+    // Archived direct sessions (restore entry point; companion
+    // hosts never send this).
+    let mut archived_rows = Vec::new();
+    if let Some(list) = archived.as_array() {
+        for entry in list {
+            let Some(id) = entry["session_id"].as_str() else { continue };
+            archived_rows.push(json!({
+                "session": id,
+                "title": entry_title(entry, id),
+                "runtime": entry["agent_runtime"],
+                "cwd": entry["cwd"],
+                "project": entry["project_id"],
+            }));
+        }
+    }
     json!({
         "projects": project_rows,
         "sessions": Value::Object(sessions),
         "tabs": tabs,
+        "missions": missions,
+        "archived": archived_rows,
     })
 }
 
@@ -290,8 +407,12 @@ struct Session {
     latest_projects: Value,
     latest_entries: Value,
     latest_statuses: Value,
+    latest_mission_snapshots: Vec<Value>,
+    latest_archived: Value,
     session_kinds: HashMap<String, String>,
     overview_parts: u8, // bitmask of parts received this round
+    overview_round: u64,
+    pending_missions: usize, // mission_status replies still owed
     last_overview: Instant,
     app_version: String,
     pending_role_start: Option<(String, u64, u64, Option<String>, Option<String>)>,
@@ -316,21 +437,58 @@ impl Session {
         self.send(&Frame::json(REQUEST, &call))
     }
 
+    // One overview round: projects + direct entries + statuses +
+    // mission list + archived list, then one mission_status per
+    // live mission (members + pending asks). Local pipe only;
+    // tags carry the round so a slow reply from a superseded
+    // round can never corrupt the current one.
     fn request_overview(&mut self) {
+        self.overview_round += 1;
+        let round = self.overview_round;
         self.overview_parts = 0;
-        let _ = self.request("project_list", json!({}), "overview:projects");
-        let _ = self.request("session_list_recent_direct", json!({}), "overview:entries");
-        let _ = self.request("session_status_snapshot", json!({}), "overview:statuses");
+        self.pending_missions = 0;
+        self.latest_mission_snapshots.clear();
+        let tag = |part: &str| format!("overview:{round}:{part}");
+        let _ = self.request("project_list", json!({}), &tag("projects"));
+        let _ = self.request("session_list_recent_direct", json!({}), &tag("entries"));
+        let _ = self.request("session_status_snapshot", json!({}), &tag("statuses"));
+        let _ = self.request("mission_list", json!({"crew_id": Value::Null}),
+                             &tag("missions"));
+        let _ = self.request("session_list_archived", json!({}), &tag("archived"));
         self.last_overview = Instant::now();
     }
 
     fn maybe_emit_overview(&mut self) {
-        if self.overview_parts == 0b111 {
+        if self.overview_parts == 0b11111 && self.pending_missions == 0 {
             self.overview_parts = 0;
             let overview = synthesize_overview(
-                &self.latest_projects, &self.latest_entries, &self.latest_statuses);
+                &self.latest_projects, &self.latest_entries,
+                &self.latest_statuses, &self.latest_mission_snapshots,
+                &self.latest_archived);
             crate::emit(json!({"event":"overview","host":LOCAL_HOST,"overview":overview}));
         }
+    }
+
+    /// Parse "overview:{round}:{part}" -> part, current round only.
+    fn overview_part<'a>(&self, tag: &'a str) -> Option<&'a str> {
+        let rest = tag.strip_prefix("overview:")?;
+        let (round, part) = rest.split_once(':')?;
+        if round.parse::<u64>().ok()? != self.overview_round {
+            return None;
+        }
+        Some(part)
+    }
+
+    fn overview_part_done(&mut self, part: &str) {
+        self.overview_parts |= match part {
+            "projects" => 0b00001,
+            "entries" => 0b00010,
+            "statuses" => 0b00100,
+            "missions" => 0b01000,
+            "archived" => 0b10000,
+            _ => 0,
+        };
+        self.maybe_emit_overview();
     }
 
     fn attach(&mut self, session: &str) {
@@ -382,50 +540,82 @@ impl Session {
                     if !tag.starts_with("overview:") && tag != "appVersion" {
                         emit_error(&tag, message);
                     }
-                    if tag.starts_with("overview:") {
-                        // Degrade: synthesize from whatever we have.
-                        self.overview_parts |= match tag.as_str() {
-                            "overview:projects" => 0b001,
-                            "overview:entries" => 0b010,
-                            _ => 0b100,
-                        };
-                        self.maybe_emit_overview();
+                    if let Some(part) = self.overview_part(&tag).map(String::from) {
+                        // Degrade: synthesize from whatever we have
+                        // (older daemon without mission/archived ops
+                        // still yields a direct-session overview).
+                        if part.starts_with("mission:") {
+                            self.pending_missions =
+                                self.pending_missions.saturating_sub(1);
+                            self.maybe_emit_overview();
+                        } else {
+                            self.overview_part_done(&part);
+                        }
                     }
                     return Ok(());
                 }
                 let value = result.get("Ok").cloned().unwrap_or(Value::Null);
-                match tag.as_str() {
-                    "overview:projects" => {
-                        self.latest_projects = value;
-                        self.overview_parts |= 0b001;
-                        self.maybe_emit_overview();
-                    }
-                    "overview:entries" => {
-                        if let Some(list) = value.as_array() {
-                            self.session_kinds = list.iter()
-                                .filter_map(|e| Some((
-                                    e["session_id"].as_str()?.to_string(),
-                                    e["agent_runtime"].as_str()
-                                        .unwrap_or("").to_string())))
-                                .collect();
+                if let Some(part) = self.overview_part(&tag).map(String::from) {
+                    match part.as_str() {
+                        "projects" => self.latest_projects = value,
+                        "entries" => {
+                            if let Some(list) = value.as_array() {
+                                self.session_kinds = list.iter()
+                                    .filter_map(|e| Some((
+                                        e["session_id"].as_str()?.to_string(),
+                                        e["agent_runtime"].as_str()
+                                            .unwrap_or("").to_string())))
+                                    .collect();
+                            }
+                            self.latest_entries = value;
                         }
-                        self.latest_entries = value;
-                        self.overview_parts |= 0b010;
-                        self.maybe_emit_overview();
+                        "statuses" => self.latest_statuses = value,
+                        "archived" => self.latest_archived = value,
+                        "missions" => {
+                            // Fan out mission_status per live
+                            // mission (members + asks). Capped:
+                            // visibility, not a full mission sync.
+                            let round = self.overview_round;
+                            let ids: Vec<String> = value.as_array()
+                                .map(|list| list.iter()
+                                    .filter(|m| !m["archived_at"].is_string())
+                                    .filter_map(|m| m["id"].as_str()
+                                        .map(String::from))
+                                    .take(50)
+                                    .collect())
+                                .unwrap_or_default();
+                            self.pending_missions = ids.len();
+                            for id in ids {
+                                let _ = self.request(
+                                    "mission_status",
+                                    json!({"id": id}),
+                                    &format!("overview:{round}:mission:{id}"));
+                            }
+                        }
+                        _ if part.starts_with("mission:") => {
+                            self.latest_mission_snapshots.push(value);
+                            self.pending_missions =
+                                self.pending_missions.saturating_sub(1);
+                            self.maybe_emit_overview();
+                            return Ok(());
+                        }
+                        _ => {}
                     }
-                    "overview:statuses" => {
-                        self.latest_statuses = value;
-                        self.overview_parts |= 0b100;
-                        self.maybe_emit_overview();
-                    }
+                    self.overview_part_done(&part);
+                    return Ok(());
+                }
+                match tag.as_str() {
                     "appVersion" => {
                         self.app_version = value.as_str().unwrap_or("").to_string();
                         emit_host_state("connected",
                             &format!("本地进程 · Runner {}", self.app_version));
                     }
-                    "startChat" | "startShell" => {
-                        // SpawnedSession {id,...} (start_chat flattens it)
-                        let session = value["id"].as_str().unwrap_or("");
+                    "startChat" | "startShell" | "fork" | "restart" => {
+                        // SpawnedSession {id,...} (start_chat flattens
+                        // it); normalize to companion {session}.
+                        let session = value["id"].as_str()
+                            .or_else(|| value["session"].as_str())
+                            .unwrap_or("");
                         crate::emit(json!({"event":"result","host":LOCAL_HOST,
                             "tag":tag,"result":{"session":session}}));
                         self.request_overview();
@@ -447,7 +637,19 @@ impl Session {
                 let Some(err) = frame.decode_json() else { return Ok(()) };
                 let id = err["id"].as_u64().unwrap_or(0);
                 if let Some(tag) = self.pending.remove(&id) {
-                    if !tag.starts_with("overview:") && tag != "appVersion" {
+                    if let Some(part) =
+                        self.overview_part(&tag).map(String::from) {
+                        // Same degrade as a response error: an old
+                        // daemon rejecting mission/archived ops must
+                        // not stall the overview round.
+                        if part.starts_with("mission:") {
+                            self.pending_missions =
+                                self.pending_missions.saturating_sub(1);
+                            self.maybe_emit_overview();
+                        } else {
+                            self.overview_part_done(&part);
+                        }
+                    } else if tag != "appVersion" {
                         emit_error(&tag,
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
                     }
@@ -677,7 +879,8 @@ impl Session {
                 // Our synthesized tab id is the session id.
                 // Shells close (row deleted); chats archive —
                 // session_archive_direct rejects shells.
-                let tab = cmd["tab"].as_str().unwrap_or(session);
+                let tab = cmd["tab"].as_str().filter(|t| !t.is_empty())
+                    .unwrap_or(session);
                 if self.session_kinds.get(tab).map(|k| k.as_str())
                     == Some("shell") {
                     let _ = self.request("session_close",
@@ -688,7 +891,8 @@ impl Session {
                 }
             }
             "renameChat" => {
-                let tab = cmd["tab"].as_str().unwrap_or(session);
+                let tab = cmd["tab"].as_str().filter(|t| !t.is_empty())
+                    .unwrap_or(session);
                 let _ = self.request("session_rename",
                     json!({"session_id": tab, "title": cmd["name"]}), "rename");
             }
@@ -697,6 +901,28 @@ impl Session {
                     "session_id": session, "cols": cols, "rows": rows,
                     "restore_in_main": null,
                 }), "resume");
+            }
+            "forkSession" => {
+                let _ = self.request("session_fork", json!({
+                    "source_session_id": session,
+                    "title": cmd["title"],
+                    "cols": cols, "rows": rows,
+                }), "fork");
+            }
+            "restartSession" => {
+                let _ = self.request("session_restart", json!({
+                    "session_id": session, "cols": cols, "rows": rows,
+                }), "restart");
+            }
+            "stopSession" => {
+                // Same op the companion host runs for Stop.
+                let _ = self.request("session_stop",
+                    json!({"session_id": session}), "stop");
+            }
+            "unarchiveSession" => {
+                let _ = self.request("session_unarchive", json!({
+                    "session_id": session, "restore_in_main": null,
+                }), "unarchive");
             }
             "markViewed" => {
                 let _ = self.request("mark_direct_sessions_viewed",
@@ -793,8 +1019,12 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         latest_projects: json!([]),
         latest_entries: json!([]),
         latest_statuses: json!({}),
+        latest_mission_snapshots: Vec::new(),
+        latest_archived: json!([]),
         session_kinds: HashMap::new(),
         overview_parts: 0,
+        overview_round: 0,
+        pending_missions: 0,
         last_overview: Instant::now() - Duration::from_secs(10),
         app_version: String::new(),
         pending_role_start: None,
@@ -973,6 +1203,8 @@ mod tests {
             ]),
             &json!({"s1":{"lifecycle":"running","unread_since":null,
                 "observation":{"activity":"working","interactions":[]}}}),
+            &[],
+            &json!([]),
         );
         assert_eq!(overview["projects"][0]["name"], "proj");
         assert_eq!(overview["sessions"]["s1"]["title"], "live");
@@ -984,6 +1216,64 @@ mod tests {
         assert_eq!(overview["tabs"].as_array().unwrap().len(), 2);
         assert_eq!(overview["tabs"][0]["panes"]["session"], "s1");
         assert_eq!(overview["tabs"][0]["project"], "p1");
+        assert_eq!(overview["missions"].as_array().unwrap().len(), 0);
+        assert_eq!(overview["archived"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn overview_synthesis_missions_and_archived() {
+        let snapshots = vec![json!({
+            "mission": {"id":"m1","project_id":"p1","title":"Fix it",
+                        "status":"running","cwd":"/tmp",
+                        "pinned_at":null,"archived_at":null},
+            "phase": "needs_you",
+            "crew": {"name":"duo"},
+            "sessions": [
+                {"id":"a1","handle":"coder","lead":true,
+                 "runtime":"pi","status":"running","cwd":"/tmp",
+                 "live_title":"Coder"},
+                {"id":"a2","handle":"shell","lead":false,
+                 "runtime":"shell","status":"running","cwd":"/tmp",
+                 "live_title":null},
+            ],
+            "pending_asks": [
+                {"question_id":"q1","asker":"coder",
+                 "prompt":"Run tests?","choices":["Yes","No"]},
+            ],
+        })];
+        let overview = synthesize_overview(
+            &json!([{"id":"p1","name":"proj","cwd":"/tmp"}]),
+            &json!([]),
+            &json!({"a1":{"lifecycle":"running","unread_since":5,
+                "observation":{"activity":"idle",
+                    "interactions":[{"id":"1","reason":"answer"}]}}}),
+            &snapshots,
+            &json!([{"session_id":"old1","project_id":"p1",
+                     "agent_runtime":"pi","display_name":"old chat",
+                     "title":null,"live_title":null,"cwd":"/tmp"}]),
+        );
+        let mission = &overview["missions"][0];
+        assert_eq!(mission["title"], "Fix it");
+        assert_eq!(mission["crew"], "duo");
+        assert_eq!(mission["state"], "running");
+        assert_eq!(mission["phase"], "needsYou");
+        assert_eq!(mission["members"][0]["handle"], "coder");
+        assert_eq!(mission["members"][0]["session"], "a1");
+        assert_eq!(mission["shells"][0], "a2");
+        assert_eq!(mission["asks"][0]["from"], "coder");
+        assert_eq!(mission["asks"][0]["prompt"], "Run tests?");
+        assert_eq!(overview["sessions"]["a1"]["kind"], "agent");
+        assert_eq!(overview["sessions"]["a1"]["status"], "needsYou");
+        assert_eq!(overview["sessions"]["a1"]["unread"], true);
+        assert_eq!(overview["sessions"]["a2"]["kind"], "shell");
+        assert_eq!(overview["archived"][0]["session"], "old1");
+        assert_eq!(overview["archived"][0]["title"], "old chat");
+        // Malformed parts degrade instead of failing.
+        let bare = synthesize_overview(
+            &Value::Null, &Value::Null, &Value::Null,
+            &[json!({"nope":1})], &Value::Null);
+        assert_eq!(bare["missions"].as_array().unwrap().len(), 0);
+        assert_eq!(bare["tabs"].as_array().unwrap().len(), 0);
     }
     /// End-to-end against a fake daemon on a unix socket:
     /// handshake client name, overview synthesis, attach
@@ -1062,6 +1352,28 @@ mod tests {
                                 "lifecycle":"running","unread_since":null,
                                 "observation":{"activity":"working",
                                     "interactions":[]}}}),
+                            "mission_list" => json!([{
+                                "id":"m1","title":"Mission",
+                                "status":"running","archived_at":null}]),
+                            "mission_status" => json!({
+                                "mission":{"id":"m1","project_id":"p1",
+                                    "title":"Mission","status":"running",
+                                    "cwd":"/tmp","pinned_at":null,
+                                    "archived_at":null},
+                                "phase":"needs_you",
+                                "crew":{"name":"duo"},
+                                "sessions":[{"id":"a1","handle":"coder",
+                                    "lead":true,"runtime":"pi",
+                                    "status":"running","cwd":"/tmp",
+                                    "live_title":"Coder"}],
+                                "pending_asks":[{"question_id":"q1",
+                                    "asker":"coder","prompt":"Go?",
+                                    "choices":null}]}),
+                            "session_list_archived" => json!([{
+                                "session_id":"old1","project_id":"p1",
+                                "agent_runtime":"pi",
+                                "display_name":"old","title":null,
+                                "live_title":null,"cwd":"/tmp"}]),
                             _ => json!(null),
                         };
                         let mut response = serde_json::Map::new();
@@ -1121,6 +1433,12 @@ mod tests {
                 if ev["event"] == "overview" && ev["host"] == "local" {
                     assert_eq!(ev["overview"]["sessions"]["s1"]["status"],
                                "working");
+                    assert_eq!(ev["overview"]["missions"][0]["phase"],
+                               "needsYou");
+                    assert_eq!(ev["overview"]["missions"][0]["asks"][0]
+                                   ["prompt"], "Go?");
+                    assert_eq!(ev["overview"]["archived"][0]["session"],
+                               "old1");
                     saw_overview = true;
                 }
             }

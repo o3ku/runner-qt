@@ -8,7 +8,9 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QString>
+#include <QStringList>
 #include <QSvgRenderer>
+#include <QVector>
 
 inline QIcon runnerIcon(const char *name) {
     return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
@@ -64,8 +66,17 @@ struct ChatInfo {
     QString host, session, tab, title, status, kind, runtime, cwd,
         project;
     QString branch, commit, checkoutTop;
+    // Mission membership (Overview.missions[].members/shells);
+    // empty for direct chats. Visibility only: no feed/crew UI.
+    QString missionId, missionTitle, handle;
+    bool lead = false;
+    // Archived direct session (local daemon listing only;
+    // companion protocol has no archived list/unarchive).
+    bool archived = false;
+    bool forkable = true; // host-reported when known (local)
     bool unread = false;
     bool isShell() const { return kind == "shell"; }
+    bool isMissionMember() const { return !missionId.isEmpty(); }
     bool operator==(const ChatInfo &o) const {
         return host == o.host && session == o.session &&
                tab == o.tab && title == o.title &&
@@ -73,10 +84,62 @@ struct ChatInfo {
                runtime == o.runtime && cwd == o.cwd &&
                project == o.project && branch == o.branch &&
                commit == o.commit && checkoutTop == o.checkoutTop &&
+               missionId == o.missionId &&
+               missionTitle == o.missionTitle && handle == o.handle &&
+               lead == o.lead && archived == o.archived &&
                unread == o.unread;
     }
     bool operator!=(const ChatInfo &o) const { return !(*this == o); }
 };
+
+// One pending mission question (Overview.missions[].asks).
+// Shown in the picker; answering happens in the asker's own
+// session terminal (no feed/post UI here).
+struct AskInfo {
+    QString question, from, prompt;
+    QStringList choices;
+};
+
+// One mission on a host, for picker grouping + tab tooltips.
+struct MissionInfo {
+    QString host, id, title, crew, state, phase, project;
+    QVector<AskInfo> asks;
+    QStringList memberSessions; // in roster order, shells last
+    bool operator==(const MissionInfo &o) const {
+        return host == o.host && id == o.id && title == o.title &&
+               crew == o.crew && state == o.state &&
+               phase == o.phase && project == o.project &&
+               memberSessions == o.memberSessions &&
+               asks.size() == o.asks.size();
+    }
+    bool operator!=(const MissionInfo &o) const {
+        return !(*this == o);
+    }
+};
+
+// Mission phase -> picker label + dot colour (same palette as
+// session status: needsYou orange, failed red, working green).
+inline QString missionPhaseLabel(const QString &phase,
+                                 const QString &state) {
+    if (phase == "needsYou") return QStringLiteral("需要决定");
+    if (phase == "failed") return QStringLiteral("出错");
+    if (phase == "interrupted") return QStringLiteral("已中断");
+    if (phase == "working") return QStringLiteral("工作中");
+    if (phase == "settled") return QStringLiteral("已完成");
+    if (phase == "ended") return QStringLiteral("已结束");
+    return state == "running" ? QStringLiteral("运行中")
+                              : QStringLiteral("已停止");
+}
+inline QColor missionPhaseColor(const QString &phase,
+                                const QString &state) {
+    if (phase == "needsYou") return QColor(0xe0, 0x7b, 0x00);
+    if (phase == "failed") return QColor(0xd3, 0x2f, 0x2f);
+    if (phase == "working" ||
+        (phase.isEmpty() && state == "running"))
+        return QColor(0x00, 0xa6, 0x6a);
+    if (phase == "interrupted") return QColor(0xe0, 0x7b, 0x00);
+    return QColor(0xc3, 0xc6, 0xcf);
+}
 
 // Short route tag shown after the node name in the + picker;
 // empty when not connected.

@@ -65,6 +65,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
+          .\build\session-actions-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "session-actions-logic-test failed" }
           .\build\session-sort-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "session-sort-logic-test failed" }
           .\build\title-tabs-logic-test.exe

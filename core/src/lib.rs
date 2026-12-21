@@ -288,8 +288,12 @@ pub extern "C" fn rq_init(
 /// openSession{host,session,cols,rows} | input{host,session,data(base64)} |
 /// resize{host,session,cols,rows} | takeControl{...} | closeSession{host,session} |
 /// createChat{host,project?,cols,rows} | createShell{host,project?,cwd?,cols,rows} |
-/// folders{host,path?} | deleteChat{host,tab} |
-/// renameChat{host,tab,name} | resumeSession{host,session,cols,rows} |
+/// folders{host,path?} | deleteChat{host,tab?,session?} |
+/// renameChat{host,tab?,session?,name} | resumeSession{host,session,cols,rows} |
+/// forkSession{host,session,title?,cols,rows} |
+/// restartSession{host,session,cols,rows} | stopSession{host,session} |
+/// unarchiveSession{host,session} (local only: companion has no
+/// unarchive action or archived listing) |
 /// markViewed{host,session} | setDirectEnabled{enabled} |
 /// setManualEndpoint{host,route,address}
 #[no_mangle]
@@ -429,12 +433,47 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             if let Some(path) = cmd["path"].as_str() { msg["path"] = json!(path); }
             send_to_host(host, msg, "folders");
         }
-        "deleteChat" => send_to_host(host, json!({"type":"archive",
-            "target":{"kind":"tab","id":cmd["tab"]}}), "archive"),
-        "renameChat" => send_to_host(host, json!({"type":"rename",
-            "target":{"kind":"tab","id":cmd["tab"]},"name":cmd["name"]}), "rename"),
+        "deleteChat" => {
+            // Direct tab chats archive by tab; a session-only
+            // target archives that direct session (host rejects
+            // mission members / shells it cannot archive).
+            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
+                Some(tab) => json!({"kind":"tab","id":tab}),
+                None => json!({"kind":"session","id":session}),
+            };
+            send_to_host(host, json!({"type":"archive","target":target}),
+                         "archive")
+        }
+        "renameChat" => {
+            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
+                Some(tab) => json!({"kind":"tab","id":tab}),
+                None => json!({"kind":"session","id":session}),
+            };
+            send_to_host(host, json!({"type":"rename","target":target,
+                "name":cmd["name"]}), "rename")
+        }
         "resumeSession" => send_to_host(host, json!({"type":"resume","session":session,
             "cols":cols,"rows":rows}), "resume"),
+        "forkSession" => {
+            let mut msg = json!({"type":"fork","session":session,
+                "title":Value::Null,"cols":cols,"rows":rows});
+            if let Some(title) = cmd["title"].as_str().filter(|t| !t.is_empty()) {
+                msg["title"] = json!(title);
+            }
+            send_to_host(host, msg, "fork");
+        }
+        "restartSession" => send_to_host(host, json!({"type":"restart",
+            "session":session,"cols":cols,"rows":rows}), "restart"),
+        "stopSession" => send_to_host(host, json!({"type":"stop",
+            "session":session}), "stop"),
+        "unarchiveSession" => {
+            // Companion protocol has no unarchive action (and no
+            // archived listing to restore from); only the local
+            // daemon path above supports it. Surface, don't fake.
+            emit(json!({"event":"error","host":host,"tag":"unarchive",
+                        "code":"unsupported",
+                        "message":"远程节点协议不支持恢复归档会话"}));
+        }
         "markViewed" => send_to_host(host, json!({"type":"markViewed","session":session}), ""),
         _ => {}
     }

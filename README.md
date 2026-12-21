@@ -5,12 +5,35 @@ the upstream GPUI app. Rust protocol core + Qt Widgets UI.
 
 Minimal layout (v0.11.0, replacing the former left/right
 sidebars): titlebar chat tabs over a full-window terminal;
-sessions are opened from the + picker. No crew/mission UI.
+sessions are opened from the + picker. Mission member
+sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.12.0)
+## Status (prototype 0.13.0)
 
 Working (pending device verification on Windows):
+- Mission visibility + host palette + session actions (v0.13.0):
+  Overview.missions member sessions/shells and pending asks show
+  in the + picker (mission header with phase, ask rows opening
+  the asker's session), command palette, tab tooltips and the
+  existing needsYou status/notification chain (an ask forces its
+  asker to needsYou; zero extra hub requests — companion overview
+  already carries missions; local node synthesizes them via
+  mission_list + mission_status on the pipe, capped at 50).
+  Terminal colours follow Overview.terminalPalette per host/pane
+  (background/foreground/cursor/cursor-accent/selection/ANSI 16,
+  dark/light scheme report follows luminance; unchanged palettes
+  never repaint); hosts without one (older hosts, local daemon —
+  it has no palette getter) keep Rosé Pine Dawn. Picker/tab
+  context menus gain Fork / Restart / Stop (confirm when
+  destructive) via companion fork/restart/stop or local
+  session_fork/session_restart/session_stop; restart retargets
+  the open tab. Archived-session restore is local-only
+  (session_list_archived + session_unarchive, picker 已归档
+  section): the companion protocol has no archived listing or
+  unarchive action, so remote nodes don't offer it. Shells never
+  offer fork/restart; mission members don't offer archive
+  (that is crew editing).
 - Local runnerd connect-only (v0.12.0): the 本机 node connects to
   the already-running official Runner daemon over its named pipe
   as client "runner-qt" (never "app", never SHUTDOWN/takeover,
@@ -58,7 +81,7 @@ Working (pending device verification on Windows):
   under `vendor/libghostty-vt/`, search/selection/input_encode/
   kitty_graphics features on) — full VT parsing, scrollback
   (10000 lines), alt
-  screen, Rosé Pine Dawn palette, IME commit + candidate rect,
+  screen, host terminal palette (Rosé Pine Dawn fallback), IME commit + candidate rect,
   snapshot replay, device-query replies (DA/CPR/OSC) via write-pty,
   OSC 52 clipboard write, focus reporting
 - Terminal interaction: selection (drag / double-click word /

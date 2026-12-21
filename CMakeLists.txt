@@ -160,3 +160,8 @@ add_test(NAME key-encoding COMMAND key-encoding-test)
 add_executable(title-tabs-logic-test tests/title_tabs_logic_test.cpp)
 target_include_directories(title-tabs-logic-test PRIVATE app)
 add_test(NAME title-tabs-logic COMMAND title-tabs-logic-test)
+
+# Pure-logic test for session actions / host palette (no Qt needed).
+add_executable(session-actions-logic-test tests/session_actions_logic_test.cpp)
+target_include_directories(session-actions-logic-test PRIVATE app)
+add_test(NAME session-actions-logic COMMAND session-actions-logic-test)
