@@ -64,9 +64,30 @@ public:
     // only kept for API compatibility / diagnostics.
     void setPrecedingChar(const QString &ch) { preceding_ = ch; }
     QString precedingChar() const { return preceding_; }
+    // Terminal settings (Settings -> 终端, instant apply). Mirrors
+    // the official options that map onto libghostty-vt: line
+    // height, scrollback lines, cursor style/blink (program
+    // DECSCUSR still wins until reset), bell, copy-on-select,
+    // paste confirmation, middle-click paste. Font family/size
+    // stay on setTerminalFont; host-palette following is the main
+    // window's call (it owns the per-host palettes).
+    struct Settings {
+        double lineHeight = 1.0;   // multiplier, 1.0..1.6
+        int scrollbackLines = 10000;
+        int cursorStyle = 0;       // 0 block, 1 underline, 2 bar
+        bool cursorBlink = false;
+        int bell = 0;              // 0 sound, 1 visual flash, 2 off
+        bool copyOnSelect = false;
+        bool pasteConfirm = true;
+        bool middleClickPaste = true;
+    };
+    static Settings loadSettings();
+    void applySettings(const Settings &settings);
+    Settings settings() const { return settings_; }
+    void bellEffect(); // BEL effect per settings (library callback)
     void setTerminalFont(const QFont &font);
     QFont terminalFont() const { return font_; }
-    void setAutoCopy(bool on) { autoCopy_ = on; }
+    void setAutoCopy(bool on) { autoCopy_ = on; settings_.copyOnSelect = on; }
     // Path-click / paste context (batch B item 5): only a local
     // host's paths can be opened on this machine; remote paths
     // are copied with an honest tooltip instead of guessed at.
@@ -138,6 +159,11 @@ private:
     QString preceding_;
     QString preedit_;
     bool autoCopy_ = false;
+    Settings settings_;
+    bool programCursor_ = false; // DECSCUSR seen since last reset
+    bool blinkPhase_ = true;
+    QTimer *blinkTimer_ = nullptr;
+    qint64 bellFlashUntilMs_ = 0;
     PerfStats perf_;
     bool localHost_ = false;
     QString cwd_;
@@ -204,6 +230,7 @@ private:
     bool findOpen_ = false;
 
     void createTerminal();
+    void applyTerminalOptions();
     void applyTheme();
     void updateCellSize();
     void syncGridToWidget();

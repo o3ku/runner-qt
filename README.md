@@ -9,9 +9,34 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.14.0)
+## Status (prototype 0.15.0)
 
 Working (pending device verification on Windows):
+- WinRT toast + settings parity (v0.15.0): notifications are real
+  Windows toasts (Action Center) via raw WinRT COM -- no C++/WinRT
+  dependency in the static build. Identity is a Start Menu shortcut
+  `RunnerQt.lnk` carrying AppUserModelID `syrr.RunnerQt`, created on
+  first run and repairable in Settings -> 关于； that shortcut is the
+  only shell state written (no registry keys, no COM activator, so
+  clicking a toast after the app exited launches the exe without a
+  session argument). Clicking while running foregrounds the window
+  and opens the session; any WinRT failure falls back to the tray
+  balloon. Settings now apply instantly everywhere (no OK/Cancel,
+  no hint paragraphs) and mirror the official options in scope:
+  terminal font/size, line height, cursor style/blink (program
+  DECSCUSR still wins until reset), scrollback presets, bell
+  (sound/visual/off), follow-host palette, copy-on-select, paste
+  confirmation, middle-click paste; per-kind notification toggles
+  + sound + Windows notification settings; restore-tabs toggle.
+  Agents page auto-discovers the official catalog (Claude Code,
+  Codex, Antigravity, pi, Copilot, Cursor, OpenCode, Grok, TRAE,
+  oh-my-pi) from PATH/PATHEXT + known per-user install dirs,
+  refreshed on Settings open, with detected path / not-found and
+  enable toggles (disabled agents leave every picker). The picker
+  new-session menu and command palette list enabled agents,
+  filtered to detected ones for the local/self node; remote nodes
+  keep all enabled (companion protocol has no installed-runtime
+  list). Custom agents/terminals unchanged.
 - File paths + perf (v0.14.0): Ctrl+click a path in terminal
   output (Windows drive/UNC/Unix/~/relative, `:line:col` suffix
   stripped, quoted paths may contain spaces; unquoted stop at
@@ -191,7 +216,7 @@ Working (pending device verification on Windows):
   it asks, then replaces the exe (old kept as
   runner-qt.exe.old-v<version> for manual rollback; any failure
   before the new exe runs renames it back) and restarts
-- Windows notifications (tray toast) on session transitions across
+- Windows notifications (WinRT toast, tray fallback) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status
   events only (no extra hub requests); first sight is baseline (no

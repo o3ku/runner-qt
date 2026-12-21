@@ -38,7 +38,7 @@ if(NOT EXISTS "${RQ_GHOSTTY_VT_LIB}")
         "scripts/build-ghostty-vt.sh (Linux, needs zig 0.17.0).")
 endif()
 
-add_executable(runner-qt app/main.cpp app/terminal.cpp app/session_info.h app/title_tabs.h app/icons.qrc)
+add_executable(runner-qt app/main.cpp app/terminal.cpp app/win_toast.cpp app/session_info.h app/title_tabs.h app/icons.qrc)
 target_include_directories(runner-qt PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)
@@ -50,7 +50,8 @@ if(WIN32)
     target_sources(runner-qt PRIVATE "${CMAKE_BINARY_DIR}/runner-qt.rc")
     # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
-                          kernel32 dwmapi comctl32)
+                          kernel32 dwmapi comctl32 shell32 ole32 uuid
+                          propsys combase)
     # (compiler_rt.obj is stripped from ghostty-vt-static.lib by
     # scripts/build-ghostty-vt.ps1: its weak helpers conflict with
     # Rust's compiler_builtins at MSVC link time, LNK1227.)
@@ -208,3 +209,18 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME terminal-path COMMAND terminal-path-test)
+
+# Agent auto-discovery catalog/PATH search (QtCore only).
+add_executable(agent-discovery-test tests/agent_discovery_test.cpp)
+target_include_directories(agent-discovery-test PRIVATE app)
+target_link_libraries(agent-discovery-test PRIVATE Qt6::Core)
+add_test(NAME agent-discovery COMMAND agent-discovery-test)
+
+# Toast XML building (QtCore only; WinRT delivery is Windows-only).
+add_executable(win-toast-test tests/win_toast_test.cpp app/win_toast.cpp)
+target_include_directories(win-toast-test PRIVATE app)
+target_link_libraries(win-toast-test PRIVATE Qt6::Core)
+if(WIN32)
+    target_link_libraries(win-toast-test PRIVATE shell32 ole32 uuid propsys combase)
+endif()
+add_test(NAME win-toast COMMAND win-toast-test)

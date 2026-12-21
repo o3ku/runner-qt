@@ -52,6 +52,8 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QProgressBar>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -91,7 +93,9 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #endif
 #include "runner_qt_core.h"
+#include "agent_discovery.h"
 #include "notify_logic.h"
+#include "win_toast.h"
 #include "palette_logic.h"
 #include "session_sort_logic.h"
 #include "tabs_logic.h"
@@ -875,6 +879,30 @@ public:
                 pane->term->setTerminalFont(font);
     }
 
+    void applyTerminalSettings() {
+        autoCopy_ = termSettings_.copyOnSelect;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes) {
+                pane->term->applySettings(termSettings_);
+                pane->term->setPalette(
+                    followHostPalette_
+                        ? hostPalettes_.value(pane->host)
+                        : session_actions_logic::Palette{});
+            }
+    }
+
+    // Agents offered for new sessions on `host`: enabled ones,
+    // filtered to locally-detected when the host is this machine
+    // (remote hosts keep all enabled -- the companion protocol has
+    // no installed-runtime list; see agent_discovery.h).
+    QVector<agent_discovery::Detected> agentsForHost(const QString &host) {
+        bool local = host == "local" || host == selfId_;
+        QVector<agent_discovery::Detected> out;
+        for (const auto &d : agent_discovery::discover())
+            if (d.enabled && (!local || d.found())) out.append(d);
+        return out;
+    }
+
     void showToast(const QString &text) {
         toast_->setText(text);
         toast_->adjustSize();
@@ -1266,6 +1294,11 @@ private:
     bool flashOn_ = true;
     QSystemTrayIcon *tray_ = nullptr;
     bool notificationsEnabled_ = true;
+    bool notifyCompleted_ = true, notifyNeedsYou_ = true,
+         notifyError_ = true, notifySound_ = true;
+    TerminalWidget::Settings termSettings_ = TerminalWidget::loadSettings();
+    bool followHostPalette_ =
+        QSettings().value("terminal/followHostPalette", true).toBool();
     notify_logic::Tracker notifyTracker_;
     QString notifyHost_, notifySession_; // click target of last toast
     // ---- auto-update (GitHub Releases; see update_logic.h) ----
@@ -1322,15 +1355,24 @@ private:
     QLabel *pickerFooter_ = nullptr;
     bool pickerComposing_ = false;
 
-    // ---- Windows notifications (tray balloon/toast) ----
+    // ---- Windows notifications (WinRT toast, tray fallback) ----
     // Fed only by overview/status events already received; zero
-    // extra hub requests. The tray icon stays visible (showMessage
-    // needs it on Windows) and doubles as a restore/quit entry.
+    // extra hub requests. WinRT toasts (Action Center, click opens
+    // the session) are primary; the tray icon stays for the
+    // balloon fallback and as a restore/quit entry.
     // Closing the window still quits (quitOnLastWindowClosed), and
     // the icon is a child of the window, so no orphan icon remains.
     void buildTray() {
-        notificationsEnabled_ =
-            QSettings().value("notifications/enabled", true).toBool();
+        QSettings ns;
+        notificationsEnabled_ = ns.value("notifications/enabled", true).toBool();
+        notifyCompleted_ = ns.value("notifications/completed", true).toBool();
+        notifyNeedsYou_ = ns.value("notifications/needsYou", true).toBool();
+        notifyError_ = ns.value("notifications/error", true).toBool();
+        notifySound_ = ns.value("notifications/sound", true).toBool();
+        // WinRT toast identity: Start Menu shortcut with AUMID
+        // (first run creates it; see win_toast.h). Failure just
+        // means tray-balloon fallback.
+        win_toast::ensureIdentity();
         tray_ = new QSystemTrayIcon(runnerIcon("app-icon.png"), this);
         tray_->setToolTip("Runner");
         auto *menu = new QMenu(this);
@@ -1348,26 +1390,47 @@ private:
                         focusWindow();
                 });
         connect(tray_, &QSystemTrayIcon::messageClicked, this, [this] {
-            // Open the session first so focus lands in its pane,
-            // then force the window to the foreground.
-            if (const ChatInfo *found = findChat(notifyHost_, notifySession_)) {
-                ChatInfo chat = *found;
-                openChat(chat);
-            }
-            focusWindow();
+            openNotifiedSession(notifyHost_, notifySession_);
         });
         tray_->show();
+    }
+
+    void openNotifiedSession(const QString &host, const QString &session) {
+        if (const ChatInfo *found = findChat(host, session)) {
+            ChatInfo chat = *found;
+            openChat(chat);
+        }
+        focusWindow();
+    }
+
+    // One notification through WinRT toast; false = caller falls
+    // back to the tray balloon.
+    bool showWinToast(const QString &title, const QString &body,
+                      const QString &host, const QString &session) {
+        return win_toast::show(
+            title, body, host + QChar(0x1f) + session, notifySound_,
+            [this, host, session] {
+                // Activated fires on a WinRT thread.
+                QMetaObject::invokeMethod(
+                    this, [this, host, session] {
+                        openNotifiedSession(host, session);
+                    },
+                    Qt::QueuedConnection);
+            });
     }
 
     void sendTestNotification() {
         notifyHost_.clear();
         notifySession_.clear();
+        if (showWinToast("Runner 测试通知", "通知可用。点击通知可打开对应会话。",
+                         QString(), QString()))
+            return;
         if (tray_ && tray_->supportsMessages())
             tray_->showMessage("Runner 测试通知",
                                "通知可用。点击通知可打开对应会话。",
                                QSystemTrayIcon::Information, 8000);
         else
-            showToast("系统不支持托盘通知");
+            showToast("系统不支持通知");
     }
 
     // Bring `w` to the foreground and give it keyboard focus.
@@ -1549,10 +1612,44 @@ private:
         }
     }
 
-    void presentNotifications(const QVector<PendingNotification> &items) {
-        if (items.isEmpty() || !notificationsEnabled_ || !tray_ ||
-            !tray_->supportsMessages())
-            return;
+    void presentNotifications(const QVector<PendingNotification> &all) {
+        QVector<PendingNotification> items;
+        for (const auto &item : all) {
+            bool on = item.kind == notify_logic::Kind::Completed
+                          ? notifyCompleted_
+                      : item.kind == notify_logic::Kind::NeedsYou
+                          ? notifyNeedsYou_
+                          : notifyError_;
+            if (on) items.append(item);
+        }
+        if (items.isEmpty() || !notificationsEnabled_) return;
+        // WinRT toast first (Action Center); tray balloon fallback.
+        {
+            QString title, body;
+            if (items.size() == 1) {
+                const auto &item = items.first();
+                QString hostName = hostNames_.value(item.host);
+                title = notifyLabel(item.kind) + "：" + item.title;
+                body = hostName.isEmpty() ? "点击打开会话"
+                                          : hostName + " · 点击打开会话";
+            } else {
+                title = QString("Runner：%1 个会话有更新").arg(items.size());
+                QStringList lines;
+                for (int i = 0; i < items.size() && i < 5; ++i) {
+                    QString hostName = hostNames_.value(items[i].host);
+                    lines.append("· " + notifyLabel(items[i].kind) + "：" +
+                                 items[i].title +
+                                 (hostName.isEmpty() ? "" : "（" + hostName + "）"));
+                }
+                if (items.size() > 5)
+                    lines.append(QString("…等 %1 个会话").arg(items.size()));
+                body = lines.join('\n');
+            }
+            if (showWinToast(title, body, items.first().host,
+                             items.first().session))
+                return;
+        }
+        if (!tray_ || !tray_->supportsMessages()) return;
         notifyHost_ = items.first().host;
         notifySession_ = items.first().session;
         if (items.size() == 1) {
@@ -2490,6 +2587,13 @@ private:
                 pages, &QStackedWidget::setCurrentIndex);
 
         QSettings settings;
+        // All settings apply + persist instantly (official Runner
+        // behaviour); the dialog only has a Close button.
+        auto saveSetting = [](const QString &key, const QVariant &value) {
+            QSettings s;
+            s.setValue(key, value);
+            s.sync();
+        };
         // 外观
         auto *appearance = new QWidget(pages);
         auto *aForm = new QFormLayout(appearance);
@@ -2499,12 +2603,29 @@ private:
         auto *uiSize = new QSpinBox(appearance);
         uiSize->setRange(8, 24);
         uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
+        auto applyUiFont = [this, uiFamily, uiSize, saveSetting] {
+            QFont font = makeUiFont(uiFamily->currentFont().family(),
+                                    uiSize->value());
+            saveSetting("font/uiFamily", font.family());
+            saveSetting("font/uiSize", font.pointSize());
+            QApplication::setFont(font);
+            refreshTitleTabs();
+        };
+        connect(uiFamily, &QFontComboBox::currentFontChanged, this,
+                [applyUiFont](const QFont &) { applyUiFont(); });
+        connect(uiSize, &QSpinBox::valueChanged, this,
+                [applyUiFont](int) { applyUiFont(); });
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
         aForm->addRow("主题", new QLabel("浅色（Runner Light）", appearance));
-        auto *fontNote = new QLabel("字体修改点「确定」后生效；自定义 Agent/终端修改即时保存。", appearance);
-        fontNote->setWordWrap(true);
-        aForm->addRow(fontNote);
+        auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", appearance);
+        restoreCheck->setChecked(
+            settings.value("window/restoreTabs", true).toBool());
+        connect(restoreCheck, &QCheckBox::toggled, this,
+                [saveSetting](bool on) {
+                    saveSetting("window/restoreTabs", on);
+                });
+        aForm->addRow(restoreCheck);
         pages->addWidget(appearance);
         // 终端
         auto *termPage = new QWidget(pages);
@@ -2514,54 +2635,133 @@ private:
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
         termFamily->setCurrentFont(QFont(settings.value("font/termFamily", termFont_.family()).toString()));
         auto *termSize = new QSpinBox(termPage);
-        termSize->setRange(8, 28);
+        termSize->setRange(8, 32);
         termSize->setValue(settings.value("font/termSize", termFont_.pointSize()).toInt());
+        auto applyTermFont = [this, termFamily, termSize, saveSetting] {
+            QFont font(termFamily->currentFont().family(), termSize->value());
+            saveSetting("font/termFamily", font.family());
+            saveSetting("font/termSize", font.pointSize());
+            applyTerminalFont(font);
+        };
+        connect(termFamily, &QFontComboBox::currentFontChanged, this,
+                [applyTermFont](const QFont &) { applyTermFont(); });
+        connect(termSize, &QSpinBox::valueChanged, this,
+                [applyTermFont](int) { applyTermFont(); });
         tForm->addRow("终端字体", termFamily);
         tForm->addRow("终端字号", termSize);
-        // Auto-copy on selection release (instant save).
-        auto *autoCopyCheck = new QCheckBox(
-            "选中文本后自动复制", termPage);
-        autoCopyCheck->setChecked(autoCopy_);
-        connect(autoCopyCheck, &QCheckBox::toggled, this, [this](bool on) {
-            autoCopy_ = on;
-            for (auto *tab : tabPages_)
-                for (auto *pane : tab->panes)
-                    pane->term->setAutoCopy(on);
-            QSettings s;
-            s.setValue("terminal/autoCopy", on);
-            s.sync();
-        });
-        tForm->addRow(autoCopyCheck);
-        auto *termNote = new QLabel("终端配色跟随浅色主题（Rosé Pine Dawn）。选择：拖动/双击选词/三击选行（鼠标上报时按住 Shift）；复制 Ctrl+Shift+C，粘贴 Ctrl+Shift+V，查找 Ctrl+Shift+F，Ctrl+点击打开链接。命令面板 Ctrl+Shift+P，切换节点 Ctrl+Shift+H，Alt+1…9 / Ctrl+1…9 跳标签；全部快捷键见「关于」页。除保留键外，普通 Ctrl+字母（如 Ctrl+C 中断）原样发送到终端。", termPage);
-        termNote->setWordWrap(true);
-        tForm->addRow(termNote);
+        auto *lineHeight = new QDoubleSpinBox(termPage);
+        lineHeight->setRange(1.0, 1.6);
+        lineHeight->setSingleStep(0.05);
+        lineHeight->setDecimals(2);
+        lineHeight->setValue(termSettings_.lineHeight);
+        connect(lineHeight, &QDoubleSpinBox::valueChanged, this,
+                [this, saveSetting](double v) {
+                    termSettings_.lineHeight = v;
+                    saveSetting("terminal/lineHeight", v);
+                    applyTerminalSettings();
+                });
+        tForm->addRow("行高", lineHeight);
+        auto *cursorStyle = new QComboBox(termPage);
+        cursorStyle->addItems({"方块", "下划线", "竖线"});
+        cursorStyle->setCurrentIndex(termSettings_.cursorStyle);
+        connect(cursorStyle, &QComboBox::currentIndexChanged, this,
+                [this, saveSetting](int v) {
+                    termSettings_.cursorStyle = v;
+                    saveSetting("terminal/cursorStyle", v);
+                    applyTerminalSettings();
+                });
+        tForm->addRow("光标样式", cursorStyle);
+        auto *scrollback = new QComboBox(termPage);
+        for (int lines : {1000, 5000, 10000, 25000, 50000})
+            scrollback->addItem(QString::number(lines), lines);
+        scrollback->setCurrentIndex(
+            qMax(0, scrollback->findData(termSettings_.scrollbackLines)));
+        connect(scrollback, &QComboBox::currentIndexChanged, this,
+                [this, scrollback, saveSetting](int) {
+                    int v = scrollback->currentData().toInt();
+                    termSettings_.scrollbackLines = v;
+                    saveSetting("terminal/scrollbackLines", v);
+                    applyTerminalSettings();
+                });
+        tForm->addRow("回溯行数", scrollback);
+        auto *bell = new QComboBox(termPage);
+        bell->addItems({"响铃", "视觉闪烁", "关闭"});
+        bell->setCurrentIndex(termSettings_.bell);
+        connect(bell, &QComboBox::currentIndexChanged, this,
+                [this, saveSetting](int v) {
+                    termSettings_.bell = v;
+                    saveSetting("terminal/bell", v);
+                    applyTerminalSettings();
+                });
+        tForm->addRow("铃声（BEL）", bell);
+        auto addTermCheck = [this, tForm, termPage, saveSetting](
+                                const QString &label, bool checked,
+                                const QString &key,
+                                std::function<void(bool)> apply) {
+            auto *check = new QCheckBox(label, termPage);
+            check->setChecked(checked);
+            connect(check, &QCheckBox::toggled, this,
+                    [this, key, saveSetting, apply](bool on) {
+                        apply(on);
+                        saveSetting(key, on);
+                        applyTerminalSettings();
+                    });
+            tForm->addRow(check);
+            return check;
+        };
+        addTermCheck("光标闪烁", termSettings_.cursorBlink,
+                     "terminal/cursorBlink",
+                     [this](bool on) { termSettings_.cursorBlink = on; });
+        addTermCheck("配色跟随主机", followHostPalette_,
+                     "terminal/followHostPalette",
+                     [this](bool on) { followHostPalette_ = on; });
+        addTermCheck("选中文本后自动复制", termSettings_.copyOnSelect,
+                     "terminal/autoCopy",
+                     [this](bool on) { termSettings_.copyOnSelect = on; });
+        addTermCheck("多行粘贴前确认", termSettings_.pasteConfirm,
+                     "terminal/pasteConfirm",
+                     [this](bool on) { termSettings_.pasteConfirm = on; });
+        addTermCheck("中键粘贴", termSettings_.middleClickPaste,
+                     "terminal/middleClickPaste",
+                     [this](bool on) { termSettings_.middleClickPaste = on; });
         pages->addWidget(termPage);
-        // 通知 (instant save, like custom agents/terminals)
+        // 通知
         auto *notifyPage = new QWidget(pages);
         auto *nLayout = new QVBoxLayout(notifyPage);
         nLayout->setContentsMargins(20, 16, 20, 16);
-        auto *notifyCheck = new QCheckBox(
-            "会话状态变化时发送 Windows 通知", notifyPage);
-        notifyCheck->setChecked(notificationsEnabled_);
-        connect(notifyCheck, &QCheckBox::toggled, this, [this](bool on) {
-            notificationsEnabled_ = on;
-            QSettings s;
-            s.setValue("notifications/enabled", on);
-            s.sync();
-        });
-        nLayout->addWidget(notifyCheck);
-        auto *notifyNote = new QLabel(
-            "覆盖所有已配对节点：任务完成（working/starting → idle 或新未读）、"
-            "需要你的决定（needsYou）、会话出错时通知。当前正在查看的会话不通知，"
-            "启动时已有的状态不补发。点击通知打开对应会话。修改即时保存。",
-            notifyPage);
-        notifyNote->setWordWrap(true);
-        nLayout->addWidget(notifyNote);
+        auto addNotifyCheck = [this, nLayout, notifyPage, saveSetting](
+                                  const QString &label, bool checked,
+                                  const QString &key, bool *member) {
+            auto *check = new QCheckBox(label, notifyPage);
+            check->setChecked(checked);
+            connect(check, &QCheckBox::toggled, this,
+                    [key, saveSetting, member](bool on) {
+                        *member = on;
+                        saveSetting(key, on);
+                    });
+            nLayout->addWidget(check);
+        };
+        addNotifyCheck("会话状态变化时发送 Windows 通知",
+                       notificationsEnabled_, "notifications/enabled",
+                       &notificationsEnabled_);
+        addNotifyCheck("任务完成", notifyCompleted_,
+                       "notifications/completed", &notifyCompleted_);
+        addNotifyCheck("需要你的决定", notifyNeedsYou_,
+                       "notifications/needsYou", &notifyNeedsYou_);
+        addNotifyCheck("会话出错", notifyError_, "notifications/error",
+                       &notifyError_);
+        addNotifyCheck("通知声音", notifySound_, "notifications/sound",
+                       &notifySound_);
         auto *testRow = new QHBoxLayout;
         auto *testNotify = new QPushButton("发送测试通知", notifyPage);
         connect(testNotify, &QPushButton::clicked, this,
                 [this] { sendTestNotification(); });
         testRow->addWidget(testNotify);
+        auto *sysNotify = new QPushButton("Windows 通知设置", notifyPage);
+        connect(sysNotify, &QPushButton::clicked, this, [] {
+            QDesktopServices::openUrl(QUrl("ms-settings:notifications"));
+        });
+        testRow->addWidget(sysNotify);
         testRow->addStretch();
         nLayout->addLayout(testRow);
         nLayout->addStretch();
@@ -2580,15 +2780,6 @@ private:
             refreshSessionUi();
         });
         dLayout->addWidget(localCheck);
-        auto *localNote = new QLabel(
-            "通过命名管道连接已运行的官方 Runner（runnerd），本机会话"
-            "直接在本机节点下打开，不经 hub、不需 PIN 配对。官方 "
-            "Runner 未运行时本机节点显示「未运行」，打开官方 Runner "
-            "后自动连接；本客户端不会启动或停止官方进程。关闭后"
-            "本机节点恢复为 hub 注册的本机（无会话列表）。",
-            directPage);
-        localNote->setWordWrap(true);
-        dLayout->addWidget(localNote);
         auto *directCheck = new QCheckBox(
             "优先直连（局域网 / Tailscale），失败自动回退 hub 中继",
             directPage);
@@ -2598,16 +2789,6 @@ private:
             sendCommand({{"cmd", "setDirectEnabled"}, {"enabled", on}});
         });
         dLayout->addWidget(directCheck);
-        auto *directNote = new QLabel(
-            "与桌面端相同的线路顺序：局域网 → Tailscale → 中继。"
-            "前提：主机 Runner 设置 → Remote access 中已开启 Local network / "
-            "Tailscale（默认关），且 Windows 防火墙放行。地址由连接时的 "
-            "Welcome 自动学习（灰色），也可手动填写 IP 或 MagicDNS 主机名"
-            "（可带 :端口，默认 41920）；手动地址不被自动学习覆盖，"
-            "清空恢复自动学习。修改即时保存并立即重新选路。",
-            directPage);
-        directNote->setWordWrap(true);
-        dLayout->addWidget(directNote);
         auto *directTable = new QTableWidget(0, 4, directPage);
         directTable->setHorizontalHeaderLabels(
             {"节点", "当前线路", "局域网地址", "Tailscale 地址"});
@@ -2648,7 +2829,7 @@ private:
         dLayout->addWidget(directTable, 1);
         if (directTableHosts_.isEmpty()) {
             auto *emptyNote = new QLabel(
-                "暂无已配对节点；配对后这里会列出各节点的直连地址。",
+                "暂无已配对节点",
                 directPage);
             emptyNote->setWordWrap(true);
             dLayout->addWidget(emptyNote);
@@ -2656,7 +2837,7 @@ private:
         pages->addWidget(directPage);
 
         // Agents / 终端类型 CRUD tables
-        auto makeCrudPage = [pages](const QStringList &headers, const QString &note,
+        auto makeCrudPage = [pages](const QStringList &headers,
                                     QTableWidget **tableOut) {
             auto *page = new QWidget(pages);
             auto *v = new QVBoxLayout(page);
@@ -2668,9 +2849,6 @@ private:
             table->verticalHeader()->setDefaultSectionSize(28);
             table->setSelectionBehavior(QAbstractItemView::SelectRows);
             v->addWidget(table, 1);
-            auto *noteLabel = new QLabel(note, page);
-            noteLabel->setWordWrap(true);
-            v->addWidget(noteLabel);
             auto *row = new QHBoxLayout;
             auto *add = new QPushButton("添加", page);
             auto *del = new QPushButton("删除选中", page);
@@ -2703,9 +2881,69 @@ private:
         };
         QTableWidget *agentTable = nullptr, *termTable = nullptr;
         makeCrudPage({"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
-            "内置项只读；自定义 Agent 修改即时保存并出现在节点 + 选择器中。Runtime 为 pi / codex / claude-code；"
-            "命令/参数通过在主机上创建同名 role 生效（StartChat 本身不能传命令）。",
-            &agentTable);
+                     &agentTable);
+        // Detected agents (official catalog, this machine's PATH +
+        // known install dirs), refreshed on every Settings open.
+        // Enable toggles use official disabled_agents semantics.
+        {
+            auto *page = agentTable->parentWidget();
+            auto *v = static_cast<QVBoxLayout *>(page->layout());
+            auto *detected = new QTableWidget(0, 4, page);
+            detected->setHorizontalHeaderLabels(
+                {"Agent", "状态", "路径", "启用"});
+            detected->horizontalHeader()->setSectionResizeMode(
+                QHeaderView::Stretch);
+            detected->horizontalHeader()->setSectionResizeMode(
+                3, QHeaderView::ResizeToContents);
+            detected->verticalHeader()->hide();
+            detected->verticalHeader()->setDefaultSectionSize(28);
+            detected->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            detected->setSelectionMode(QAbstractItemView::NoSelection);
+            auto refreshDetected = [detected] {
+                detected->setRowCount(0);
+                for (const auto &d : agent_discovery::discover()) {
+                    int r = detected->rowCount();
+                    detected->insertRow(r);
+                    detected->setItem(r, 0,
+                                      new QTableWidgetItem(d.spec.label));
+                    auto *state = new QTableWidgetItem(
+                        d.found() ? "已检测到" : "未找到");
+                    state->setForeground(d.found()
+                                             ? QColor(0x00, 0xa6, 0x6a)
+                                             : QColor(0x8a, 0x8d, 0x99));
+                    detected->setItem(r, 1, state);
+                    auto *path = new QTableWidgetItem(d.path);
+                    path->setToolTip(d.path);
+                    detected->setItem(r, 2, path);
+                    auto *enable = new QCheckBox(detected);
+                    enable->setChecked(d.enabled);
+                    QString runtime = d.spec.runtime;
+                    connect(enable, &QCheckBox::toggled, detected,
+                            [runtime](bool on) {
+                                agent_discovery::setAgentEnabled(runtime,
+                                                                 on);
+                            });
+                    detected->setCellWidget(r, 3, enable);
+                }
+            };
+            refreshDetected();
+            auto *headRow = new QHBoxLayout;
+            auto *headLabel = new QLabel("已检测的 Agent（本机）", page);
+            QFont headFont = headLabel->font();
+            headFont.setBold(true);
+            headLabel->setFont(headFont);
+            headRow->addWidget(headLabel);
+            headRow->addStretch();
+            auto *refreshBtn = new QPushButton("重新检测", page);
+            connect(refreshBtn, &QPushButton::clicked, detected,
+                    [refreshDetected] { refreshDetected(); });
+            headRow->addWidget(refreshBtn);
+            v->insertLayout(0, headRow);
+            v->insertWidget(1, detected, 1);
+            auto *customLabel = new QLabel("自定义 Agent", page);
+            customLabel->setFont(headFont);
+            v->insertWidget(2, customLabel);
+        }
         auto addBuiltinRow = [](QTableWidget *table, const QStringList &cells) {
             int r = table->rowCount();
             table->insertRow(r);
@@ -2717,22 +2955,7 @@ private:
                 table->setItem(r, c, item);
             }
         };
-        // Built-ins are hard-coded in the + popup; list them here
-        // read-only so both places show the same set.
-        addBuiltinRow(agentTable, {"pi（内置）", "pi", "", "", "", ""});
-        addBuiltinRow(agentTable, {"Codex（内置）", "codex", "", "", "", ""});
-        addBuiltinRow(agentTable, {"Claude Code（内置）", "claude-code", "", "", "", ""});
-        for (const auto &a : loadCustomAgents()) {
-            int r = agentTable->rowCount();
-            agentTable->insertRow(r);
-            QStringList cells{a.name, a.runtime, a.command, a.args, a.workingDir, a.model};
-            for (int c = 0; c < cells.size(); ++c)
-                agentTable->setItem(r, c, new QTableWidgetItem(cells[c]));
-        }
-        makeCrudPage({"名称", "路径/脚本/命令", "参数"},
-            "内置项只读；自定义终端修改即时保存并出现在节点 + 选择器中。companion 协议的 StartShell 不能指定 shell，"
-            "实现方式：新建主机默认终端后自动执行该命令（如 cmd、Git Bash 路径、脚本）。",
-            &termTable);
+        makeCrudPage({"名称", "路径/脚本/命令", "参数"}, &termTable);
         addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
         addBuiltinRow(termTable, {"cmd（内置）", "cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
@@ -2795,7 +3018,7 @@ private:
         accLayout->addWidget(new QLabel(
             enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                       : "未注册", account));
-        accLayout->addWidget(new QLabel("已配对节点（解除配对后需重新输入 PIN）：", account));
+        accLayout->addWidget(new QLabel("已配对节点", account));
         auto *pairedModel = new QStringListModel(account);
         auto *pairedList = new QListView(account);
         pairedList->setModel(pairedModel);
@@ -2888,13 +3111,31 @@ private:
                                 .toString("yyyy-MM-dd HH:mm")
                       : "尚未检查过更新");
         aboutLayout->addWidget(settingsUpdateStatus_);
-        auto *updateNote = new QLabel(
-            "下载经 ghfast 镜像（失败自动直连 GitHub），SHA-256 校验"
-            "通过后才询问是否重启更新，不会静默安装；旧版保留为 "
-            "runner-qt.exe.old-v<版本>，可手动改名回滚。", about);
-        updateNote->setWordWrap(true);
-        aboutLayout->addWidget(updateNote);
         refreshUpdateUi();
+        // Toast identity: the one piece of shell state we write.
+        QString shortcutPath;
+        bool identityOk = win_toast::identityInstalled(&shortcutPath);
+        auto *identityLabel = new QLabel(
+            QString("通知身份：%1（开始菜单快捷方式 %2）")
+                .arg(QString::fromLatin1(win_toast::appUserModelId()),
+                     identityOk ? "已创建" : "未创建"),
+            about);
+        identityLabel->setToolTip(shortcutPath);
+        aboutLayout->addWidget(identityLabel);
+        auto *identityBtn = new QPushButton("创建/修复通知快捷方式", about);
+        connect(identityBtn, &QPushButton::clicked, this,
+                [this, identityLabel] {
+                    bool ok = win_toast::ensureIdentity();
+                    identityLabel->setText(
+                        QString("通知身份：%1（开始菜单快捷方式 %2）")
+                            .arg(QString::fromLatin1(
+                                     win_toast::appUserModelId()),
+                                 ok ? "已创建" : "创建失败"));
+                });
+        auto *identityRow = new QHBoxLayout;
+        identityRow->addWidget(identityBtn);
+        identityRow->addStretch();
+        aboutLayout->addLayout(identityRow);
         auto *shortcutTitle = new QLabel("快捷键", about);
         QFont shortcutFont = shortcutTitle->font();
         shortcutFont.setBold(true);
@@ -2941,16 +3182,6 @@ private:
                 r, 1, new QTableWidgetItem(shortcuts[r].second));
         }
         aboutLayout->addWidget(shortcutTable, 1);
-        auto *shortcutNote = new QLabel(
-            "除上表保留键外，普通 Ctrl+字母（如 Ctrl+C 中断、Ctrl+D、"
-            "Ctrl+L、Ctrl+P 历史、Ctrl+W 删词、Ctrl+F、Alt+字母、Alt+Enter）原样发送到终端；"
-            "仅 Alt+数字（切标签）与 Alt+F（关标签；readline 中为前进一词，"
-            "为让 Ctrl+W 回到终端而自觉保留）被拦截。在可编辑文本框"
-            "（查找框、设置输入框等）中，Alt+F、Alt/Ctrl+1…9 等编辑相关"
-            "保留键不拦截；Ctrl+Shift+P / H、Ctrl+, 仍生效。Ctrl+B 不保留，原样发给终端。"
-            "设置等模态对话框打开时，主窗口快捷键不生效。", about);
-        shortcutNote->setWordWrap(true);
-        aboutLayout->addWidget(shortcutNote);
         pages->addWidget(about);
 
         int startPage = qBound(0, page, int(categories.size()) - 1);
@@ -2959,11 +3190,11 @@ private:
         auto *outer = new QVBoxLayout;
         outer->setContentsMargins(0, 0, 0, 0);
         outer->addWidget(body, 1);
-        auto *buttons = new QDialogButtonBox(
-            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close,
+                                             &dialog);
         buttons->setContentsMargins(12, 8, 12, 12);
-        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog,
+                &QDialog::accept);
         outer->addWidget(buttons);
         dialog.contentLayout()->addLayout(outer);
         int dialogResult = dialog.exec();
@@ -2973,18 +3204,7 @@ private:
         settingsCheckBtn_ = nullptr;
         settingsDownloadBtn_ = nullptr;
         settingsNotesBtn_ = nullptr;
-        if (dialogResult != QDialog::Accepted) return;
-
-        QFont uiFont = makeUiFont(uiFamily->currentFont().family(),
-                                  uiSize->value());
-        QFont termFont(termFamily->currentFont().family(), termSize->value());
-        settings.setValue("font/uiFamily", uiFont.family());
-        settings.setValue("font/uiSize", uiFont.pointSize());
-        settings.setValue("font/termFamily", termFont.family());
-        settings.setValue("font/termSize", termFont.pointSize());
-        QApplication::setFont(uiFont);
-        applyTerminalFont(termFont);
-        refreshTitleTabs(); // tab widths follow the UI font
+        Q_UNUSED(dialogResult);
 
         auto cell = [](QTableWidget *t, int r, int c) {
             auto *item = t->item(r, c);
@@ -3115,7 +3335,10 @@ private:
         for (auto *tab : tabPages_)
             for (auto *pane : tab->panes)
                 if (pane->host == host)
-                    pane->term->setPalette(palette);
+                    pane->term->setPalette(
+                        followHostPalette_
+                            ? palette
+                            : session_actions_logic::Palette{});
 
         QMap<QString, QString> projectNames;
         for (const auto &p : overview["projects"].toArray())
@@ -3818,10 +4041,16 @@ private:
                     fn();
                 });
         };
-        addItem("pi", "bot.svg", [this, host] { createAgent(host, "pi", {}); });
-        addItem("Codex", "bot.svg", [this, host] { createAgent(host, "codex", {}); });
-        addItem("Claude Code", "bot.svg",
-                [this, host] { createAgent(host, "claude-code", {}); });
+        auto agents = agentsForHost(host);
+        if (agents.isEmpty()) {
+            QAction *none = menu.addAction("本机未检测到 Agent");
+            none->setEnabled(false);
+        }
+        for (const auto &d : agents)
+            addItem(d.spec.label, "bot.svg",
+                    [this, host, runtime = d.spec.runtime] {
+                        createAgent(host, runtime, {});
+                    });
         for (const auto &a : loadCustomAgents())
             addItem(a.name + "（自定义）", "bot.svg",
                     [this, host, a] { createCustomAgent(host, a); });
@@ -4640,15 +4869,10 @@ private:
                     "操作 · 新建 Agent", "", greenBot,
                     "new agent create 新建 " + hostName, std::move(run));
             };
-            addAgent("pi", [this, hostId] {
-                createAgent(hostId, "pi", {});
-            });
-            addAgent("Codex", [this, hostId] {
-                createAgent(hostId, "codex", {});
-            });
-            addAgent("Claude Code", [this, hostId] {
-                createAgent(hostId, "claude-code", {});
-            });
+            for (const auto &d : agentsForHost(hostId))
+                addAgent(d.spec.label, [this, hostId, runtime = d.spec.runtime] {
+                    createAgent(hostId, runtime, {});
+                });
             for (const CustomAgent &agent : loadCustomAgents())
                 addAgent(agent.name + "（自定义）",
                          [this, hostId, agent] {
@@ -4795,9 +5019,11 @@ private:
     SessionPane *makePane(const QString &host, const QString &session,
                           const QString &title) {
         auto *pane = new SessionPane(host, session, title, this);
-        pane->term->setPalette(hostPalettes_.value(host));
+        pane->term->setPalette(followHostPalette_
+                                   ? hostPalettes_.value(host)
+                                   : session_actions_logic::Palette{});
         pane->term->setTerminalFont(termFont_);
-        pane->term->setAutoCopy(autoCopy_);
+        pane->term->applySettings(termSettings_);
         // Pane FocusIn tracking: application event filter.
         connect(pane->closeButton, &QToolButton::clicked, this,
                 [this, pane] { closePane(pane); });
@@ -5274,6 +5500,8 @@ private:
     }
 
     void restoreTabs() {
+        if (!QSettings().value("window/restoreTabs", true).toBool())
+            return;
         QJsonObject root = QJsonDocument::fromJson(
             QSettings().value("tabs/layout").toString().toUtf8()).object();
         std::vector<tabs_logic::TabLayout> wanted;

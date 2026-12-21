@@ -1,0 +1,171 @@
+#pragma once
+// Agent auto-discovery, mirroring the official Runner catalog
+// (crates/runner-core Runtime::ALL / command()): the same runtimes
+// the host daemon knows how to launch, detected on THIS machine
+// from PATH (PATHEXT-aware on Windows) plus the usual per-user
+// install locations that PATH often misses (npm global, ~/.local/bin,
+// ~/.bun/bin, ~/.cargo/bin, Scoop/Chocolatey shims, ~/.<agent>/bin).
+//
+// Scope honesty: discovery describes the local machine. It is exact
+// for the local node / self host; for a remote node the companion
+// protocol carries no installed-runtime list, so the picker keeps
+// every enabled agent for remote nodes (the host rejects what it
+// does not have) and only filters by the user's disabled set.
+// Settings shows the detected path / not-found state per agent and
+// an enable toggle (official disabled_agents semantics: disabled
+// agents stay configured but leave every picker).
+#include <QDir>
+#include <QFileInfo>
+#include <QProcessEnvironment>
+#include <QSet>
+#include <QSettings>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+namespace agent_discovery {
+
+struct AgentSpec {
+    QString runtime; // protocol key, e.g. "claude-code"
+    QString label;   // display name
+    QString command; // executable base name, e.g. "claude"
+};
+
+struct Detected {
+    AgentSpec spec;
+    QString path; // empty = not found on this machine
+    bool enabled = true;
+    bool found() const { return !path.isEmpty(); }
+};
+
+// Official SETUP_ORDER (onboarding priority), Shell excluded.
+inline QVector<AgentSpec> catalog() {
+    return {
+        {"claude-code", "Claude Code", "claude"},
+        {"codex", "Codex", "codex"},
+        {"antigravity", "Antigravity CLI", "agy"},
+        {"pi", "pi", "pi"},
+        {"copilot", "GitHub Copilot CLI", "copilot"},
+        {"cursor", "Cursor", "cursor-agent"},
+        {"opencode", "OpenCode v2", "opencode"},
+        {"grok", "Grok", "grok"},
+        {"trae", "TRAE CLI 2.0", "traecli"},
+        {"omp", "oh-my-pi", "omp"},
+    };
+}
+
+inline QSet<QString> disabledAgents() {
+    QSet<QString> out;
+    for (const QString &r :
+         QSettings().value("agents/disabled").toStringList())
+        out.insert(r);
+    return out;
+}
+inline void setAgentEnabled(const QString &runtime, bool enabled) {
+    QSet<QString> set = disabledAgents();
+    if (enabled) set.remove(runtime);
+    else set.insert(runtime);
+    QStringList list(set.begin(), set.end());
+    list.sort();
+    QSettings s;
+    s.setValue("agents/disabled", list);
+    s.sync();
+}
+
+// Candidate file names for a command in one directory.
+inline QStringList candidateNames(const QString &command,
+                                  const QStringList &pathExt) {
+    QStringList names{command};
+    for (QString ext : pathExt) {
+        ext = ext.trimmed().toLower();
+        if (ext.isEmpty()) continue;
+        if (!ext.startsWith('.')) ext.prepend('.');
+        names.append(command + ext);
+    }
+    return names;
+}
+
+// Search dirs (in order) for command; first existing regular file
+// wins. Pure given the dir list, so tests drive it with temp dirs.
+inline QString findInDirs(const QString &command, const QStringList &dirs,
+                          const QStringList &pathExt) {
+    const QStringList names = candidateNames(command, pathExt);
+    for (const QString &dir : dirs) {
+        if (dir.isEmpty()) continue;
+        for (const QString &name : names) {
+            QFileInfo info(QDir(dir).filePath(name));
+            if (info.isFile()) return info.absoluteFilePath();
+        }
+    }
+    return QString();
+}
+
+inline QStringList searchDirs(const QProcessEnvironment &env) {
+    QStringList dirs = env.value("PATH").split(
+#ifdef Q_OS_WIN
+        ';',
+#else
+        ':',
+#endif
+        Qt::SkipEmptyParts);
+    const QString home = QDir::homePath();
+    // Known per-user install locations PATH frequently misses.
+    QStringList extra{
+        home + "/.local/bin",
+        home + "/.bun/bin",
+        home + "/.cargo/bin",
+        home + "/.npm-global/bin",
+        home + "/.volta/bin",
+        home + "/.claude/local",
+        home + "/.codex/bin",
+        home + "/.pi/bin",
+        home + "/.opencode/bin",
+        home + "/.grok/bin",
+        home + "/.cursor/bin",
+    };
+#ifdef Q_OS_WIN
+    const QString appData = env.value("APPDATA");
+    const QString localAppData = env.value("LOCALAPPDATA");
+    if (!appData.isEmpty()) extra.append(appData + "/npm");
+    if (!localAppData.isEmpty()) {
+        extra.append(localAppData + "/Programs");
+        extra.append(localAppData + "/Microsoft/WinGet/Links");
+    }
+    extra.append(home + "/scoop/shims");
+    extra.append("C:/ProgramData/chocolatey/bin");
+#endif
+    for (const QString &d : extra)
+        if (!dirs.contains(d)) dirs.append(d);
+    return dirs;
+}
+
+inline QStringList pathExt(const QProcessEnvironment &env) {
+#ifdef Q_OS_WIN
+    QString ext = env.value("PATHEXT");
+    if (ext.isEmpty()) ext = ".COM;.EXE;.BAT;.CMD";
+    return ext.split(';', Qt::SkipEmptyParts);
+#else
+    Q_UNUSED(env);
+    return {};
+#endif
+}
+
+// Full discovery pass. Cheap (stat calls only, no process spawn),
+// so Settings re-runs it on every open and the picker on every show.
+inline QVector<Detected> discover() {
+    const QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QStringList dirs = searchDirs(env);
+    const QStringList exts = pathExt(env);
+    const QSet<QString> disabled = disabledAgents();
+    QVector<Detected> out;
+    for (const AgentSpec &spec : catalog()) {
+        Detected d;
+        d.spec = spec;
+        d.path = findInDirs(spec.command, dirs, exts);
+        d.enabled = !disabled.contains(spec.runtime);
+        out.append(d);
+    }
+    return out;
+}
+
+} // namespace agent_discovery

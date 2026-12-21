@@ -31,6 +31,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -111,7 +112,7 @@ static bool onSize(GhosttyTerminal, void *userdata, GhosttySizeReportSize *out) 
     out->cell_height = uint32_t(self->cellHeightPx());
     return true;
 }
-static void onBell(GhosttyTerminal, void *) { QApplication::beep(); }
+static void onBell(GhosttyTerminal, void *userdata); // below, needs TerminalWidget
 static void onClipboardWrite(GhosttyTerminal, void *,
                              const GhosttyClipboardWrite *write) {
     // OSC 52: programs may set the clipboard (copy from tmux/vim).
@@ -180,7 +181,8 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     font_ = QFont("Cascadia Mono", 11);
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
-    autoCopy_ = QSettings().value("terminal/autoCopy", false).toBool();
+    settings_ = loadSettings();
+    autoCopy_ = settings_.copyOnSelect;
     updateCellSize();
     createTerminal();
     buildFindBar();
@@ -189,6 +191,13 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     animTimer_->setSingleShot(true);
     connect(animTimer_, &QTimer::timeout, this,
             [this] { update(); });
+    blinkTimer_ = new QTimer(this);
+    blinkTimer_->setInterval(530);
+    connect(blinkTimer_, &QTimer::timeout, this, [this] {
+        blinkPhase_ = !blinkPhase_;
+        if (isVisible() && hasFocus()) update();
+    });
+    blinkTimer_->start();
     feedUpdateTimer_ = new QTimer(this);
     feedUpdateTimer_->setSingleShot(true);
     connect(feedUpdateTimer_, &QTimer::timeout, this, [this] {
@@ -274,19 +283,67 @@ void TerminalWidget::createTerminal() {
                          reinterpret_cast<const void *>(&onSize));
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                          reinterpret_cast<const void *>(&onClipboardWrite));
-    // Scrollback: 10000 lines (byte cap lifted so the line count governs).
-    size_t bytes = SIZE_MAX;
-    size_t lines = 10000;
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                         &bytes);
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-                         &lines);
-    bool blink = false;
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
-                         &blink);
+    applyTerminalOptions();
     applyTheme();
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                             uint32_t(cellW_), uint32_t(cellH_));
+}
+
+
+static void onBell(GhosttyTerminal, void *userdata) {
+    static_cast<TerminalWidget *>(userdata)->bellEffect();
+}
+
+TerminalWidget::Settings TerminalWidget::loadSettings() {
+    QSettings s;
+    Settings out;
+    out.lineHeight = qBound(1.0, s.value("terminal/lineHeight", 1.0).toDouble(), 1.6);
+    out.scrollbackLines = qBound(100, s.value("terminal/scrollbackLines", 10000).toInt(), 200000);
+    out.cursorStyle = qBound(0, s.value("terminal/cursorStyle", 0).toInt(), 2);
+    out.cursorBlink = s.value("terminal/cursorBlink", false).toBool();
+    out.bell = qBound(0, s.value("terminal/bell", 0).toInt(), 2);
+    out.copyOnSelect = s.value("terminal/autoCopy", false).toBool();
+    out.pasteConfirm = s.value("terminal/pasteConfirm", true).toBool();
+    out.middleClickPaste = s.value("terminal/middleClickPaste", true).toBool();
+    return out;
+}
+
+void TerminalWidget::applyTerminalOptions() {
+    if (!term_) return;
+    // Byte cap lifted so the line count governs.
+    size_t bytes = SIZE_MAX;
+    size_t lines = size_t(settings_.scrollbackLines);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
+    GhosttyCursorStyle style = settings_.cursorStyle == 1
+        ? GHOSTTY_CURSOR_STYLE_UNDERLINE
+        : settings_.cursorStyle == 2 ? GHOSTTY_CURSOR_STYLE_BAR
+                                     : GHOSTTY_CURSOR_STYLE_BLOCK;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style);
+    bool blink = settings_.cursorBlink;
+    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink);
+}
+
+void TerminalWidget::applySettings(const Settings &settings) {
+    settings_ = settings;
+    autoCopy_ = settings.copyOnSelect;
+    applyTerminalOptions();
+    updateCellSize();
+    if (term_)
+        ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
+                                uint32_t(cellW_), uint32_t(cellH_));
+    syncGridToWidget();
+    update();
+}
+
+void TerminalWidget::bellEffect() {
+    if (settings_.bell == 0) {
+        QApplication::beep();
+    } else if (settings_.bell == 1) {
+        bellFlashUntilMs_ = QDateTime::currentMSecsSinceEpoch() + 180;
+        update();
+        QTimer::singleShot(200, this, [this] { update(); });
+    }
 }
 
 void TerminalWidget::setPalette(const Palette &palette) {
@@ -411,7 +468,7 @@ void TerminalWidget::applyTheme() {
 void TerminalWidget::updateCellSize() {
     QFontMetrics fm(font_);
     cellW_ = qMax(1, fm.horizontalAdvance('M'));
-    cellH_ = qMax(1, fm.height());
+    cellH_ = qMax(1, int(std::lround(fm.height() * settings_.lineHeight)));
 }
 
 void TerminalWidget::resetTerminal() {
@@ -464,15 +521,7 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
                          reinterpret_cast<const void *>(&onSize));
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
                          reinterpret_cast<const void *>(&onClipboardWrite));
-    size_t bytes = SIZE_MAX;
-    size_t lines = 10000;
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                         &bytes);
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-                         &lines);
-    bool blink = false;
-    ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
-                         &blink);
+    applyTerminalOptions();
     applyTheme();
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
                             uint32_t(cellW_), uint32_t(cellH_));
@@ -532,6 +581,21 @@ void TerminalWidget::feed(const QByteArray &data) {
     perfTimer.start();
     ++perf_.feedCalls;
     perf_.feedBytes += data.size();
+    // Track program cursor-style requests (DECSCUSR CSI Ps SP q):
+    // while one is in force it wins over the user's cursor style /
+    // blink setting; CSI 0 q (or RIS) hands control back.
+    for (int i = 0; i + 2 < data.size(); ++i) {
+        if (data[i] != '\x1b') continue;
+        if (data[i + 1] == 'c') { programCursor_ = false; continue; }
+        if (data[i + 1] != '[') continue;
+        int j = i + 2, param = -1;
+        while (j < data.size() && data[j] >= '0' && data[j] <= '9') {
+            param = (param < 0 ? 0 : param * 10) + (data[j] - '0');
+            ++j;
+        }
+        if (j + 1 < data.size() && data[j] == ' ' && data[j + 1] == 'q')
+            programCursor_ = param > 0;
+    }
     // OSC 1337;File=...;inline=1 is intercepted (the library has no
     // iTerm2 image support); every other byte, Kitty graphics APC
     // included, goes to libghostty-vt in original order.
@@ -925,7 +989,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     QFont boldItalicFont = boldFont;
     boldItalicFont.setItalic(true);
     QFontMetrics fm(font_);
-    int baseline = fm.ascent();
+    int baseline = fm.ascent() + qMax(0, (cellH_ - fm.height()) / 2);
 
     // Batched draw lists (perf, batch B item 7: a full repaint was
     // ~7.6 ms at 120x40 with one drawText + QString per cell).
@@ -1163,13 +1227,21 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     // Cursor (block/bar/underline/hollow per DECSCUSR), only when the
     // viewport is pinned to the active area and we have focus.
-    if (cursor.visible && cursor.viewport_has_value && hasFocus()) {
+    const bool effectiveBlink = programCursor_ ? cursor.blinking
+                                               : settings_.cursorBlink;
+    if (cursor.visible && cursor.viewport_has_value && hasFocus() &&
+        !(effectiveBlink && !blinkPhase_)) {
         int cx = cursor.viewport_x, cy = cursor.viewport_y;
         QRect cellRect(cx * cellW_, cy * cellH_, cellW_, cellH_);
         QColor cursorColor = colors.cursor_has_value
                                  ? toQColor(colors.cursor)
                                  : toQColor(pal.cursor);
-        switch (cursor.visual_style) {
+        const int style = programCursor_
+            ? int(cursor.visual_style)
+            : settings_.cursorStyle == 1 ? GHOSTTY_CURSOR_STYLE_UNDERLINE
+            : settings_.cursorStyle == 2 ? GHOSTTY_CURSOR_STYLE_BAR
+                                         : GHOSTTY_CURSOR_STYLE_BLOCK;
+        switch (style) {
         case GHOSTTY_CURSOR_STYLE_BAR:
             painter.fillRect(QRect(cellRect.x(), cellRect.y(), 2, cellH_),
                              cursorColor);
@@ -1200,6 +1272,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         }
     }
 
+    if (QDateTime::currentMSecsSinceEpoch() < bellFlashUntilMs_)
+        painter.fillRect(rect(), QColor(0x57, 0x52, 0x79, 36));
     // IME preedit overlay at the cursor.
     if (!preedit_.isEmpty() && cursorInViewport_) {
         int w = 0;
@@ -1653,7 +1727,7 @@ void TerminalWidget::sendPasteText(const QString &text,
     // it safe for the program, but the user still confirms content
     // that could execute line by line in a shell).
     bool multiline = text.contains('\n');
-    if (confirmMultiline &&
+    if (confirmMultiline && settings_.pasteConfirm &&
         (multiline || !ghostty_paste_is_safe(utf8.constData(),
                                              utf8.size()))) {
         int lines = text.count('\n') + 1;
@@ -1712,7 +1786,8 @@ void TerminalWidget::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
         selecting_ = true;
         gesturePress(event->pos());
-    } else if (event->button() == Qt::MiddleButton) {
+    } else if (event->button() == Qt::MiddleButton &&
+               settings_.middleClickPaste) {
         pasteClipboard(); // X11-style middle-click paste
     }
 }
