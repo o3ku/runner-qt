@@ -14,9 +14,21 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.22.0)
+## Status (prototype 0.23.0)
 
 Working (pending device verification on Windows):
+- Session title follows agent (v0.23.0): the tab/picker/
+  palette name follows the agent/host-reported session
+  title from overview updates (remote and local). Manual
+  rename (right-click -> 重命名…) is now a local override
+  persisted per session (host+session, QSettings
+  tabs/prefs) that sticks over agent title changes;
+  clearing the rename input or "恢复跟随会话标题"
+  returns to following. The override is not sent to the
+  host -- overwriting the agent title there would make
+  clearing meaningless. Precedence (manual > agent >
+  fallback) is pure logic in app/session_title_logic.h,
+  unit-tested.
 - Tab pin + colour labels (v0.22.0): right-click a tab (or a
   picker session) to pin/unpin it -- pinned tabs stay left
   (amber pin marker), drag-reorder never crosses the

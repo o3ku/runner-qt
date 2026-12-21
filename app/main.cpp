@@ -115,6 +115,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "overview_diff.h"
 #include "single_instance.h"
 #include "settings_logic.h"
+#include "session_title_logic.h"
 #include "tab_prefs_logic.h"
 #include <QThread>
 
@@ -279,6 +280,9 @@ static QString slugify(const QString &name) {
 struct SessionPane : QWidget {
     QString host, session, title, status = "idle";
     QString labelColor; // colour label hex, empty = none (v0.22.0)
+    QString agentTitle; // host/agent-reported title (v0.23.0);
+                        // `title` is the display title (manual
+                        // override wins, see session_title_logic)
     bool unread = false, isShell = false;
     bool attached = false;  // attach sent to the host
     bool snapshotSeen = false; // snapshot/output actually arrived
@@ -1686,7 +1690,8 @@ private:
             chat.host.toStdString(), chat.session.toStdString(),
             {chat.status.toStdString(), chat.unread}, viewing);
         if (kind != notify_logic::Kind::None) {
-            QString title = chat.title;
+            QString title = displayTitle(chat.host, chat.session,
+                                         chat.title);
             if (chat.isMissionMember())
                 title += "（Mission：" + chat.missionTitle +
                          (chat.handle.isEmpty()
@@ -4010,8 +4015,10 @@ private:
             return query.isEmpty() ||
                    hay.contains(query, Qt::CaseInsensitive);
         };
-        auto chatHay = [](const ChatInfo &chat, const QString &node) {
-            return chat.title + " " + chat.project + " " + chat.cwd +
+        auto chatHay = [this](const ChatInfo &chat, const QString &node) {
+            return chat.title + " " +
+                   displayTitle(chat.host, chat.session, chat.title) +
+                   " " + chat.project + " " + chat.cwd +
                    " " + chat.runtime + " " + chat.missionTitle +
                    " @" + chat.handle + " " + node;
         };
@@ -4093,10 +4100,11 @@ private:
                 bool open = paneFor(chat.host, chat.session) != nullptr;
                 QColor color =
                     statusColor(chat.status, chat.unread, flashOn_);
-                QString label = chat.title;
+                QString label = displayTitle(chat.host, chat.session,
+                                             chat.title);
                 if (chat.isMissionMember() && !chat.handle.isEmpty() &&
-                    !chat.title.contains(chat.handle))
-                    label = "@" + chat.handle + " · " + chat.title;
+                    !label.contains(chat.handle))
+                    label = "@" + chat.handle + " · " + label;
                 auto *row = new QStandardItem(
                     QIcon(tintedPixmap(
                         chat.isShell() ? "terminal.svg" : "bot.svg",
@@ -5114,7 +5122,8 @@ private:
             QString hostName = host["name"].toString();
             for (const ChatInfo &chat : sessionsOf(hostId)) {
                 PaletteItem item;
-                item.title = chat.title;
+                item.title = displayTitle(chat.host, chat.session,
+                                          chat.title);
                 QStringList parts{"会话", hostName};
                 if (chat.isMissionMember())
                     parts << "Mission：" + chat.missionTitle +
@@ -5165,7 +5174,8 @@ private:
             // Archived (local only): restore + open.
             for (const ChatInfo &chat : archivedByHost_.value(hostId)) {
                 PaletteItem item;
-                item.title = chat.title;
+                item.title = displayTitle(chat.host, chat.session,
+                                          chat.title);
                 item.subtitle = "已归档会话 · " + hostName +
                                 (chat.project.isEmpty()
                                      ? QString()
@@ -5432,6 +5442,8 @@ private:
                           const QString &title) {
         auto *pane = new SessionPane(host, session, title, this);
         pane->labelColor = sessionLabelColor(host, session);
+        pane->agentTitle = title;
+        pane->title = displayTitle(host, session, title);
         pane->term->setPalette(followHostPalette_
                                    ? hostPalettes_.value(host)
                                    : session_actions_logic::Palette{});
@@ -5589,7 +5601,9 @@ private:
                                                chat->unread,
                                                isPaneViewed(pane));
             pane->isShell = chat->isShell();
-            pane->title = chat->title;
+            pane->agentTitle = chat->title;
+            pane->title = displayTitle(pane->host, pane->session,
+                                       chat->title);
             pane->term->setPathContext(pane->host == "local", chat->cwd,
                                        chat->title, chat->runtime,
                                        chat->isShell());
@@ -5846,6 +5860,45 @@ private:
                                          .toStdString())
                                      .c_str());
     }
+    QString manualTitle(const QString &host,
+                        const QString &session) const {
+        return tabPrefs_.value(prefKey(host, session))
+            .toObject()["title"]
+            .toString();
+    }
+    // Display title for a session: manual override > agent
+    // title > session id prefix (session_title_logic).
+    QString displayTitle(const QString &host, const QString &session,
+                         const QString &agentTitle) const {
+        return QString::fromUtf8(
+            session_title_logic::resolveTitle(
+                manualTitle(host, session).toStdString(),
+                agentTitle.toStdString(),
+                session.left(8).toStdString())
+                .c_str());
+    }
+    void setManualTitle(const QString &host, const QString &session,
+                        const QString &manual) {
+        QString value = QString::fromUtf8(
+            session_title_logic::manualFromRenameInput(
+                manual.toStdString())
+                .c_str());
+        updatePref(host, session, [value](QJsonObject &pref) {
+            if (value.isEmpty())
+                pref.remove("title");
+            else
+                pref["title"] = value;
+        });
+        if (SessionPane *pane = paneFor(host, session)) {
+            pane->title =
+                displayTitle(host, session, pane->agentTitle);
+            pane->refreshHeader(flashOn_);
+            if (!pane->attached) showPanePlaceholder(pane);
+        }
+        refreshTitleTabs();
+        if (picker_) refreshPicker();
+        saveLayout();
+    }
     void saveTabPrefs() {
         QSettings settings;
         settings.setValue(
@@ -6028,7 +6081,9 @@ private:
         if (!pendingShellCommand_.isEmpty())
             pendingShellSession_ = chat.session;
         if (SessionPane *pane = paneFor(chat.host, chat.session)) {
-            pane->title = chat.title;
+            pane->agentTitle = chat.title;
+            pane->title =
+                displayTitle(chat.host, chat.session, chat.title);
             pane->status = chat.status;
             // Activation attaches (lazy placeholder -> snapshot);
             // attaching before focusing would be refused as a
@@ -6204,7 +6259,8 @@ private:
                     header->setEnabled(false);
                     headerAdded = true;
                 }
-                QString label = chat.title +
+                QString label =
+                    displayTitle(chat.host, chat.session, chat.title) +
                     (chat.isMissionMember()
                          ? "（Mission：" + chat.missionTitle + "）"
                          : "") +
@@ -6311,7 +6367,9 @@ private:
                 !(chat->unread && isPaneViewed(pane)))
                 continue;
             touched.append(pane);
-            pane->title = chat->title;
+            pane->agentTitle = chat->title;
+            pane->title = displayTitle(pane->host, pane->session,
+                                       chat->title);
             pane->status = chat->status;
             // Sticky unread: overview refresh (incl. the one after
             // background attach) never clears it; only viewing does.
@@ -6627,19 +6685,28 @@ private:
             clear->setEnabled(!current.isEmpty());
             menu.addSeparator();
         }
-        if (actions.rename)
+        if (actions.rename) {
+            // Manual rename = local override (v0.23.0): sticks
+            // over agent title updates, persisted per session;
+            // clearing it returns to following the agent title.
+            // Not sent to the host (that would overwrite the
+            // agent title and make clearing meaningless).
             menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
                            [this, chat] {
                 bool ok = false;
-                QString name = framelessInput(this, "重命名", "新名称：",
-                                              chat.title, &ok);
-                if (ok && !name.trimmed().isEmpty())
-                    sendCommand({{"cmd", "renameChat"},
-                                 {"host", chat.host},
-                                 {"tab", chat.tab},
-                                 {"session", chat.session},
-                                 {"name", name.trimmed()}});
+                QString name = framelessInput(
+                    this, "重命名",
+                    "新名称（留空恢复跟随会话标题）：",
+                    displayTitle(chat.host, chat.session, chat.title),
+                    &ok);
+                if (ok)
+                    setManualTitle(chat.host, chat.session, name);
             });
+            if (!manualTitle(chat.host, chat.session).isEmpty())
+                menu.addAction("恢复跟随会话标题", this, [this, chat] {
+                    setManualTitle(chat.host, chat.session, QString());
+                });
+        }
         if (actions.archive)
             menu.addAction("删除（归档）…", this, [this, chat] {
                 if (framelessMessage(this, "删除",
