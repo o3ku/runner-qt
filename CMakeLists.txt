@@ -90,12 +90,27 @@ foreach(_unused_plugin IN ITEMS
         list(APPEND _unused_plugins Qt6::${_unused_plugin})
     endif()
 endforeach()
-if(_unused_plugins)
-    # One call with the full list: repeated qt_import_plugins
+# Plugins the app must keep, named explicitly: calling
+# qt_import_plugins at all can replace the default import set,
+# and losing the platform plugin leaves QApplication blocked
+# on a "no platform plugin" dialog at startup (CI smoke).
+set(_needed_plugins "")
+foreach(_needed_plugin IN ITEMS
+        QWindowsIntegrationPlugin QOffscreenIntegrationPlugin
+        QSvgIconPlugin QSchannelBackendPlugin
+        QJpegPlugin QGifPlugin QWebpPlugin)
+    if(TARGET Qt6::${_needed_plugin})
+        list(APPEND _needed_plugins Qt6::${_needed_plugin})
+    endif()
+endforeach()
+if(_unused_plugins OR _needed_plugins)
+    # One call with the full lists: repeated qt_import_plugins
     # calls do not accumulate reliably.
-    qt_import_plugins(runner-qt EXCLUDE ${_unused_plugins})
-    message(STATUS "runner-qt: excluding unused Qt plugins "
-                   "${_unused_plugins}")
+    qt_import_plugins(runner-qt
+                      INCLUDE ${_needed_plugins}
+                      EXCLUDE ${_unused_plugins})
+    message(STATUS "runner-qt: Qt plugins include "
+                   "${_needed_plugins} exclude ${_unused_plugins}")
 endif()
 
 if(WIN32)

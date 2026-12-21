@@ -166,6 +166,9 @@ jobs:
             -RedirectStandardOutput second.out -RedirectStandardError second.err
           if (-not $second.WaitForExit(15000)) {
             Write-Host "second still running; first alive: $(-not $proc.HasExited)"
+            Write-Host "first title: $($proc.MainWindowTitle) second title: $($second.MainWindowTitle)"
+            Get-ChildItem $env:APPDATA -Recurse -Filter perf.log -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "perf.log found: $($_.FullName)" }
             $perfLog = Join-Path $env:APPDATA "syrr\RunnerQt\perf.log"
             if (Test-Path $perfLog) {
               Write-Host "perf.log tail:"
