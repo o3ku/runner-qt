@@ -1199,8 +1199,11 @@ private:
     QJsonObject endpoints_;
     bool directEnabled_ = true;
     bool localEnabled_ = true; // local runnerd node (core state)
-    QTableWidget *directTable_ = nullptr; // Settings 连接 page, while open
+    QTableWidget *directTable_ = nullptr; // Settings 账户 page, while open
     QStringList directTableHosts_;
+    // Rebuilds account node rows from orderedHosts() (same node
+    // set/order as the Add Session picker) while Settings open.
+    std::function<void()> rebuildDirectTable_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
@@ -2399,27 +2402,45 @@ private:
         QSignalBlocker blocker(directTable_);
         for (int r = 0; r < directTableHosts_.size(); ++r) {
             QString host = directTableHosts_[r];
+            auto setCol = [&](int c, const QString &text) {
+                if (auto *item = directTable_->item(r, c))
+                    item->setText(text);
+            };
             if (host == "local") {
-                if (auto *item = directTable_->item(r, 1))
-                    item->setText(!localEnabled_ ? "已关闭"
-                                  : hostStates_.value("local") ==
-                                            "connected"
-                                      ? "本地进程"
-                                      : "未运行");
+                setCol(1, "本机");
+                setCol(2, !localEnabled_ ? "已关闭"
+                          : hostStates_.value("local") == "connected"
+                              ? "本地进程" : "未运行");
                 continue;
             }
+            if (host == selfId_) {
+                setCol(1, "本机");
+                setCol(2, "—");
+                continue;
+            }
+            bool online = hostOnline_.value(host);
+            bool paired = pairedIds_.contains(host);
+            setCol(1, !online ? (paired ? "离线 · 已配对" : "离线 · 未配对")
+                     : paired ? "在线 · 已配对" : "在线 · 未配对");
             QString route = hostRoutes_.value(host);
-            QString routeText = !hostOnline_.value(host) ? "离线"
-                                : route == "lan" ? "局域网直连"
-                                : route == "tailscale" ? "Tailscale 直连"
-                                : route == "relay" ? "中继" : "未连接";
-            if (auto *item = directTable_->item(r, 1))
-                item->setText(routeText);
+            setCol(2, !online ? "离线"
+                     : !paired ? "未配对"
+                     : route == "lan" ? "局域网直连"
+                     : route == "tailscale" ? "Tailscale 直连"
+                     : route == "relay" ? "中继" : "未连接");
             QJsonObject routes = endpoints_[host].toObject();
             const char *fields[2] = {"lan", "tailscale"};
             for (int c = 0; c < 2; ++c) {
-                auto *item = directTable_->item(r, 2 + c);
+                auto *item = directTable_->item(r, 3 + c);
                 if (!item) continue;
+                if (!paired) {
+                    item->setText("—");
+                    item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+                    item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                    item->setToolTip("配对后可设置直连地址");
+                    continue;
+                }
+                item->setFlags(item->flags() | Qt::ItemIsEditable);
                 QJsonObject ep = routes[fields[c]].toObject();
                 item->setText(ep["display"].toString());
                 bool manual = ep["manual"].toBool();
@@ -2701,7 +2722,7 @@ private:
         connect(localCheck, &QCheckBox::toggled, this, [this](bool on) {
             localEnabled_ = on;
             sendCommand({{"cmd", "setLocalEnabled"}, {"enabled", on}});
-            refreshDirectTable();
+            if (rebuildDirectTable_) rebuildDirectTable_();
             refreshSessionUi();
         });
         dLayout->addWidget(localCheck);
@@ -2714,83 +2735,86 @@ private:
             sendCommand({{"cmd", "setDirectEnabled"}, {"enabled", on}});
         });
         dLayout->addWidget(directCheck);
-        auto *directTable = new QTableWidget(0, 4, directPage);
+        auto *directTable = new QTableWidget(0, 5, directPage);
         directTable->setHorizontalHeaderLabels(
-            {"节点", "当前线路", "局域网地址", "Tailscale 地址"});
+            {"节点", "状态", "当前线路", "局域网地址", "Tailscale 地址"});
         directTable->horizontalHeader()->setSectionResizeMode(
             QHeaderView::Stretch);
         directTable->verticalHeader()->hide();
         directTable->verticalHeader()->setDefaultSectionSize(28);
         directTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-        directTableHosts_.clear();
-        {
-            // 本机 row first: local-process state in the route
-            // column, no direct addresses, cannot unpair.
-            int r = directTable->rowCount();
-            directTable->insertRow(r);
-            directTableHosts_.append("local");
-            auto *nameItem = new QTableWidgetItem("本机");
-            nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
-            directTable->setItem(r, 0, nameItem);
-            auto *routeItem = new QTableWidgetItem();
-            routeItem->setFlags(routeItem->flags() & ~Qt::ItemIsEditable);
-            directTable->setItem(r, 1, routeItem);
-            for (int c = 2; c < 4; ++c) {
-                auto *item = new QTableWidgetItem("—");
-                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-                item->setForeground(QColor(0x8a, 0x8d, 0x99));
-                directTable->setItem(r, c, item);
-            }
-        }
-        for (const auto &v : hosts_) {
-            QJsonObject h = v.toObject();
-            QString id = h["id"].toString();
-            if (id == selfId_ || id == "local") continue;
-            if (!pairedIds_.contains(id) && !endpoints_.contains(id))
-                continue;
-            int r = directTable->rowCount();
-            directTable->insertRow(r);
-            directTableHosts_.append(id);
-            auto *nameItem = new QTableWidgetItem(h["name"].toString());
-            nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
-            directTable->setItem(r, 0, nameItem);
-            auto *routeItem = new QTableWidgetItem();
-            routeItem->setFlags(routeItem->flags() & ~Qt::ItemIsEditable);
-            directTable->setItem(r, 1, routeItem);
-            directTable->setItem(r, 2, new QTableWidgetItem());
-            directTable->setItem(r, 3, new QTableWidgetItem());
-        }
         directTable_ = directTable;
-        refreshDirectTable();
+        // Same node set and order as the Add Session picker
+        // (orderedHosts: 本机 -> 在线已配对 -> 在线未配对 ->
+        // 离线), rebuilt live on nodes events while open.
+        auto rebuildRows = [this, directTable] {
+            QString selected = directTableHosts_.value(
+                directTable->currentRow());
+            QSignalBlocker blocker(directTable);
+            directTable->setRowCount(0);
+            directTableHosts_.clear();
+            for (const QJsonObject &h : orderedHosts()) {
+                QString id = h["id"].toString();
+                int r = directTable->rowCount();
+                directTable->insertRow(r);
+                directTableHosts_.append(id);
+                auto *nameItem =
+                    new QTableWidgetItem(h["name"].toString());
+                nameItem->setFlags(nameItem->flags() &
+                                   ~Qt::ItemIsEditable);
+                directTable->setItem(r, 0, nameItem);
+                for (int c = 1; c < 5; ++c) {
+                    auto *item = new QTableWidgetItem(
+                        (id == "local" || id == selfId_) && c >= 3
+                            ? "—" : "");
+                    if (c < 3 || id == "local" || id == selfId_)
+                        item->setFlags(item->flags() &
+                                       ~Qt::ItemIsEditable);
+                    if (c >= 3)
+                        item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                    directTable->setItem(r, c, item);
+                }
+                if (id == selected) directTable->setCurrentCell(r, 0);
+            }
+            refreshDirectTable();
+        };
+        rebuildDirectTable_ = rebuildRows;
+        rebuildRows();
         connect(directTable, &QTableWidget::itemChanged, this,
                 [this](QTableWidgetItem *item) {
-            if (!directTable_ || item->column() < 2) return;
+            if (!directTable_ || item->column() < 3) return;
             QString host = directTableHosts_.value(item->row());
-            if (host.isEmpty()) return;
+            if (host.isEmpty() || host == "local" ||
+                !pairedIds_.contains(host))
+                return;
             sendCommand({{"cmd", "setManualEndpoint"}, {"host", host},
-                         {"route", item->column() == 2 ? "lan" : "tailscale"},
+                         {"route", item->column() == 3 ? "lan" : "tailscale"},
                          {"address", item->text().trimmed()}});
         });
         dLayout->addWidget(directTable, 1);
-        if (directTableHosts_.size() <= 1) {
-            auto *emptyNote = new QLabel(
-                "暂无已配对节点",
-                directPage);
-            emptyNote->setWordWrap(true);
-            dLayout->addWidget(emptyNote);
-        }
         auto *unpairRow = new QHBoxLayout;
+        auto *pairBtn = new QPushButton("配对选中节点", directPage);
+        pairBtn->setEnabled(false);
         auto *unpair = new QPushButton("解除选中节点配对", directPage);
         unpair->setEnabled(false);
-        connect(directTable, &QTableWidget::itemSelectionChanged, unpair,
-                [this, directTable, unpair] {
-                    int r = directTable->currentRow();
-                    QString host = directTableHosts_.value(r);
-                    unpair->setEnabled(r >= 0 && host != "local" &&
-                                       pairedIds_.contains(host));
+        auto updatePairButtons = [this, directTable, pairBtn, unpair] {
+            int r = directTable->currentRow();
+            QString host = directTableHosts_.value(r);
+            bool remote = r >= 0 && host != "local" && host != selfId_;
+            pairBtn->setEnabled(remote && !pairedIds_.contains(host) &&
+                                hostOnline_.value(host));
+            unpair->setEnabled(remote && pairedIds_.contains(host));
+        };
+        connect(directTable, &QTableWidget::itemSelectionChanged,
+                directPage, updatePairButtons);
+        connect(pairBtn, &QPushButton::clicked, this,
+                [this, directTable] {
+                    QString host = directTableHosts_.value(
+                        directTable->currentRow());
+                    if (!host.isEmpty()) promptPin(host, QString());
                 });
         connect(unpair, &QPushButton::clicked, this,
-                [this, directTable, unpair] {
+                [this, directTable, updatePairButtons] {
                     int r = directTable->currentRow();
                     QString host = directTableHosts_.value(r);
                     if (r < 0 || host.isEmpty() || host == "local")
@@ -2800,11 +2824,13 @@ private:
                                        : host;
                     sendCommand({{"cmd", "unpair"}, {"host", host}});
                     pairedIds_.remove(host);
-                    directTableHosts_.removeAt(r);
-                    directTable->removeRow(r);
-                    unpair->setEnabled(false);
+                    // Node stays listed (now 未配对), in sync
+                    // with the picker; only its status changes.
+                    if (rebuildDirectTable_) rebuildDirectTable_();
+                    updatePairButtons();
                     showToast("已解除配对：" + name);
                 });
+        unpairRow->addWidget(pairBtn);
         unpairRow->addWidget(unpair);
         unpairRow->addStretch();
         dLayout->addLayout(unpairRow);
@@ -2877,7 +2903,8 @@ private:
             detected->verticalHeader()->setDefaultSectionSize(28);
             detected->setEditTriggers(QAbstractItemView::NoEditTriggers);
             detected->setSelectionMode(QAbstractItemView::NoSelection);
-            auto refreshDetected = [detected] {
+            std::function<void()> refreshDetected =
+                [detected, &refreshDetected] {
                 detected->setRowCount(0);
                 for (const auto &d : agent_discovery::discover(true)) {
                     int r = detected->rowCount();
@@ -2897,9 +2924,12 @@ private:
                     enable->setChecked(d.enabled);
                     QString runtime = d.spec.runtime;
                     connect(enable, &QCheckBox::toggled, detected,
-                            [runtime](bool on) {
+                            [runtime, &refreshDetected](bool on) {
                                 agent_discovery::setAgentEnabled(runtime,
                                                                  on);
+                                // Re-sort: 已启用 -> 已检测到 ->
+                                // 未找到, name ASCII inside group.
+                                refreshDetected();
                             });
                     detected->setCellWidget(r, 3, enable);
                 }
@@ -3158,6 +3188,7 @@ private:
         int dialogResult = dialog.exec();
         directTable_ = nullptr;
         directTableHosts_.clear();
+        rebuildDirectTable_ = nullptr;
         settingsUpdateStatus_ = nullptr;
         settingsCheckBtn_ = nullptr;
         settingsDownloadBtn_ = nullptr;
@@ -3211,6 +3242,7 @@ private:
                 sendCommand({{"cmd", "connect"}, {"host", id},
                              {"name", host["name"].toString()}});
         }
+        if (rebuildDirectTable_) rebuildDirectTable_();
         refreshSessionUi();
     }
 

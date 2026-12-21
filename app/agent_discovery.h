@@ -23,6 +23,7 @@
 #include <QStringList>
 #include <QVector>
 #include <QElapsedTimer>
+#include <algorithm>
 
 namespace agent_discovery {
 
@@ -153,6 +154,23 @@ inline QStringList pathExt(const QProcessEnvironment &env) {
 #endif
 }
 
+// Boss order for Settings/pickers: enabled (and found) first,
+// then detected but disabled, then not found; name in plain
+// ASCII (byte) order inside each group. Enabled-but-not-found
+// belongs to the last group -- its state is 未找到.
+inline int detectedRank(const Detected &d) {
+    if (!d.found()) return 2;
+    return d.enabled ? 0 : 1;
+}
+inline void sortDetected(QVector<Detected> &list) {
+    std::stable_sort(list.begin(), list.end(),
+                     [](const Detected &a, const Detected &b) {
+        int ra = detectedRank(a), rb = detectedRank(b);
+        if (ra != rb) return ra < rb;
+        return a.spec.label.toStdString() < b.spec.label.toStdString();
+    });
+}
+
 // Discovery cache: a full pass is 10 agents x every PATH dir x
 // PATHEXT (~thousands of stats; slow under Windows AV), and the
 // palette/picker used to re-run it per host before showing --
@@ -186,6 +204,7 @@ inline QVector<Detected> discover(bool force = false) {
         d.enabled = !disabled.contains(spec.runtime);
         out.append(d);
     }
+    sortDetected(out);
     discoveryCache() = out;
     discoveryCacheTimer().restart();
     return out;

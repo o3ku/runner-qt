@@ -61,6 +61,27 @@ int main(int argc, char **argv) {
     CHECK(agent_discovery::candidateNames("claude", {"EXE", ".bat"}) ==
           QStringList({"claude", "claude.exe", "claude.bat"}));
 
+    // Boss order: enabled+found, detected-but-disabled, not
+    // found; name ASCII order inside each group.
+    auto mk = [](const char *label, bool found, bool enabled) {
+        agent_discovery::Detected d;
+        d.spec.label = label;
+        d.path = found ? "/x" : "";
+        d.enabled = enabled;
+        return d;
+    };
+    QVector<agent_discovery::Detected> list{
+        mk("pi", true, true), mk("Codex", true, true),
+        mk("Grok", false, true), mk("Cursor", true, false),
+        mk("Antigravity CLI", true, false), mk("TRAE CLI 2.0", false, false),
+        mk("Claude Code", false, true)};
+    agent_discovery::sortDetected(list);
+    QStringList order;
+    for (const auto &d : list) order.append(d.spec.label);
+    CHECK(order == QStringList({"Codex", "pi", "Antigravity CLI",
+                                "Cursor", "Claude Code", "Grok",
+                                "TRAE CLI 2.0"}));
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }
