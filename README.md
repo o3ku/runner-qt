@@ -9,9 +9,21 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.15.0)
+## Status (prototype 0.16.0)
 
 Working (pending device verification on Windows):
+- Palette speed + hierarchy (v0.16.0): Ctrl+Shift+P shows
+  instantly (items built after show; agent discovery cached
+  60 s instead of a full PATH scan per host; tinted icons
+  cached). Palette root is a menu (switch session / Computers /
+  Chats / Settings / New second-level lists, Esc/Backspace back)
+  with sessions+actions still directly searchable.
+  Ctrl+Shift+K switches session (official Runner), Ctrl+Shift+H
+  computers. Local-process sessions restored from GhosttyBinary
+  snapshot while hidden now repaint on tab switch. Taskbar icon
+  artwork fills the canvas (multi-size ICO 16-256). Settings
+  controls unified (QDoubleSpinBox styled like QSpinBox, fixed
+  240px form controls).
 - WinRT toast + settings parity (v0.15.0): notifications are real
   Windows toasts (Action Center) via raw WinRT COM -- no C++/WinRT
   dependency in the static build. Identity is a Start Menu shortcut

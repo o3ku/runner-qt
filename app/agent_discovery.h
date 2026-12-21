@@ -22,6 +22,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QElapsedTimer>
 
 namespace agent_discovery {
 
@@ -61,6 +62,7 @@ inline QSet<QString> disabledAgents() {
         out.insert(r);
     return out;
 }
+inline void invalidateDiscoveryCache();
 inline void setAgentEnabled(const QString &runtime, bool enabled) {
     QSet<QString> set = disabledAgents();
     if (enabled) set.remove(runtime);
@@ -70,6 +72,7 @@ inline void setAgentEnabled(const QString &runtime, bool enabled) {
     QSettings s;
     s.setValue("agents/disabled", list);
     s.sync();
+    invalidateDiscoveryCache();
 }
 
 // Candidate file names for a command in one directory.
@@ -150,9 +153,27 @@ inline QStringList pathExt(const QProcessEnvironment &env) {
 #endif
 }
 
-// Full discovery pass. Cheap (stat calls only, no process spawn),
-// so Settings re-runs it on every open and the picker on every show.
-inline QVector<Detected> discover() {
+// Discovery cache: a full pass is 10 agents x every PATH dir x
+// PATHEXT (~thousands of stats; slow under Windows AV), and the
+// palette/picker used to re-run it per host before showing --
+// that was the Ctrl+Shift+P lag. Cached 60 s; Settings forces.
+inline QVector<Detected> &discoveryCache() {
+    static QVector<Detected> cache;
+    return cache;
+}
+inline QElapsedTimer &discoveryCacheTimer() {
+    static QElapsedTimer timer;
+    return timer;
+}
+inline void invalidateDiscoveryCache() {
+    discoveryCache().clear();
+    discoveryCacheTimer().invalidate();
+}
+inline QVector<Detected> discover(bool force = false) {
+    if (!force && !discoveryCache().isEmpty() &&
+        discoveryCacheTimer().isValid() &&
+        discoveryCacheTimer().elapsed() < 60000)
+        return discoveryCache();
     const QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     const QStringList dirs = searchDirs(env);
     const QStringList exts = pathExt(env);
@@ -165,6 +186,8 @@ inline QVector<Detected> discover() {
         d.enabled = !disabled.contains(spec.runtime);
         out.append(d);
     }
+    discoveryCache() = out;
+    discoveryCacheTimer().restart();
     return out;
 }
 

@@ -176,18 +176,30 @@ QPushButton:pressed { background: #d6d9e0; }
 QMenu { background: #f8f8fa; border: 1px solid #cdd0d7; color: #1c1d22; }
 QMenu::item { padding: 5px 24px 5px 12px; }
 QMenu::item:selected { background: #d6d9e0; }
-QLineEdit, QSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: #ffffff; border: 1px solid #c6c9d1;
               border-radius: 0; padding: 3px 6px; color: #1c1d22; }
-QSpinBox { padding-right: 22px; }
-QSpinBox::up-button, QSpinBox::down-button { subcontrol-origin: border;
-              subcontrol-position: right; width: 18px; border: none;
+QSpinBox, QDoubleSpinBox { padding-right: 22px; }
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+              subcontrol-origin: border; subcontrol-position: right;
+              width: 18px; border: none;
               border-left: 1px solid #e6e8ee; background: #f8f8fa; }
-QSpinBox::up-button { subcontrol-position: top right; }
-QSpinBox::down-button { subcontrol-position: bottom right; }
-QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #ecedf1; }
-QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background: #d6d9e0; }
-QSpinBox::up-arrow { image: url(:/icons/chevron-up.svg); width: 12px; height: 12px; }
-QSpinBox::down-arrow { image: url(:/icons/chevron-down.svg); width: 12px; height: 12px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+              subcontrol-position: top right; }
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+              subcontrol-position: bottom right; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
+              background: #ecedf1; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDoubleSpinBox::up-button:pressed,
+QDoubleSpinBox::down-button:pressed { background: #d6d9e0; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+              image: url(:/icons/chevron-up.svg);
+              width: 12px; height: 12px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+              image: url(:/icons/chevron-down.svg);
+              width: 12px; height: 12px; }
 QComboBox { padding-right: 26px; }
 QComboBox::drop-down { subcontrol-origin: border; subcontrol-position: top right;
               width: 22px; border: none; border-left: 1px solid #e6e8ee;
@@ -1343,7 +1355,7 @@ private:
     QStandardItemModel *overlayModel_ = nullptr;
     QLabel *overlayFooter_ = nullptr;
     QVector<PaletteItem> overlayItems_;
-    QString overlayKind_; // "palette" | "host"
+    QString overlayKind_; // palette|session|host|palette-* submenu
     QWidget *overlayReturnFocus_ = nullptr;
     bool overlayComposing_ = false; // IME preedit in overlay input
     // + session picker popover (rebuilt per open, deleted on
@@ -2599,8 +2611,10 @@ private:
         auto *aForm = new QFormLayout(appearance);
         aForm->setContentsMargins(20, 16, 20, 16);
         auto *uiFamily = new QFontComboBox(appearance);
+        uiFamily->setFixedWidth(240);
         uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
         auto *uiSize = new QSpinBox(appearance);
+        uiSize->setFixedWidth(240);
         uiSize->setRange(8, 24);
         uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
         auto applyUiFont = [this, uiFamily, uiSize, saveSetting] {
@@ -2632,9 +2646,11 @@ private:
         auto *tForm = new QFormLayout(termPage);
         tForm->setContentsMargins(20, 16, 20, 16);
         auto *termFamily = new QFontComboBox(termPage);
+        termFamily->setFixedWidth(240);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
         termFamily->setCurrentFont(QFont(settings.value("font/termFamily", termFont_.family()).toString()));
         auto *termSize = new QSpinBox(termPage);
+        termSize->setFixedWidth(240);
         termSize->setRange(8, 32);
         termSize->setValue(settings.value("font/termSize", termFont_.pointSize()).toInt());
         auto applyTermFont = [this, termFamily, termSize, saveSetting] {
@@ -2650,6 +2666,7 @@ private:
         tForm->addRow("终端字体", termFamily);
         tForm->addRow("终端字号", termSize);
         auto *lineHeight = new QDoubleSpinBox(termPage);
+        lineHeight->setFixedWidth(240);
         lineHeight->setRange(1.0, 1.6);
         lineHeight->setSingleStep(0.05);
         lineHeight->setDecimals(2);
@@ -2662,6 +2679,7 @@ private:
                 });
         tForm->addRow("行高", lineHeight);
         auto *cursorStyle = new QComboBox(termPage);
+        cursorStyle->setFixedWidth(240);
         cursorStyle->addItems({"方块", "下划线", "竖线"});
         cursorStyle->setCurrentIndex(termSettings_.cursorStyle);
         connect(cursorStyle, &QComboBox::currentIndexChanged, this,
@@ -2672,6 +2690,7 @@ private:
                 });
         tForm->addRow("光标样式", cursorStyle);
         auto *scrollback = new QComboBox(termPage);
+        scrollback->setFixedWidth(240);
         for (int lines : {1000, 5000, 10000, 25000, 50000})
             scrollback->addItem(QString::number(lines), lines);
         scrollback->setCurrentIndex(
@@ -2685,6 +2704,7 @@ private:
                 });
         tForm->addRow("回溯行数", scrollback);
         auto *bell = new QComboBox(termPage);
+        bell->setFixedWidth(240);
         bell->addItems({"响铃", "视觉闪烁", "关闭"});
         bell->setCurrentIndex(termSettings_.bell);
         connect(bell, &QComboBox::currentIndexChanged, this,
@@ -2906,7 +2926,7 @@ private:
             detected->setSelectionMode(QAbstractItemView::NoSelection);
             auto refreshDetected = [detected] {
                 detected->setRowCount(0);
-                for (const auto &d : agent_discovery::discover()) {
+                for (const auto &d : agent_discovery::discover(true)) {
                     int r = detected->rowCount();
                     detected->insertRow(r);
                     detected->setItem(r, 0,
@@ -3147,7 +3167,8 @@ private:
         shortcutTitle->setFont(shortcutFont);
         aboutLayout->addWidget(shortcutTitle);
         const QVector<QPair<QString, QString>> shortcuts = {
-            {"Ctrl+Shift+P", "命令面板（模糊搜索全部会话与操作）"},
+            {"Ctrl+Shift+P", "命令面板（菜单：切换会话 / Computers / Chats / 设置 / 新建）"},
+            {"Ctrl+Shift+K", "切换会话（全部电脑）"},
             {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
             {"Alt+1…9 / Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
             {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
@@ -4289,6 +4310,7 @@ private:
     enum Shortcut {
         ShortcutNone = 0,
         ShortcutPalette,
+        ShortcutSession,
         ShortcutHost,
         ShortcutSettings,
         ShortcutNextTab,
@@ -4328,6 +4350,7 @@ private:
         switch (key->key()) {
         case Qt::Key_P: return shift ? ShortcutPalette : ShortcutNone;
         case Qt::Key_H: return shift ? ShortcutHost : ShortcutNone;
+        case Qt::Key_K: return shift ? ShortcutSession : ShortcutNone;
         case Qt::Key_Comma: return shift ? ShortcutNone : ShortcutSettings;
         case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
         case Qt::Key_Backtab: return ShortcutPrevTab;
@@ -4362,14 +4385,16 @@ private:
     bool handleShortcut(QKeyEvent *key) {
         Shortcut shortcut = classifyShortcut(key);
         if (shortcut == ShortcutNone) return false;
-        if (shortcut == ShortcutPalette || shortcut == ShortcutHost) {
+        if (shortcut == ShortcutPalette || shortcut == ShortcutHost ||
+            shortcut == ShortcutSession) {
             if (QApplication::activeModalWidget()) return false;
             if (!overlay_ && !isVisible()) return false;
             if (key->type() == QEvent::KeyRelease ||
                 key->isAutoRepeat())
                 return true;
-            toggleOverlay(shortcut == ShortcutPalette ? "palette"
-                                                      : "host");
+            toggleOverlay(shortcut == ShortcutPalette   ? "palette"
+                          : shortcut == ShortcutSession ? "session"
+                                                        : "host");
             return true;
         }
         if (overlay_ || picker_) return false; // keys belong to inputs
@@ -4439,8 +4464,7 @@ private:
         overlayKind_ = kind;
         overlayReturnFocus_ = returnFocus;
         overlayComposing_ = false;
-        overlayItems_ = kind == "host" ? buildHostItems()
-                                       : buildPaletteItems();
+        overlayItems_.clear(); // populated after show (instant)
         auto *frame = new QFrame(this, Qt::Popup |
                                            Qt::FramelessWindowHint);
         overlay_ = frame;
@@ -4453,8 +4477,13 @@ private:
         overlayEdit_ = new QLineEdit(frame);
         overlayEdit_->setObjectName("paletteEdit");
         overlayEdit_->setPlaceholderText(
-            kind == "host" ? "切换节点（输入过滤）…"
-                           : "搜索会话或操作…");
+            kind == "host"        ? "切换电脑（输入过滤）…"
+            : kind == "session"   ? "切换会话（输入过滤）…"
+            : kind == "palette-chats" ? "Chats（输入过滤）…"
+            : kind == "palette-computers" ? "Computers（输入过滤）…"
+            : kind == "palette-settings"  ? "设置（输入过滤）…"
+            : kind == "palette-new"       ? "新建（输入过滤）…"
+                                          : "搜索会话或操作…");
         overlayEdit_->setClearButtonEnabled(true);
         layout->addWidget(overlayEdit_);
         overlayModel_ = new QStandardItemModel(frame);
@@ -4504,7 +4533,6 @@ private:
         // No per-widget event filter on the input: the application
         // filter already sees its keys (a second filter on the
         // same object would double-handle them).
-        refreshOverlay(QString());
         int width = qBound(360, kind == "host" ? 520 : 640,
                            qMax(360, this->width() - 48));
         frame->resize(width, overlayHeight());
@@ -4512,6 +4540,46 @@ private:
             QPoint((this->width() - width) / 2, 56)));
         frame->show();
         overlayEdit_->setFocus();
+        // Show first, build items next event-loop turn: building
+        // used to block the popup (agent discovery + icons).
+        QTimer::singleShot(0, this, [this, kind, frame] {
+            if (overlay_ != frame || overlayKind_ != kind) return;
+            overlayItems_ = buildOverlayItems(kind);
+            refreshOverlay(overlayEdit_ ? overlayEdit_->text()
+                                        : QString());
+            if (overlay_)
+                overlay_->resize(overlay_->width(),
+                                 overlayHeight());
+        });
+    }
+    QVector<PaletteItem> buildOverlayItems(const QString &kind) {
+        if (kind == "host" || kind == "palette-computers")
+            return buildHostItems();
+        if (kind == "session" || kind == "palette-chats")
+            return buildSessionItems();
+        if (kind == "palette-settings") return buildSettingsItems();
+        if (kind == "palette-new") {
+            QVector<PaletteItem> out;
+            for (const PaletteItem &item : buildPaletteItems())
+                if (item.title.contains("新建")) out.append(item);
+            return out;
+        }
+        return buildPaletteItems();
+    }
+    QVector<PaletteItem> buildSettingsItems() {
+        QVector<PaletteItem> items;
+        const QStringList cats = {"外观", "终端", "通知", "连接",
+                                  "Agents", "终端类型", "账户", "关于"};
+        for (int i = 0; i < cats.size(); ++i) {
+            PaletteItem item;
+            item.title = "设置：" + cats[i];
+            item.subtitle = "设置";
+            item.icon = runnerIcon("settings.svg");
+            item.search = item.title + " settings 设置 " + cats[i];
+            item.run = [this, i] { openSettings(i); };
+            items.append(item);
+        }
+        return items;
     }
     int overlayHeight() {
         int maxRows = qBound(1, (height() - 140) / 44, 8);
@@ -4561,9 +4629,7 @@ private:
         }
         if (overlayModel_->rowCount() == 0) {
             auto *row = new QStandardItem("无匹配项");
-            row->setData(overlayKind_ == "host"
-                             ? "没有匹配的节点"
-                             : "没有匹配的会话或操作，换个关键词试试",
+            row->setData("没有匹配项，换个关键词试试",
                          kPaletteSubtitleRole);
             row->setData(-1, kPaletteIndexRole);
             row->setEnabled(false);
@@ -4575,7 +4641,7 @@ private:
             overlayFooter_->setText(
                 QString("%1 项 · ↑↓ / Ctrl+N/P 选择 · Enter %2 · Esc 关闭")
                     .arg(scored.size())
-                    .arg(overlayKind_ == "host" ? "切换" : "执行"));
+                    .arg(overlayKind_ == "palette" ? "执行" : "打开"));
         if (overlay_ && overlay_->isVisible())
             overlay_->resize(overlay_->width(), overlayHeight());
     }
@@ -4597,8 +4663,18 @@ private:
         };
         switch (key->key()) {
         case Qt::Key_Escape:
-            closeOverlay(true);
+            if (overlayKind_.startsWith("palette-"))
+                showOverlay("palette");
+            else
+                closeOverlay(true);
             return true;
+        case Qt::Key_Backspace:
+            if (overlayKind_.startsWith("palette-") && overlayEdit_ &&
+                overlayEdit_->text().isEmpty()) {
+                showOverlay("palette");
+                return true;
+            }
+            return false;
         case Qt::Key_Return:
         case Qt::Key_Enter:
             executeOverlayItem(overlayList_->currentIndex());
@@ -4772,9 +4848,8 @@ private:
         openChat(sessions[pick]);
     }
 
-    QVector<PaletteItem> buildPaletteItems() {
+    QVector<PaletteItem> buildSessionItems() {
         QVector<PaletteItem> items;
-        // Sessions first (all nodes, picker order), then actions.
         for (const QJsonObject &host : orderedHosts()) {
             QString hostId = host["id"].toString();
             QString hostName = host["name"].toString();
@@ -4842,6 +4917,43 @@ private:
                 items.append(item);
             }
         }
+        return items;
+    }
+    QVector<PaletteItem> buildPaletteItems() {
+        QVector<PaletteItem> items;
+        // Hierarchy first (official Runner palette shape):
+        // second-level menus for session switch / computers /
+        // chats / settings / new, then sessions + actions so
+        // typing still finds everything directly.
+        auto addMenu = [&items, this](const QString &title,
+                                      const QString &subtitle,
+                                      const QString &hint,
+                                      const char *icon,
+                                      const QString &kind,
+                                      const QString &keywords) {
+            PaletteItem item;
+            item.title = title;
+            item.subtitle = subtitle;
+            item.hint = hint;
+            item.icon = runnerIcon(icon);
+            item.search = title + " " + subtitle + " " + keywords;
+            item.run = [this, kind] { showOverlay(kind); };
+            items.append(item);
+        };
+        addMenu("切换会话…", "菜单 · 全部电脑的会话", "Ctrl+Shift+K",
+                "message-square.svg", "session",
+                "switch session chat 切换会话");
+        addMenu("Computers…", "菜单 · 电脑 / 节点", "Ctrl+Shift+H",
+                "server.svg", "palette-computers",
+                "computers hosts nodes 电脑 节点");
+        addMenu("Chats…", "菜单 · 全部会话", "", "bot.svg",
+                "palette-chats", "chats sessions 会话");
+        addMenu("设置…", "菜单 · 外观 / 终端 / 通知 / 连接 / Agents",
+                "Ctrl+,", "settings.svg", "palette-settings",
+                "settings preferences 设置");
+        addMenu("新建…", "菜单 · 在各电脑新建 Agent / 终端", "",
+                "plus.svg", "palette-new", "new create 新建");
+        items += buildSessionItems();
         auto add = [&items](const QString &title,
                             const QString &subtitle,
                             const QString &hint, const QIcon &icon,

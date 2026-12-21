@@ -11,6 +11,7 @@
 #include <QStringList>
 #include <QSvgRenderer>
 #include <QVector>
+#include <QHash>
 
 inline QIcon runnerIcon(const char *name) {
     return QIcon(QStringLiteral(":/icons/") + QLatin1String(name));
@@ -21,6 +22,16 @@ inline QIcon runnerIcon(const char *name) {
 // alone, no backing chip, so the stroke itself must read).
 inline QPixmap tintedPixmap(const char *name, const QColor &color,
                             int size = 16, qreal strokeWidth = 0) {
+    // Cache: palette/picker build one icon per session row;
+    // re-rendering the SVG each time was part of palette lag.
+    static QHash<QString, QPixmap> cache;
+    QString key = QStringLiteral("%1|%2|%3|%4")
+                      .arg(QLatin1String(name))
+                      .arg(color.rgba())
+                      .arg(size)
+                      .arg(strokeWidth);
+    auto hit = cache.constFind(key);
+    if (hit != cache.constEnd()) return hit.value();
     QPixmap src(size, size);
     src.fill(Qt::transparent);
     bool rendered = false;
@@ -47,6 +58,7 @@ inline QPixmap tintedPixmap(const char *name, const QColor &color,
     p.drawPixmap(0, 0, src);
     p.setCompositionMode(QPainter::CompositionMode_SourceIn);
     p.fillRect(out.rect(), color);
+    cache.insert(key, out);
     return out;
 }
 // iOS status scheme.

@@ -483,6 +483,7 @@ void TerminalWidget::resetTerminal() {
     preceding_.clear();
     preedit_.clear();
     hoverLink_ = LinkSpan();
+    paintDirty_ = true; // hidden pane: showEvent repaints
     update();
 }
 
@@ -531,6 +532,11 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     preceding_.clear();
     preedit_.clear();
     hoverLink_ = LinkSpan();
+    // Local sessions attach via GhosttyBinary restore, often
+    // while the tab is still hidden: update() alone is dropped
+    // and the pane stayed blank on switch (remote vt-feed path
+    // set paintDirty_ via scheduleFeedUpdate, local did not).
+    paintDirty_ = true;
     update();
     return true;
 }
@@ -635,11 +641,12 @@ void TerminalWidget::scheduleFeedUpdate() {
 
 void TerminalWidget::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
+    syncGridToWidget();
     if (findOpen_) refreshSearchMatches();
-    if (paintDirty_) {
-        paintDirty_ = false;
-        update();
-    }
+    // Always repaint on show: a snapshot restored / output fed
+    // while hidden must be visible immediately on tab switch.
+    paintDirty_ = false;
+    update();
 }
 
 bool TerminalWidget::viewportPinned() const {
