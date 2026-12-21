@@ -266,3 +266,21 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME ime-cursor COMMAND ime-cursor-test)
+
+# Box-drawing procedural rendering continuity.
+add_executable(box-drawing-test tests/box_drawing_test.cpp app/terminal.cpp)
+target_include_directories(box-drawing-test PRIVATE include app
+                           vendor/libghostty-vt/include)
+target_compile_definitions(box-drawing-test PRIVATE GHOSTTY_STATIC)
+target_link_libraries(box-drawing-test PRIVATE Qt6::Widgets Qt6::Svg
+                      "${RQ_GHOSTTY_VT_LIB}")
+if(WIN32)
+    target_link_libraries(box-drawing-test PRIVATE ntdll kernel32)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(box-drawing-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(box-drawing-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
+add_test(NAME box-drawing COMMAND box-drawing-test)

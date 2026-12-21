@@ -17,6 +17,12 @@ Frameless window + dialogs via `app/FramelessWin.h`.
 ## Status (prototype 0.16.4)
 
 Working (pending device verification on Windows):
+- Box-drawing fix (v0.16.4): table borders (─│┌┬...) and block
+  elements are drawn procedurally filling the whole cell, like
+  Ghostty, instead of via font glyphs whose advance differs from
+  the cell width and left per-cell gaps (borders looked dashed).
+  Light/heavy/double/dashed/diagonal and block/shade/quadrant
+  ranges covered; continuity regression-tested offscreen.
 - UPX + bigger icon (v0.16.4): CI packs the exe with UPX -9
   (pinned UPX 5.3.1, sha256-verified; packed exe smoke-tested in
   CI; zip sha256 is computed after packing). Note: UPX-packed

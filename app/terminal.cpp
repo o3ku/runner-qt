@@ -35,6 +35,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "box_drawing.h"
 #include "url_detect.h"
 
 #ifndef GHOSTTY_STATIC
@@ -959,6 +960,137 @@ QVector<TerminalWidget::ImageDraw> TerminalWidget::collectImages() {
 // One render-state snapshot per paint: rows/cells with resolved
 // fg/bg colors and styles. Selection comes from the row selection
 // range; search highlights and the hover link are overlaid after.
+
+// Procedural box/block drawing filling the whole cell so borders
+// join continuously (font glyphs leave per-cell gaps, v0.16.4).
+static void drawBoxOrBlock(QPainter &painter, const QRect &r,
+                           uint32_t cp, const QColor &color, bool bold) {
+    const int w = r.width(), h = r.height();
+    if (w <= 0 || h <= 0) return;
+    auto fill = [&](double fx, double fy, double fw, double fh,
+                    int alpha = 255) {
+        QColor c = color;
+        c.setAlpha(alpha);
+        painter.fillRect(QRectF(r.x() + fx * w, r.y() + fy * h,
+                                fw * w, fh * h), c);
+    };
+    if (cp >= 0x2580) { // block elements / shades / quadrants
+        switch (cp) {
+        case 0x2580: fill(0, 0, 1, .5); return;
+        case 0x2581: fill(0, 7.0/8, 1, 1.0/8); return;
+        case 0x2582: fill(0, .75, 1, .25); return;
+        case 0x2583: fill(0, 5.0/8, 1, 3.0/8); return;
+        case 0x2584: fill(0, .5, 1, .5); return;
+        case 0x2585: fill(0, 3.0/8, 1, 5.0/8); return;
+        case 0x2586: fill(0, .25, 1, .75); return;
+        case 0x2587: fill(0, 1.0/8, 1, 7.0/8); return;
+        case 0x2588: fill(0, 0, 1, 1); return;
+        case 0x2589: fill(0, 0, 7.0/8, 1); return;
+        case 0x258A: fill(0, 0, .75, 1); return;
+        case 0x258B: fill(0, 0, 5.0/8, 1); return;
+        case 0x258C: fill(0, 0, .5, 1); return;
+        case 0x258D: fill(0, 0, 3.0/8, 1); return;
+        case 0x258E: fill(0, 0, .25, 1); return;
+        case 0x258F: fill(0, 0, 1.0/8, 1); return;
+        case 0x2590: fill(.5, 0, .5, 1); return;
+        case 0x2591: fill(0, 0, 1, 1, 64); return;
+        case 0x2592: fill(0, 0, 1, 1, 128); return;
+        case 0x2593: fill(0, 0, 1, 1, 191); return;
+        case 0x2594: fill(0, 0, 1, 1.0/8); return;
+        case 0x2595: fill(7.0/8, 0, 1.0/8, 1); return;
+        default: { // quadrants 2596..259F: bits UL,UR,LL,LR
+            static const uint8_t kQuad[10] = {
+                0x4, 0x8, 0x1, 0xD, 0x9, 0x7, 0xB, 0x2, 0x6, 0xE};
+            uint8_t q = kQuad[cp - 0x2596];
+            if (q & 1) fill(0, 0, .5, .5);
+            if (q & 2) fill(.5, 0, .5, .5);
+            if (q & 4) fill(0, .5, .5, .5);
+            if (q & 8) fill(.5, .5, .5, .5);
+            return;
+        }
+        }
+    }
+    const boxdraw::Arms a = boxdraw::kArms[cp - 0x2500];
+    const double cx = w / 2.0, cy = h / 2.0;
+    double t = qMax(1.0, h / 11.0);          // light thickness
+    if (bold) t += 0.7;
+    auto thick = [&](uint8_t weight) {
+        return weight == 2 ? t * 2.1 : t;
+    };
+    if (a.diag) {
+        QPen pen(color, t);
+        painter.setPen(pen);
+        if (a.diag == 1 || a.diag == 3)
+            painter.drawLine(QPointF(r.x(), r.y() + h),
+                             QPointF(r.x() + w, r.y()));
+        if (a.diag == 2 || a.diag == 3)
+            painter.drawLine(QPointF(r.x(), r.y()),
+                             QPointF(r.x() + w, r.y() + h));
+        return;
+    }
+    // One arm from cell edge to center (inclusive), per weight.
+    // Double arms draw two offset lines; the offset axis is
+    // perpendicular, and each line stops at the center offset so
+    // corners/junctions read as double rules.
+    auto arm = [&](int dir, uint8_t weight) {
+        if (!weight) return;
+        double th = thick(weight);
+        double gap = t * 1.6; // double-line separation
+        // segments as (x,y,w,h) in cell pixels
+        struct Seg { double x, y, w, h; };
+        QVector<Seg> segs;
+        if (weight == 3) {
+            if (dir == 2) { // left
+                segs = {{0, cy - gap - t / 2, cx + gap + t / 2, t},
+                        {0, cy + gap - t / 2, cx - gap + t / 2, t}};
+            } else if (dir == 3) { // right
+                segs = {{cx - gap - t / 2, cy - gap - t / 2,
+                         w - cx + gap + t / 2, t},
+                        {cx + gap - t / 2, cy + gap - t / 2,
+                         w - cx - gap + t / 2, t}};
+            } else if (dir == 0) { // up
+                segs = {{cx - gap - t / 2, 0, t, cy + gap + t / 2},
+                        {cx + gap - t / 2, 0, t, cy - gap + t / 2}};
+            } else { // down
+                segs = {{cx - gap - t / 2, cy - gap - t / 2, t,
+                         h - cy + gap + t / 2},
+                        {cx + gap - t / 2, cy + gap - t / 2, t,
+                         h - cy - gap + t / 2}};
+            }
+        } else if (dir == 2) {
+            segs = {{0, cy - th / 2, cx + th / 2, th}};
+        } else if (dir == 3) {
+            segs = {{cx - th / 2, cy - th / 2, w - cx + th / 2, th}};
+        } else if (dir == 0) {
+            segs = {{cx - th / 2, 0, th, cy + th / 2}};
+        } else {
+            segs = {{cx - th / 2, cy - th / 2, th, h - cy + th / 2}};
+        }
+        for (const Seg &sg : segs) {
+            if (a.dash && (dir == 2 || dir == 3) &&
+                (a.left && a.right)) {
+                // horizontal dashed rule: dash across full cell
+                if (dir == 3) continue; // drawn once from left arm
+                double segW = double(w) / a.dash;
+                for (int i = 0; i < a.dash; ++i)
+                    painter.fillRect(QRectF(r.x() + i * segW, r.y() + sg.y,
+                                            segW * 0.62, sg.h), color);
+            } else if (a.dash && (dir == 0 || dir == 1) &&
+                       (a.up && a.down)) {
+                if (dir == 1) continue;
+                double segH = double(h) / a.dash;
+                for (int i = 0; i < a.dash; ++i)
+                    painter.fillRect(QRectF(r.x() + sg.x, r.y() + i * segH,
+                                            sg.w, segH * 0.62), color);
+            } else {
+                painter.fillRect(QRectF(r.x() + sg.x, r.y() + sg.y,
+                                        sg.w, sg.h), color);
+            }
+        }
+    };
+    arm(0, a.up); arm(1, a.down); arm(2, a.left); arm(3, a.right);
+}
+
 void TerminalWidget::paintEvent(QPaintEvent *) {
     QElapsedTimer perfTimer;
     perfTimer.start();
@@ -1040,6 +1172,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QString text;
     };
     struct LineSeg { QRect rect; QColor color; int kind = 0; }; // 1 ul, 2 ul2, 3 strike
+    struct BoxDraw { QRect rect; uint32_t cp; QColor fg; bool bold; };
+    QVector<BoxDraw> boxDraws;
     QVector<BgFill> bgFills;
     QVector<TextRun> runs;
     QVector<LineSeg> lines;
@@ -1116,6 +1250,18 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                         GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
                         &buf);
                 }
+                if (buf.len == 1 &&
+                    boxdraw::isBoxOrBlock(graphemeBuf[0])) {
+                    QColor boxFg = drawFg;
+                    if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
+                        boxFg = QColor::fromRgbF(
+                            boxFg.redF() * 0.58 + drawBg.redF() * 0.42,
+                            boxFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
+                            boxFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
+                    boxDraws.append({cellRect, graphemeBuf[0], boxFg,
+                                     bool(style.flags &
+                                          GHOSTTY_STYLE_FLAG_BOLD)});
+                } else {
                 bool isSpace = buf.len == 1 && graphemeBuf[0] == ' ';
                 if (!isSpace || !runs.isEmpty()) {
                     bool bold = style.flags & GHOSTTY_STYLE_FLAG_BOLD;
@@ -1155,6 +1301,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     }
                     if (merge || !isSpace)
                         runs.last().endCol = x + cellCols;
+                }
                 }
             }
             // Underline (single/double/curly/dotted/dashed all drawn
@@ -1216,6 +1363,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         painter.drawText(run.x * cellW_, run.y * cellH_ + baseline,
                          run.text);
     }
+    for (const BoxDraw &bd : boxDraws)
+        drawBoxOrBlock(painter, bd.rect, bd.cp, bd.fg, bd.bold);
     for (const LineSeg &seg : lines) {
         if (seg.color != curPen) {
             curPen = seg.color;
