@@ -64,6 +64,17 @@ int main() {
     CHECK(attach == 2);
     CHECK(placeholders == 5);
 
+    // Benign host errors: fire-and-forget, cancelled attach,
+    // resume already done / moved on -- suppressed. Genuine
+    // in-front failures surface.
+    CHECK(suppressHostError("", false, false));
+    CHECK(suppressHostError("attach", false, false));
+    CHECK(!suppressHostError("attach", true, false));
+    CHECK(suppressHostError("resume", false, false));
+    CHECK(!suppressHostError("resume", false, true));
+    CHECK(!suppressHostError("fork", false, false));
+    CHECK(!suppressHostError("restart", false, false));
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

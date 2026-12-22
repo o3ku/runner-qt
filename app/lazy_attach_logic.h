@@ -52,4 +52,23 @@ inline bool shouldAttachOnFocus(bool attached, bool snapshotSeen,
     return !snapshotSeen && msSinceAttachSent > 5000;
 }
 
+// Benign host-error suppression (boss report: resume a stopped
+// session, switch tab, generic "host could not complete the
+// request" toast). Fire-and-forget requests (detach/viewport/
+// markViewed, tag "") never toast. An attach error with no
+// current-tab pane still awaiting its snapshot is a cancelled
+// attach (tab switched / lazy detach raced it). A resume error
+// with no stopped pane in the current tab means the session
+// already resumed or the user moved on -- the tab state shows
+// the truth either way. Genuine failures in front of the user
+// (awaiting attach, stopped pane current) still surface.
+inline bool suppressHostError(const std::string &tag,
+                              bool awaitingCurrentAttach,
+                              bool stoppedPaneCurrent) {
+    if (tag.empty()) return true;
+    if (tag == "attach") return !awaitingCurrentAttach;
+    if (tag == "resume") return !stoppedPaneCurrent;
+    return false;
+}
+
 } // namespace lazy_attach

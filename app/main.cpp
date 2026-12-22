@@ -289,6 +289,7 @@ struct SessionPane : QWidget {
     bool placeholderShown = false; // terminal holds only the note
     QString placeholderNote;       // dedup: same note, no re-feed
     qint64 attachSentAt = 0;   // ms epoch of last attach attempt
+    int attachErrorRetries = 0; // attach-error retries this attach
     TerminalWidget *term = nullptr;
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;
@@ -1036,6 +1037,13 @@ public:
                 if (!paneInCurrentTab(pane)) {
                     pane->attached = false;
                     pane->snapshotSeen = false;
+                    // Attach completed after lazy detach raced
+                    // it: cancel the host subscription instead
+                    // of leaking it (its later error/output
+                    // would surface in another tab).
+                    sendCommand({{"cmd", "closeSession"},
+                                 {"host", pane->host},
+                                 {"session", pane->session}});
                     showPanePlaceholder(pane);
                     if (perf_log::enabled())
                         perf_log::write(QStringLiteral(
@@ -1075,6 +1083,7 @@ public:
                 if (ev["format"].toString() == "ghostty") {
                     pane->attached = true;
                     pane->snapshotSeen = true;
+                    pane->attachErrorRetries = 0;
                     pane->clearPlaceholder();
                     resendViewport(pane);
                     if (pane == focusedPane() && isVisible() &&
@@ -1090,6 +1099,7 @@ public:
                 pane->term->scrollToBottom();
                 pane->attached = true;
                 pane->snapshotSeen = true;
+                pane->attachErrorRetries = 0;
                 pane->clearPlaceholder();
                 resendViewport(pane);
                 // Only the focused pane grabs keyboard focus; a
@@ -1113,6 +1123,7 @@ public:
                 // authoritative), keeping feed/paint at zero.
                 if (!paneInCurrentTab(pane)) return;
                 pane->snapshotSeen = true;
+                pane->attachErrorRetries = 0;
                 pane->clearPlaceholder();
                 pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
             }
@@ -1143,6 +1154,19 @@ public:
                         pendingOpenHost_ = host;
                         pendingOpenSession_ = session;
                     }
+                }
+            } else if (tag == "resume") {
+                // Resume completed: attach now (current tab
+                // only via attachPane) instead of relying on a
+                // status tick that may race session readiness.
+                QString session = result["session"].toString();
+                if (SessionPane *pane = paneFor(host, session)) {
+                    if (pane->status == "stopped")
+                        pane->status = "starting";
+                    pane->attached = false;
+                    pane->clearPlaceholder();
+                    attachPane(pane);
+                    refreshSessionUi();
                 }
             } else if (tag == "restart") {
                 QString session = result["session"].toString();
@@ -1218,6 +1242,41 @@ public:
             if (tag == "fork" || tag == "unarchive") {
                 pendingOpenHost_.clear();
                 pendingOpenSession_.clear();
+            }
+            // Benign races (resume -> switch tab) must not
+            // toast; see lazy_attach::suppressHostError.
+            bool awaitingCurrentAttach = false;
+            bool stoppedPaneCurrent = false;
+            SessionPane *awaitingPane = nullptr;
+            for (auto *tab : tabPages_)
+                for (auto *pane : tab->panes) {
+                    if (pane->host != host ||
+                        !paneInCurrentTab(pane))
+                        continue;
+                    if (pane->attached && !pane->snapshotSeen) {
+                        awaitingCurrentAttach = true;
+                        awaitingPane = pane;
+                    }
+                    if (pane->status == "stopped")
+                        stoppedPaneCurrent = true;
+                }
+            if (lazy_attach::suppressHostError(
+                    tag.toStdString(), awaitingCurrentAttach,
+                    stoppedPaneCurrent))
+                return;
+            // Attach raced session readiness (just resumed):
+            // retry a couple of times before surfacing.
+            if (tag == "attach" && awaitingPane &&
+                awaitingPane->attachErrorRetries < 2) {
+                ++awaitingPane->attachErrorRetries;
+                awaitingPane->attached = false;
+                QTimer::singleShot(600, this,
+                                   [this, awaitingPane] {
+                    if (paneInCurrentTab(awaitingPane) &&
+                        !awaitingPane->snapshotSeen)
+                        attachPane(awaitingPane);
+                });
+                return;
             }
             if (isVisible())
                 showToast("错误：" + ev["message"].toString());
@@ -6692,6 +6751,13 @@ private:
         if (actions.resume)
             menu.addAction(runnerIcon("play.svg"), "恢复会话", this,
                            [this, chat] {
+                closePicker(false);
+                if (SessionPane *pane =
+                        paneFor(chat.host, chat.session)) {
+                    pane->status = "starting";
+                    pane->clearPlaceholder();
+                    refreshSessionUi();
+                }
                 sendCommand({{"cmd", "resumeSession"},
                              {"host", chat.host},
                              {"session", chat.session},
