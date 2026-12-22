@@ -14,9 +14,16 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.3)
+## Status (prototype 0.23.4)
 
 Working (pending device verification on Windows):
+- Switcher order (v0.23.4): Ctrl+Shift+K, the palette Chats
+  submenu and the palette root session list put already-open
+  sessions first, most-recently-used first (tab order for panes
+  never focused this run); unopened sessions follow,
+  status-sorted across nodes. Mission asks sit between the two
+  groups, archived restore entries last. The + picker is
+  unchanged (node-grouped, status-sorted, already-open greyed).
 - IME state machine (v0.23.3): consecutive candidate-window
   bugs (right-edge jump, streaming flash, palette commit into
   session, top-left drift) were layered patches with scattered

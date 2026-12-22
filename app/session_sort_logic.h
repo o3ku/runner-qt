@@ -12,6 +12,27 @@
 
 namespace session_sort_logic {
 
+// Switcher order (Ctrl+Shift+K, palette Chats / root sessions):
+// already-open sessions first, most-recently-used first inside
+// the group (recentRank 0 = most recent; callers fall back to
+// tab order for panes never focused this run); unopened after,
+// by statusRank. The + picker keeps plain status order -- its
+// job is opening new sessions, not switching.
+struct SwitchKey {
+    bool open = false;
+    int recentRank = 0;  // open group only
+    int status = 2;      // statusRank, unopened group only
+    int nodeRank = 0;    // unopened tie-break: node order
+    bool shell = false;  // unopened tie-break: agents first
+};
+inline bool switchLess(const SwitchKey &a, const SwitchKey &b) {
+    if (a.open != b.open) return a.open;
+    if (a.open) return a.recentRank < b.recentRank;
+    if (a.status != b.status) return a.status < b.status;
+    if (a.nodeRank != b.nodeRank) return a.nodeRank < b.nodeRank;
+    return a.shell < b.shell;
+}
+
 inline int statusRank(const std::string &status, bool unread) {
     if (status == "needsYou") return 0;
     if (unread && status != "stopped" && status != "error") return 0;

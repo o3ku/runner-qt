@@ -15,6 +15,8 @@ static int failures = 0;
     } while (0)
 
 using session_sort_logic::statusRank;
+using session_sort_logic::SwitchKey;
+using session_sort_logic::switchLess;
 
 int main() {
     CHECK(statusRank("needsYou", false) == 0);
@@ -49,6 +51,27 @@ int main() {
     CHECK(rows[3].status == "idle" && !rows[3].unread);
     CHECK(rows[4].status == "error");
     CHECK(rows[5].status == "stopped");
+
+    // Switcher: opened first by recent use (even a stopped open
+    // session beats a needsYou unopened one), then unopened by
+    // status, node order, agents before terminals.
+    std::vector<SwitchKey> sw = {
+        {false, 0, 0, 0, false},   // unopened needsYou, node 0
+        {true, 2, 4, 1, false},    // open, 3rd recent, stopped
+        {false, 0, 1, 0, true},    // unopened working terminal
+        {true, 0, 2, 0, false},    // open, most recent
+        {false, 0, 1, 0, false},   // unopened working agent
+        {true, 1, 1, 0, true},     // open, 2nd recent
+        {false, 0, 0, 1, false},   // unopened needsYou, node 1
+    };
+    std::stable_sort(sw.begin(), sw.end(), switchLess);
+    CHECK(sw[0].open && sw[0].recentRank == 0);
+    CHECK(sw[1].open && sw[1].recentRank == 1);
+    CHECK(sw[2].open && sw[2].recentRank == 2);
+    CHECK(!sw[3].open && sw[3].status == 0 && sw[3].nodeRank == 0);
+    CHECK(!sw[4].open && sw[4].status == 0 && sw[4].nodeRank == 1);
+    CHECK(!sw[5].open && sw[5].status == 1 && !sw[5].shell);
+    CHECK(!sw[6].open && sw[6].status == 1 && sw[6].shell);
 
     if (failures) std::printf("%d failures\n", failures);
     return failures ? 1 : 0;

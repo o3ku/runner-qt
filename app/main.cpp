@@ -1488,6 +1488,9 @@ private:
     QMap<QString, qint64> pruneGuard_;
     QString pendingRestartHost_, pendingRestartSession_;
     QString currentHost_, currentSession_, pendingPinHost_;
+    // Most-recently-focused sessions (host|session, front = most
+    // recent) for switcher ordering; in-memory only.
+    QStringList recentSessions_;
     QString pendingOpenHost_, pendingOpenSession_;
     QString pendingRoleHost_, pendingRoleHandle_;
     QString pendingShellCommand_, pendingShellSession_;
@@ -5240,8 +5243,39 @@ private:
         openChat(sessions[pick]);
     }
 
+    // Switch contexts (Ctrl+Shift+K, palette Chats submenu and
+    // the palette root session list) share this order: already-
+    // open sessions first, most-recently-used first (tab order
+    // for panes never focused this run), then unopened sessions
+    // status-sorted across nodes. Mission asks follow the open
+    // group (they need an answer); archived restore entries
+    // stay last. The + picker is unchanged (node-grouped,
+    // status-sorted, already-open greyed).
     QVector<PaletteItem> buildSessionItems() {
-        QVector<PaletteItem> items;
+        struct Entry {
+            PaletteItem item;
+            session_sort_logic::SwitchKey key;
+            int group = 0; // 0 session, 1 mission ask, 2 archived
+            int seq = 0;
+        };
+        QVector<Entry> entries;
+        int seq = 0;
+        // Tab order per open pane, recent-use rank per session.
+        QMap<QString, int> tabOrder;
+        int paneSeq = 0;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                tabOrder[pane->host + "|" + pane->session] = paneSeq++;
+        auto recentRank = [this, &tabOrder](const QString &host,
+                                            const QString &session) {
+            const QString k = host + "|" + session;
+            int i = int(recentSessions_.indexOf(k));
+            if (i >= 0) return i;
+            // Never focused this run: after every recent one,
+            // in tab order.
+            return 100000 + tabOrder.value(k, 0);
+        };
+        int nodeSeq = 0;
         for (const QJsonObject &host : orderedHosts()) {
             QString hostId = host["id"].toString();
             QString hostName = host["name"].toString();
@@ -5258,10 +5292,9 @@ private:
                 if (!chat.project.isEmpty()) parts << chat.project;
                 if (!chat.cwd.isEmpty()) parts << chat.cwd;
                 item.subtitle = parts.join(" · ");
+                const bool open = paneFor(chat.host, chat.session);
                 item.hint = statusLabel(chat.status, chat.unread) +
-                            (paneFor(chat.host, chat.session)
-                                 ? " · 已打开"
-                                 : "") +
+                            (open ? " · 已打开" : "") +
                             (sessionPinned(chat.host, chat.session)
                                  ? " · 已固定"
                                  : "");
@@ -5272,7 +5305,17 @@ private:
                               chat.runtime +
                               " session chat agent terminal mission 会话";
                 item.run = [this, chat] { openChat(chat); };
-                items.append(item);
+                Entry e;
+                e.item = item;
+                e.key.open = open;
+                e.key.recentRank =
+                    open ? recentRank(chat.host, chat.session) : 0;
+                e.key.status = session_sort_logic::statusRank(
+                    chat.status.toStdString(), chat.unread);
+                e.key.nodeRank = nodeSeq;
+                e.key.shell = chat.isShell();
+                e.seq = seq++;
+                entries.append(e);
             }
             // Pending mission asks: open the asker's session.
             for (const MissionInfo &mission :
@@ -5293,7 +5336,11 @@ private:
                     item.search = item.title + " " + item.subtitle +
                                   " mission ask question 待回答 问题";
                     item.run = [this, chat] { openChat(chat); };
-                    items.append(item);
+                    Entry e;
+                    e.item = item;
+                    e.group = 1;
+                    e.seq = seq++;
+                    entries.append(e);
                 }
             }
             // Archived (local only): restore + open.
@@ -5311,9 +5358,32 @@ private:
                 item.search = item.title + " " + item.subtitle +
                               " archived restore 已归档 恢复";
                 item.run = [this, chat] { restoreArchived(chat); };
-                items.append(item);
+                Entry e;
+                e.item = item;
+                e.group = 2;
+                e.seq = seq++;
+                entries.append(e);
             }
+            ++nodeSeq;
         }
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const Entry &a, const Entry &b) {
+            // Open sessions, then mission asks, then unopened
+            // sessions, then archived.
+            auto band = [](const Entry &e) {
+                if (e.group == 1) return 1;
+                if (e.group == 2) return 3;
+                return e.key.open ? 0 : 2;
+            };
+            if (band(a) != band(b)) return band(a) < band(b);
+            if (a.group == 0 && b.group == 0 &&
+                session_sort_logic::switchLess(a.key, b.key) !=
+                    session_sort_logic::switchLess(b.key, a.key))
+                return session_sort_logic::switchLess(a.key, b.key);
+            return a.seq < b.seq;
+        });
+        QVector<PaletteItem> items;
+        for (const Entry &e : entries) items.append(e.item);
         return items;
     }
     QVector<PaletteItem> buildPaletteItems() {
@@ -6139,6 +6209,9 @@ private:
         centerStack_->setCurrentWidget(tabs_);
         currentHost_ = pane->host;
         currentSession_ = pane->session;
+        const QString recentKey = pane->host + "|" + pane->session;
+        recentSessions_.removeAll(recentKey);
+        recentSessions_.prepend(recentKey);
         // Scrollback roles first: the newly current tab is back
         // at the full user setting before attach/snapshot, the
         // rest drop to the background pool.
