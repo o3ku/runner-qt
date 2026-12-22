@@ -78,6 +78,27 @@ int main(int argc, char **argv) {
     CHECK(a == b);
     CHECK(a == onPhase); // cursor drawn in both steady frames
 
+    // Agent TUI (pi): hardware cursor hidden, fake cursor =
+    // inverse space at the parked position. Blink ON must
+    // alternate that cell too (boss report v0.23.7).
+    settings.cursorBlink = true;
+    term.applySettings(settings);
+    term.feed("\x1b[2J\x1b[Hhi\x1b[7m \x1b[27m\x1b[?25l\x1b[1;3H");
+    pump(50);
+    QColor fakeOn = cursorCell();
+    pump(600);
+    QColor fakeOff = cursorCell();
+    CHECK(fakeOn != fakeOff);
+
+    // Hidden cursor over plain text is not a fake cursor:
+    // the cell must not blink (less/htop hide the cursor).
+    term.feed("\x1b[2J\x1b[Hhi \x1b[?25l\x1b[1;3H");
+    pump(50);
+    QColor plainA = cursorCell();
+    pump(600);
+    QColor plainB = cursorCell();
+    CHECK(plainA == plainB);
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

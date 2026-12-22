@@ -1386,6 +1386,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                              &cursor);
     noteCursor(cursor.visible, cursor.viewport_has_value,
                int(cursor.viewport_x), int(cursor.viewport_y));
+    if (cursor.visible) fakeCursor_ = false;
     // Hidden/scrolled cursor: keep last-known-good position.
 
     // Dirty-row decision (see terminal.h): full redraw on any
@@ -1527,6 +1528,19 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             QColor drawFg = hasFg ? toQColor(cellFg) : fg;
             if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE)
                 std::swap(drawBg, drawFg);
+            // Fake-cursor capture (see terminal.h): hidden
+            // hardware cursor parked on an inverse / explicitly
+            // bg-coloured cell = the app's own cursor. A plain
+            // cell under a hidden cursor (less/htop) is not one.
+            if (!cursor.visible && cursor.viewport_has_value &&
+                viewportY == int(cursor.viewport_y) &&
+                x == int(cursor.viewport_x)) {
+                fakeCursor_ = (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) ||
+                              drawBg != bg;
+                fakeCursorX_ = x;
+                fakeCursorY_ = viewportY;
+                fakeCursorCols_ = cellCols;
+            }
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = selection;
             if (drawBg != bg && rowsToPaint[viewportY])
@@ -1788,6 +1802,30 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // program win made the Settings toggle appear dead. Style
     // still follows the program; blink does not.
     const bool effectiveBlink = settings_.cursorBlink;
+    // Fake cursor blink-off phase: erase the app-drawn cell
+    // back to background + plain glyph, so agent TUIs blink
+    // under the same user setting as the hardware cursor.
+    // Official Runner/Ghostty leave it steady (program wins);
+    // boss's setting is authoritative here, as with DECSCUSR.
+    if (!cursor.visible && fakeCursor_ && effectiveBlink &&
+        !blinkPhase_ && (hasFocus() || isActiveWindow()) &&
+        cursor.viewport_has_value &&
+        fakeCursorX_ == int(cursor.viewport_x) &&
+        fakeCursorY_ == int(cursor.viewport_y)) {
+        QRect cellRect = cellRectPx(fakeCursorX_, fakeCursorY_,
+                                    fakeCursorCols_);
+        painter.fillRect(cellRect, bg);
+        QVector<int> colOfChar;
+        QString row = rowText(fakeCursorY_, &colOfChar);
+        QString text;
+        for (int i = 0; i < colOfChar.size(); ++i)
+            if (colOfChar[i] == fakeCursorX_) { text = row.mid(i, 1); break; }
+        if (!text.trimmed().isEmpty()) {
+            painter.setFont(font_);
+            painter.setPen(fg);
+            painter.drawText(cellRect.x(), cellRect.y() + baseline, text);
+        }
+    }
     if (cursor.visible && cursor.viewport_has_value &&
         (hasFocus() || isActiveWindow()) &&
         !(effectiveBlink && !blinkPhase_)) {

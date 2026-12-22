@@ -241,6 +241,15 @@ private:
     bool programCursor_ = false; // DECSCUSR seen since last reset
     bool blinkPhase_ = true;
     QTimer *blinkTimer_ = nullptr;
+    // App-drawn ("fake") cursor: agent TUIs (pi) hide the
+    // hardware cursor (DECTCEM) and paint their own inverse /
+    // bg-coloured cell at the parked cursor position, so the
+    // user's blink setting never reached it (boss report
+    // v0.23.7: agent page steady, terminal blinks). Captured
+    // during row collection (blink-only paints collect no
+    // rows); the off phase erases it back to plain text.
+    bool fakeCursor_ = false;
+    int fakeCursorX_ = 0, fakeCursorY_ = 0, fakeCursorCols_ = 1;
     qint64 bellFlashUntilMs_ = 0;
     PerfStats perf_;
     bool localHost_ = false;

@@ -14,9 +14,14 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.7)
+## Status (prototype 0.23.8)
 
 Working (pending device verification on Windows):
+- Agent fake-cursor blink (v0.23.8): agent TUIs (pi) hide the
+  hardware cursor and draw their own inverse cell, which never
+  blinked under the user's cursor-blink setting. That cell now
+  blinks (off phase erases to plain text); a hidden cursor over
+  plain text (less/htop) still does not.
 - Create-flow crash fix + diagnostics (v0.23.7): menu actions
   only record the chosen work and run after menu.exec()
   returns (singleShot(0) was pumped by exec's nested loop,
