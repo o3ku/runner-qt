@@ -1,7 +1,7 @@
-// Settings nav shape: 5 pages in boss order 终端/智能体/账户/
-// 通知/关于, Appearance + terminal types on the Terminal page,
-// 智能体 alone, About last;
-// common-shortcut list stays short.
+// Settings nav shape: 6 pages in boss order 终端/智能体/账户/
+// 通知/快捷键/关于, Appearance + terminal types on the Terminal
+// page, 智能体 alone, shortcuts own page, About last;
+// full shortcut table present.
 #include <cstdio>
 #include <string>
 
@@ -20,17 +20,18 @@ static int failures = 0;
 
 int main() {
     auto cats = categories();
-    CHECK(cats.size() == 5);
+    CHECK(cats.size() == 6);
     CHECK(cats[kTerminalPage] == "终端");
     CHECK(cats[kAgentsPage] == "智能体");
     CHECK(cats[kAgentsPage].find("终端类型") == std::string::npos);
     CHECK(cats[kAccountPage] == "账户");
     CHECK(cats[kNotifyPage] == "通知");
+    CHECK(cats[kShortcutsPage] == "快捷键");
     CHECK(cats[kAboutPage] == "关于");
     // Exact boss nav order.
     CHECK(cats[0] == "终端" && cats[1] == "智能体" &&
           cats[2] == "账户" && cats[3] == "通知" &&
-          cats[4] == "关于");
+          cats[4] == "快捷键" && cats[5] == "关于");
     // No standalone Appearance / terminal-types page any more.
     for (const auto &c : cats) {
         CHECK(c != "外观");
@@ -41,9 +42,9 @@ int main() {
     CHECK(resolvePage(kAboutPage) == kAboutPage);
     CHECK(resolvePage(6) == kAboutPage);
     CHECK(resolvePage(-1) == 0);
-    // About shortcut list: common only, palette/settings present.
-    auto shortcuts = commonShortcuts();
-    CHECK(shortcuts.size() >= 5 && shortcuts.size() <= 10);
+    // Shortcut page: full table, palette/settings present.
+    auto shortcuts = fullShortcuts();
+    CHECK(shortcuts.size() >= 20);
     bool palette = false, settings = false;
     for (const auto &s : shortcuts) {
         if (s.first == "Ctrl+Shift+P") palette = true;

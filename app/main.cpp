@@ -2785,7 +2785,8 @@ private:
         // the account page, not as its own category.
         // v0.21.0: 7 -> 5 pages; v0.23.6: 终端类型 moved from
         // 智能体 to the 终端 page; v0.23.9 nav order 终端/智能体/
-        // 账户/通知/关于. Shape: settings_logic.h. Pages are
+        // 账户/通知/关于; v0.23.10 快捷键 own page before 关于.
+        // Shape: settings_logic.h. Pages are
         // constructed below in dependency order and inserted at
         // their nav index.
         QStringList categories;
@@ -3412,7 +3413,7 @@ private:
         directPage->setParent(account);
         accLayout->addWidget(directPage, 1);
         pages->insertWidget(settings_logic::kAccountPage, account);
-        // 关于 (version + common shortcuts; full table in README)
+        // 关于 (version + update + 诊断; shortcuts own page)
         auto *about = new QWidget(pages);
         auto *aboutLayout = new QVBoxLayout(about);
         aboutLayout->setContentsMargins(20, 16, 20, 16);
@@ -3474,41 +3475,6 @@ private:
                       : "尚未检查过更新");
         aboutLayout->addWidget(settingsUpdateStatus_);
         refreshUpdateUi();
-        auto *shortcutTitle = new QLabel("快捷键", about);
-        QFont shortcutFont = shortcutTitle->font();
-        shortcutFont.setBold(true);
-        shortcutTitle->setFont(shortcutFont);
-        aboutLayout->addWidget(shortcutTitle);
-        QVector<QPair<QString, QString>> shortcuts;
-        for (const auto &kv : settings_logic::commonShortcuts())
-            shortcuts.append({QString::fromUtf8(kv.first.c_str()),
-                              QString::fromUtf8(kv.second.c_str())});
-        auto *shortcutTable = new QTableWidget(
-            int(shortcuts.size()), 2, about);
-        shortcutTable->setHorizontalHeaderLabels({"快捷键", "功能"});
-        shortcutTable->horizontalHeader()->setSectionResizeMode(
-            0, QHeaderView::ResizeToContents);
-        shortcutTable->horizontalHeader()->setSectionResizeMode(
-            1, QHeaderView::Stretch);
-        shortcutTable->verticalHeader()->hide();
-        shortcutTable->verticalHeader()->setDefaultSectionSize(26);
-        shortcutTable->setEditTriggers(
-            QAbstractItemView::NoEditTriggers);
-        shortcutTable->setSelectionMode(QAbstractItemView::NoSelection);
-        shortcutTable->setFocusPolicy(Qt::NoFocus);
-        for (int r = 0; r < shortcuts.size(); ++r) {
-            shortcutTable->setItem(
-                r, 0, new QTableWidgetItem(shortcuts[r].first));
-            shortcutTable->setItem(
-                r, 1, new QTableWidgetItem(shortcuts[r].second));
-        }
-        aboutLayout->addWidget(shortcutTable, 1);
-        auto *fullShortcuts = new QLabel(
-            "<a href=\"https://github.com/syrr/runner-qt#shortcuts\">"
-            "完整快捷键表见 README</a>", about);
-        fullShortcuts->setOpenExternalLinks(true);
-        aboutLayout->addWidget(fullShortcuts);
-        aboutLayout->addSpacing(10);
         auto *diagTitle = new QLabel("诊断", about);
         QFont diagFont = diagTitle->font();
         diagFont.setBold(true);
@@ -3547,6 +3513,42 @@ private:
                     applyPerfEnabled();
                 });
         aboutLayout->addWidget(perfCheck);
+        // 快捷键 (own page, v0.23.10): full table; About no
+        // longer carries a short list or README link.
+        auto *shortcutsPage = new QWidget(pages);
+        auto *scLayout = new QVBoxLayout(shortcutsPage);
+        scLayout->setContentsMargins(20, 16, 20, 16);
+        auto *scTitle = new QLabel("快捷键", shortcutsPage);
+        QFont scFont = scTitle->font();
+        scFont.setBold(true);
+        scTitle->setFont(scFont);
+        scLayout->addWidget(scTitle);
+        QVector<QPair<QString, QString>> shortcuts;
+        for (const auto &kv : settings_logic::fullShortcuts())
+            shortcuts.append({QString::fromUtf8(kv.first.c_str()),
+                              QString::fromUtf8(kv.second.c_str())});
+        auto *shortcutTable = new QTableWidget(
+            int(shortcuts.size()), 2, shortcutsPage);
+        shortcutTable->setHorizontalHeaderLabels({"快捷键", "功能"});
+        shortcutTable->horizontalHeader()->setSectionResizeMode(
+            0, QHeaderView::ResizeToContents);
+        shortcutTable->horizontalHeader()->setSectionResizeMode(
+            1, QHeaderView::Stretch);
+        shortcutTable->verticalHeader()->hide();
+        shortcutTable->verticalHeader()->setDefaultSectionSize(26);
+        shortcutTable->setEditTriggers(
+            QAbstractItemView::NoEditTriggers);
+        shortcutTable->setSelectionMode(QAbstractItemView::NoSelection);
+        shortcutTable->setFocusPolicy(Qt::NoFocus);
+        for (int r = 0; r < shortcuts.size(); ++r) {
+            shortcutTable->setItem(
+                r, 0, new QTableWidgetItem(shortcuts[r].first));
+            shortcutTable->setItem(
+                r, 1, new QTableWidgetItem(shortcuts[r].second));
+        }
+        scLayout->addWidget(shortcutTable, 1);
+        pages->insertWidget(settings_logic::kShortcutsPage,
+                            shortcutsPage);
         pages->insertWidget(settings_logic::kAboutPage, about);
 
         int startPage = settings_logic::resolvePage(page);
@@ -5683,9 +5685,9 @@ private:
             [this] { showPicker(); });
         add("打开设置", "操作", "Ctrl+,", runnerIcon("settings.svg"),
             "settings preferences 设置", [this] { openSettings(); });
-        add("查看快捷键一览", "操作 · 设置 → 关于", "",
+        add("查看快捷键一览", "操作 · 设置 → 快捷键", "",
             runnerIcon("settings.svg"), "shortcuts keys 快捷键",
-            [this] { openSettings(settings_logic::kAboutPage); });
+            [this] { openSettings(settings_logic::kShortcutsPage); });
         add("发送测试通知", "操作 · Windows 通知", "",
             runnerIcon("message-square.svg"),
             "test notification 通知",

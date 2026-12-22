@@ -14,16 +14,20 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.9)
+## Status (prototype 0.23.10)
 
 Working (pending device verification on Windows):
-- Settings reorder (v0.23.9, scheme B): nav is now
+- Shortcuts own settings page (v0.23.10): nav is now
+  终端 / 智能体 / 账户 / 通知 / 快捷键 / 关于; the 快捷键 page
+  carries the full table below, About no longer shows a short
+  list or a "完整快捷键表见 README" link.
+- Settings reorder (v0.23.9, scheme B): nav was
   终端 / 智能体 / 账户 / 通知 / 关于 (Agents renamed 智能体).
   The Terminal page leads with grouped terminal settings
   （字体与配色 -> 光标 -> 选择与粘贴 -> 其他）, then terminal
   types, with 外观与启动 last. Notification event toggles are
   indented under the master in urgency order with sound
-  separated; About puts shortcuts above a 诊断 section
+  separated; About carries a 诊断 section
   （通知身份 + 性能日志）.
 - Agent fake-cursor blink (v0.23.8): agent TUIs (pi) hide the
   hardware cursor and draw their own inverse cell, which never
