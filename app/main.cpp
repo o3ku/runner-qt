@@ -113,6 +113,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "scrollback_budget.h"
 #include "perf_log.h"
 #include "ime_log.h"
+#include "create_log.h"
 #include "overview_diff.h"
 #include "single_instance.h"
 #include "settings_logic.h"
@@ -1145,6 +1146,9 @@ public:
             if (tag == "startChat" || tag == "startShell" ||
                 tag == "fork") {
                 QString session = result["session"].toString();
+                create_log::write(QStringLiteral(
+                    "result %1 host=%2 session=%3")
+                                      .arg(tag, host, session.left(8)));
                 if (!session.isEmpty()) {
                     if (tag == "fork")
                         showToast("已派生新会话，正在打开…");
@@ -1154,6 +1158,9 @@ public:
                     } else {
                         pendingOpenHost_ = host;
                         pendingOpenSession_ = session;
+                        create_log::write(QStringLiteral(
+                            "pendingOpen host=%1 session=%2 (awaiting overview)")
+                                              .arg(host, session.left(8)));
                     }
                 }
             } else if (tag == "resume") {
@@ -1271,11 +1278,11 @@ public:
                 awaitingPane->attachErrorRetries < 2) {
                 ++awaitingPane->attachErrorRetries;
                 awaitingPane->attached = false;
-                QTimer::singleShot(600, this,
-                                   [this, awaitingPane] {
-                    if (paneInCurrentTab(awaitingPane) &&
-                        !awaitingPane->snapshotSeen)
-                        attachPane(awaitingPane);
+                QPointer<SessionPane> guard(awaitingPane);
+                QTimer::singleShot(600, this, [this, guard] {
+                    if (guard && paneInCurrentTab(guard) &&
+                        !guard->snapshotSeen)
+                        attachPane(guard);
                 });
                 return;
             }
@@ -2587,7 +2594,9 @@ private:
         };
         titleTabBar_->contextMenu = [this](int index,
                                            const QPoint &global) {
-            onTabContextMenu(index, global);
+            QTimer::singleShot(0, this, [this, index, global] {
+                onTabContextMenu(index, global);
+            });
         };
         row->addWidget(titleTabBar_, 1);
         // + is fixed here, left of settings, however many tabs
@@ -3966,6 +3975,42 @@ private:
             QGuiApplication::inputMethod()->reset();
     }
 
+    // ---- deferred menu actions (v0.23.7 crash fix) ----
+    // A QMenu action handler must NEVER do the work itself, and
+    // singleShot(0) does not save it either: menu.exec() runs a
+    // nested event loop that pumps the timer (and WA_DeleteOnClose
+    // deferred deletes) before exec() returns, while the signal
+    // that opened the menu (picker list clicked(), context-menu
+    // request, tab-bar mouse handler) is still on the stack
+    // below. Closing the picker there destroyed the list under
+    // its own clicked() emission -- use-after-free, reproduced
+    // offscreen (segfault) with the v0.23.6 pattern. So actions
+    // only RECORD the chosen work; execMenu runs it after exec()
+    // has returned, via singleShot so the opening signal stack
+    // has unwound too.
+    std::function<void()> menuChosen_;
+    QAction *addDeferredAction(QMenu &menu, const QIcon &icon,
+                               const QString &text,
+                               std::function<void()> fn) {
+        return menu.addAction(icon, text, this,
+                              [this, fn] { menuChosen_ = fn; });
+    }
+    QAction *addDeferredAction(QMenu &menu, const QString &text,
+                               std::function<void()> fn) {
+        return menu.addAction(text, this,
+                              [this, fn] { menuChosen_ = fn; });
+    }
+    void execMenu(QMenu &menu, const QPoint &pos) {
+        menuChosen_ = nullptr;
+        menu.exec(pos);
+        std::function<void()> fn = std::move(menuChosen_);
+        menuChosen_ = nullptr;
+        create_log::write(fn ? QStringLiteral("menu: chosen, running deferred")
+                             : QStringLiteral("menu: dismissed"));
+        if (fn)
+            QTimer::singleShot(0, this, [fn] { fn(); });
+    }
+
     // ---- + session picker ----
     // Right-aligned popover under the fixed titlebar +: search,
     // nodes grouped 本机 -> online paired -> online unpaired ->
@@ -4057,10 +4102,16 @@ private:
                             idx.data(kPickerMissionRole).toString(),
                             idx.data(kPickerAskRole).toString());
                     }
-                    if (chat)
-                        showSessionContextMenu(
-                            *chat,
-                            pickerList_->viewport()->mapToGlobal(pos));
+                    if (chat) {
+                        ChatInfo copy = *chat;
+                        QPoint global =
+                            pickerList_->viewport()->mapToGlobal(pos);
+                        // Defer past this signal stack: the menu's
+                        // nested loop must not run under the list.
+                        QTimer::singleShot(0, this, [this, copy, global] {
+                            showSessionContextMenu(copy, global);
+                        });
+                    }
                 });
         connect(frame, &QObject::destroyed, this, [this, frame] {
             if (picker_ != frame) return;
@@ -4399,28 +4450,35 @@ private:
         }
     }
     void activatePickerRow(const QModelIndex &idx, bool plusClicked) {
-        if (!idx.isValid()) return;
+        if (!idx.isValid() || !pickerList_) return;
         QString kind = idx.data(kPickerKindRole).toString();
         QString host = idx.data(kPickerHostRole).toString();
+        create_log::write(QStringLiteral(
+            "picker activate kind=%1 host=%2 plus=%3")
+                              .arg(kind, host)
+                              .arg(plusClicked ? 1 : 0));
+        // Everything below is deferred past the list's clicked()
+        // emission: closing the picker (WA_DeleteOnClose) or
+        // opening a menu/dialog from inside that stack lets a
+        // nested event loop destroy the list under itself
+        // (v0.23.7 crash; see execMenu).
         if (kind == "chat") {
             QString session = idx.data(kPickerSessionRole).toString();
-            if (!findChat(host, session)) {
-                if (const ChatInfo *archived =
-                        findArchived(host, session)) {
-                ChatInfo copy = *archived;
-                closePicker(false);
-                    QTimer::singleShot(0, this, [this, copy] {
-                        restoreArchived(copy);
-                    });
-                    return;
-                }
-            }
             const ChatInfo *chat = findChat(host, session);
+            bool archived = false;
+            if (!chat) {
+                chat = findArchived(host, session);
+                archived = chat != nullptr;
+            }
             if (!chat) return;
             ChatInfo copy = *chat;
-            closePicker(false);
-            QTimer::singleShot(0, this,
-                               [this, copy] { openChat(copy); });
+            QTimer::singleShot(0, this, [this, copy, archived] {
+                closePicker(false);
+                if (archived)
+                    restoreArchived(copy);
+                else
+                    openChat(copy);
+            });
         } else if (kind == "mission" || kind == "ask") {
             const ChatInfo *chat = missionOpenTarget(
                 host, idx.data(kPickerMissionRole).toString(),
@@ -4430,18 +4488,23 @@ private:
                 return;
             }
             ChatInfo copy = *chat;
-            closePicker(false);
-            QTimer::singleShot(0, this,
-                               [this, copy] { openChat(copy); });
+            QTimer::singleShot(0, this, [this, copy] {
+                closePicker(false);
+                openChat(copy);
+            });
         } else if (kind == "node") {
             if (plusClicked && idx.data(kPickerPlusRole).toBool()) {
                 QRect row = pickerList_->visualRect(idx);
                 QPoint topRight = pickerList_->viewport()->mapToGlobal(
                     QPoint(row.left(), row.top()));
-                showNewPopup(host, topRight);
+                QTimer::singleShot(0, this, [this, host, topRight] {
+                    showNewPopup(host, topRight);
+                });
             } else if (host != selfId_ &&
                        hostStates_.value(host) != "connected") {
-                ensureConnected(host); // connect / PIN / local prompt
+                QTimer::singleShot(0, this, [this, host] {
+                    ensureConnected(host); // connect / PIN / prompt
+                });
             }
         }
     }
@@ -4455,6 +4518,7 @@ private:
         // deleted this stack QMenu (and its actions) while
         // menu.exec() was still on the stack -- crash on picking
         // an entry (reported: local node + -> cmd).
+        create_log::write(QStringLiteral("new popup host=%1").arg(host));
         QMenu menu(this);
         menu.setObjectName("newPopup");
         QAction *header = menu.addAction(
@@ -4463,17 +4527,19 @@ private:
         auto addItem = [this, &menu, host](const QString &text,
                                            const char *icon,
                                            std::function<void()> fn) {
-            menu.addAction(
+            // Record-only (execMenu runs it after exec returns):
+            // singleShot(0) here was pumped by exec's nested loop
+            // and destroyed the picker under its clicked() stack
+            // -- the v0.23.6 crash that survived the parent fix.
+            addDeferredAction(
+                menu,
                 QIcon(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a))),
-                text, this, [this, fn] {
-                    // Defer past menu.exec() unwinding: closing
-                    // the picker and creating the session from
-                    // inside the action handler re-enters UI
-                    // teardown while the menu is still live.
-                    QTimer::singleShot(0, this, [this, fn] {
-                        closePicker(false);
-                        fn();
-                    });
+                text, [this, host, text, fn] {
+                    create_log::write(QStringLiteral(
+                        "new popup chosen host=%1 item=%2")
+                                          .arg(host, text));
+                    closePicker(false);
+                    fn();
                 });
         };
         auto agents = agentsForHost(host);
@@ -4500,8 +4566,8 @@ private:
                     [this, host, command] { createTerminal(host, command); });
         }
         QSize hint = menu.sizeHint();
-        menu.exec(QPoint(qMax(0, rowGlobalTop.x() - hint.width()),
-                         rowGlobalTop.y()));
+        execMenu(menu, QPoint(qMax(0, rowGlobalTop.x() - hint.width()),
+                              rowGlobalTop.y()));
     }
 
     bool ensureConnected(const QString &host) {
@@ -4526,15 +4592,24 @@ private:
 
     void createAgent(const QString &host, const QString &runtime,
                      const QJsonObject &extra) {
-        if (!ensureConnected(host)) return;
+        create_log::write(QStringLiteral(
+            "createAgent host=%1 runtime=%2").arg(host, runtime));
+        if (!ensureConnected(host)) {
+            create_log::write(QStringLiteral(
+                "createAgent aborted: not connected host=%1").arg(host));
+            return;
+        }
         QJsonObject cmd{{"cmd", "createChat"}, {"host", host},
                         {"runtime", runtime},
                         {"cols", newSessionCols()}, {"rows", newSessionRows()}};
         for (auto it = extra.begin(); it != extra.end(); ++it) cmd[it.key()] = it.value();
+        create_log::write(QStringLiteral("send createChat host=%1").arg(host));
         sendCommand(cmd);
     }
 
     void createCustomAgent(const QString &host, const CustomAgent &agent) {
+        create_log::write(QStringLiteral(
+            "createCustomAgent host=%1 name=%2").arg(host, agent.name));
         if (!ensureConnected(host)) return;
         if (agent.command.isEmpty() && agent.args.isEmpty()) {
             QJsonObject extra;
@@ -4560,11 +4635,22 @@ private:
     }
 
     void createTerminal(const QString &host, const QString &command) {
-        if (!ensureConnected(host)) return;
+        create_log::write(QStringLiteral(
+            "createTerminal host=%1 command=%2")
+                              .arg(host, command.isEmpty()
+                                             ? QStringLiteral("(default)")
+                                             : command));
+        if (!ensureConnected(host)) {
+            create_log::write(QStringLiteral(
+                "createTerminal aborted: not connected host=%1")
+                                  .arg(host));
+            return;
+        }
         // StartShell cannot pick a shell; run command in the new
         // default shell once it opens (cmd/custom script path).
         pendingShellCommand_ = command;
         pendingShellSession_.clear();
+        create_log::write(QStringLiteral("send createShell host=%1").arg(host));
         sendCommand({{"cmd", "createShell"}, {"host", host},
                      {"cols", newSessionCols()}, {"rows", newSessionRows()}});
     }
@@ -5160,11 +5246,14 @@ private:
         int itemIndex = idx.data(kPaletteIndexRole).toInt();
         if (itemIndex < 0 || itemIndex >= overlayItems_.size()) return;
         PaletteItem item = overlayItems_[itemIndex];
-        closeOverlay(false);
-        // Run after the popup is gone: actions may open a modal
-        // dialog (Settings), a menu (split chooser) or the other
-        // overlay (switch node).
+        create_log::write(QStringLiteral("palette execute title=%1")
+                              .arg(item.title));
+        // Close + run after the list's clicked() stack unwinds:
+        // actions may open a modal dialog (Settings), a menu
+        // (split chooser), the other overlay, or create a
+        // session -- none of that under the list (v0.23.7).
         QTimer::singleShot(0, this, [this, item] {
+            closeOverlay(false);
             if (item.run) item.run();
             if (!overlay_ && !QApplication::activeModalWidget()) {
                 QWidget *focus = QApplication::focusWidget();
@@ -5812,6 +5901,10 @@ private:
     // (overview sync, reconnect, status-resume, restart, picker)
     // funnels through -- and left as placeholders instead.
     bool attachPane(SessionPane *pane) {
+        if (!pane) return false;
+        create_log::write(QStringLiteral(
+            "attachPane host=%1 session=%2")
+                              .arg(pane->host, pane->session.left(8)));
         const ChatInfo *chat = findChat(pane->host, pane->session);
         if (chat) {
             pane->status = chat->status;
@@ -5865,7 +5958,7 @@ private:
         return true;
     }
     void detachPane(SessionPane *pane) {
-        if (!pane->attached) return; // lazy pane: nothing to close
+        if (!pane || !pane->attached) return; // lazy: nothing to close
         pane->attached = false;
         pane->snapshotSeen = false;
         sendCommand({{"cmd", "closeSession"}, {"host", pane->host},
@@ -6256,9 +6349,11 @@ private:
         refreshTab(index);
         // Visible panes may have resized while hidden: re-send
         // their viewports once layout settles.
-        QTimer::singleShot(0, this, [this, index] {
-            if (index != tabs_->currentIndex() ||
-                index >= tabPages_.size())
+        QPointer<SessionPane> focusGuard(pane);
+        QTimer::singleShot(0, this, [this, index, focusGuard] {
+            if (!focusGuard || index != tabs_->currentIndex() ||
+                index < 0 || index >= tabPages_.size() ||
+                tabIndexOfPane(focusGuard) != index)
                 return;
             for (auto *p : tabPages_[index]->panes)
                 if (p->attached)
@@ -6299,6 +6394,10 @@ private:
     // Picker / notification entry: open a tab for the
     // session, or focus its existing pane.
     void openChat(const ChatInfo &chat) {
+        create_log::write(QStringLiteral(
+            "openChat host=%1 session=%2 status=%3")
+                              .arg(chat.host, chat.session.left(8),
+                                   chat.status));
         if (!pendingShellCommand_.isEmpty())
             pendingShellSession_ = chat.session;
         if (SessionPane *pane = paneFor(chat.host, chat.session)) {
@@ -6487,12 +6586,13 @@ private:
                          : "") +
                     (existing ? "（移入分屏）" : "") +
                     (chat.status == "stopped" ? "（已停止）" : "");
-                menu.addAction(
+                addDeferredAction(
+                    menu,
                     QIcon(tintedPixmap(chat.isShell() ? "terminal.svg"
                                                       : "bot.svg",
                                        statusColor(chat.status, chat.unread,
                                                    flashOn_))),
-                    label, this, [this, chat, orientation] {
+                    label, [this, chat, orientation] {
                         openInSplit(chat, orientation);
                     });
                 any = true;
@@ -6503,7 +6603,7 @@ private:
             none->setEnabled(false);
         }
         QPoint pos = mapToGlobal(QPoint(qMax(0, width() - 260), 38));
-        menu.exec(pos);
+        execMenu(menu, pos);
     }
 
     void onTabContextMenu(int index, const QPoint &global) {
@@ -6519,22 +6619,22 @@ private:
             addSessionActions(menu, *found, false);
             menu.addSeparator();
         }
-        menu.addAction("向右分屏…", this,
+        addDeferredAction(menu, "向右分屏…",
                        [this] { splitCurrentWithChooser(Qt::Horizontal); });
-        menu.addAction("向下分屏…", this,
+        addDeferredAction(menu, "向下分屏…",
                        [this] { splitCurrentWithChooser(Qt::Vertical); });
         if (tab->panes.size() == 2)
-            menu.addAction("取消分屏（保留聚焦分屏）", this,
+            addDeferredAction(menu, "取消分屏（保留聚焦分屏）",
                            [this, index] { unsplitTab(index); });
         menu.addSeparator();
-        menu.addAction("关闭标签 (Alt+F)", this,
+        addDeferredAction(menu, "关闭标签 (Alt+F)",
                        [this, index] { closeTab(index); });
         if (tabPages_.size() > 1)
-            menu.addAction("关闭其他标签", this, [this, index] {
+            addDeferredAction(menu, "关闭其他标签", [this, index] {
                 for (int i = int(tabPages_.size()) - 1; i >= 0; --i)
                     if (i != index) closeTab(i);
             });
-        menu.exec(global);
+        execMenu(menu, global);
     }
 
     // Overview is authoritative for a host: update its panes'
@@ -6818,8 +6918,8 @@ private:
         auto actions = actionsFor(chat);
         if (chat.archived) {
             if (actions.restoreArchived)
-                menu.addAction(runnerIcon("play.svg"),
-                               "恢复归档并打开", this,
+                addDeferredAction(menu, runnerIcon("play.svg"),
+                               "恢复归档并打开",
                                [this, chat] {
                                    closePicker(false);
                                    restoreArchived(chat);
@@ -6832,24 +6932,24 @@ private:
             return;
         }
         if (openActions) {
-            menu.addAction("打开", this, [this, chat] {
+            addDeferredAction(menu, "打开", [this, chat] {
                 closePicker(false);
                 openChat(chat);
             });
-            menu.addAction(runnerIcon("split-right.svg"),
-                           "在右侧分屏打开", this, [this, chat] {
+            addDeferredAction(menu, runnerIcon("split-right.svg"),
+                           "在右侧分屏打开", [this, chat] {
                                closePicker(false);
                                openInSplit(chat, Qt::Horizontal);
                            });
-            menu.addAction(runnerIcon("split-down.svg"),
-                           "在下方分屏打开", this, [this, chat] {
+            addDeferredAction(menu, runnerIcon("split-down.svg"),
+                           "在下方分屏打开", [this, chat] {
                                closePicker(false);
                                openInSplit(chat, Qt::Vertical);
                            });
             menu.addSeparator();
         }
         if (actions.resume)
-            menu.addAction(runnerIcon("play.svg"), "恢复会话", this,
+            addDeferredAction(menu, runnerIcon("play.svg"), "恢复会话",
                            [this, chat] {
                 closePicker(false);
                 if (SessionPane *pane =
@@ -6865,26 +6965,26 @@ private:
                              {"rows", newSessionRows()}});
             });
         if (actions.fork)
-            menu.addAction("Fork（派生新会话）", this,
+            addDeferredAction(menu, "Fork（派生新会话）",
                            [this, chat] {
                                closePicker(false);
                                forkSession(chat);
                            });
         if (actions.restart)
-            menu.addAction(runnerIcon("refresh-cw.svg"),
-                           "重启会话…", this, [this, chat] {
+            addDeferredAction(menu, runnerIcon("refresh-cw.svg"),
+                           "重启会话…", [this, chat] {
                                closePicker(false);
                                restartSession(chat);
                            });
         if (actions.stop)
-            menu.addAction("停止会话…", this, [this, chat] {
+            addDeferredAction(menu, "停止会话…", [this, chat] {
                 closePicker(false);
                 stopSession(chat);
             });
         {
             bool pinned = sessionPinned(chat.host, chat.session);
-            menu.addAction(pinned ? "取消固定标签" : "固定标签",
-                           this, [this, chat, pinned] {
+            addDeferredAction(menu, pinned ? "取消固定标签" : "固定标签",
+                           [this, chat, pinned] {
                                setSessionPinned(chat.host,
                                                 chat.session, !pinned);
                            });
@@ -6895,9 +6995,9 @@ private:
                 QString hex = QString::fromUtf8(c.first.c_str());
                 QPixmap swatch(12, 12);
                 swatch.fill(QColor(hex));
-                QAction *act = colorMenu->addAction(
+                QAction *act = addDeferredAction(*colorMenu,
                     QIcon(swatch), QString::fromUtf8(c.second.c_str()),
-                    this, [this, chat, hex] {
+                    [this, chat, hex] {
                         setSessionLabelColor(chat.host, chat.session,
                                              hex);
                     });
@@ -6905,8 +7005,8 @@ private:
                 act->setChecked(current == hex);
             }
             colorMenu->addSeparator();
-            QAction *clear = colorMenu->addAction(
-                "清除颜色", this, [this, chat] {
+            QAction *clear = addDeferredAction(*colorMenu,
+                "清除颜色", [this, chat] {
                     setSessionLabelColor(chat.host, chat.session,
                                          QString());
                 });
@@ -6919,7 +7019,7 @@ private:
             // clearing it returns to following the agent title.
             // Not sent to the host (that would overwrite the
             // agent title and make clearing meaningless).
-            menu.addAction(runnerIcon("pencil.svg"), "重命名…", this,
+            addDeferredAction(menu, runnerIcon("pencil.svg"), "重命名…",
                            [this, chat] {
                 bool ok = false;
                 QString name = framelessInput(
@@ -6931,12 +7031,12 @@ private:
                     setManualTitle(chat.host, chat.session, name);
             });
             if (!manualTitle(chat.host, chat.session).isEmpty())
-                menu.addAction("恢复跟随会话标题", this, [this, chat] {
+                addDeferredAction(menu, "恢复跟随会话标题", [this, chat] {
                     setManualTitle(chat.host, chat.session, QString());
                 });
         }
         if (actions.archive)
-            menu.addAction("删除（归档）…", this, [this, chat] {
+            addDeferredAction(menu, "删除（归档）…", [this, chat] {
                 if (framelessMessage(this, "删除",
                         "归档「" + chat.title + "」？",
                         {"归档", "取消"}) == 0)
@@ -6951,7 +7051,7 @@ private:
                                 const QPoint &global) {
         QMenu menu(this);
         addSessionActions(menu, chat, true);
-        menu.exec(global);
+        execMenu(menu, global);
     }
 };
 
@@ -6974,6 +7074,11 @@ int main(int argc, char *argv[]) {
         app.setStyle(fusion);
     QApplication::setApplicationName("RunnerQt");
     QApplication::setOrganizationName("syrr");
+    // Minidump + create.log crash line (v0.23.7): a create-flow
+    // crash must leave evidence, not just a vanished window.
+    create_log::installCrashHandler();
+    create_log::write(QStringLiteral("startup pid=%1")
+                          .arg(QCoreApplication::applicationPid()));
     perf_log::init(); // env RUNNER_QT_PERF / perf/enabled, default off
     if (perf_log::enabled())
         perf_log::write(QStringLiteral("startup begin pid=%1 ms=%2")

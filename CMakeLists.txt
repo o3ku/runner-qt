@@ -120,7 +120,7 @@ if(WIN32)
     # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
                           kernel32 dwmapi comctl32 shell32 ole32 uuid
-                          propsys runtimeobject)
+                          propsys runtimeobject dbghelp)
     # (compiler_rt.obj is stripped from ghostty-vt-static.lib by
     # scripts/build-ghostty-vt.ps1: its weak helpers conflict with
     # Rust's compiler_builtins at MSVC link time, LNK1227.)
@@ -145,11 +145,26 @@ add_executable(settings-logic-test tests/settings_logic_test.cpp)
 target_include_directories(settings-logic-test PRIVATE app)
 add_test(NAME settings-logic COMMAND settings-logic-test)
 
-# New-session menu lifetime regression (picker-parented QMenu
-# deleted during exec -> crash picking cmd/PowerShell/agent).
+# New-session menu lifetime regression: singleShot(0) create was
+# pumped by menu.exec()'s nested loop, destroying the picker
+# under its clicked() stack (crash picking cmd/PowerShell/agent,
+# survived the v0.23.6 parent fix). Chosen-pattern + create.log
+# rotation guards; widget sim opt-in via RQ_MENU_SIM (menu exec
+# hangs under Windows offscreen).
 add_executable(new-popup-lifetime-test tests/new_popup_lifetime_test.cpp)
+target_include_directories(new-popup-lifetime-test PRIVATE app)
 target_compile_definitions(new-popup-lifetime-test PRIVATE
     RQ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(new-popup-lifetime-test PRIVATE Qt6::Widgets)
+if(WIN32)
+    target_link_libraries(new-popup-lifetime-test PRIVATE dbghelp)
+endif()
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    target_link_libraries(new-popup-lifetime-test
+                          PRIVATE Qt6::QOffscreenIntegrationPlugin)
+    target_compile_definitions(new-popup-lifetime-test
+                               PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
+endif()
 add_test(NAME new-popup-lifetime COMMAND new-popup-lifetime-test)
 
 # Pure-logic test for tab/split layout math (no Qt needed).

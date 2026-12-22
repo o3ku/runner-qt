@@ -14,9 +14,17 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.6)
+## Status (prototype 0.23.7)
 
 Working (pending device verification on Windows):
+- Create-flow crash fix + diagnostics (v0.23.7): menu actions
+  only record the chosen work and run after menu.exec()
+  returns (singleShot(0) was pumped by exec's nested loop,
+  destroying the picker under its clicked() stack -- the
+  create-terminal/agent crash that survived v0.23.6). Every
+  create step logs to %APPDATA%\syrr\RunnerQt\create.log
+  (capped); an unhandled-exception filter writes a minidump
+  (crash-*.dmp) beside it.
 - Fractional cell width (v0.23.5): painting positions text
   runs on the font's exact advance (e.g. Sarasa Fixed 11pt
   ~7.33px) instead of a rounded integer grid, which made
