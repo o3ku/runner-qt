@@ -1,4 +1,5 @@
-// Titlebar chat tabs: status dot + chat name + node name + close,
+// Titlebar chat tabs (design A): status-coloured type icon
+// (agent sparkle / terminal >_) + chat name + node name + close,
 // in a horizontally scrolling strip. The + / settings / caption
 // buttons live outside this widget and never move. Dragging a tab
 // shows an insertion line and reorders on release; middle-click
@@ -24,6 +25,7 @@
 #include <QFile>
 #include <QFontMetrics>
 #include <QMouseEvent>
+#include <QPainterPath>
 #include <QPainter>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -47,7 +49,8 @@ struct TitleTabInfo {
     QString title;   // chat name
     QString node;    // node name, smallFont grey after the title
     QString tooltip;
-    QColor color;    // status dot
+    QColor color;    // status colour of the type icon
+    bool isShell = false; // terminal >_ icon, else agent sparkle
     bool active = false;
     bool bold = false; // unread / needsYou
     bool pinned = false;    // pinned tabs stay left (v0.22.0)
@@ -271,7 +274,7 @@ private:
         QFontMetrics fm(f);
         QFont smallFont = font();
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-        int content = 26 + (info.pinned ? 14 : 0) +
+        int content = 28 + (info.pinned ? 13 : 0) +
                       fm.horizontalAdvance(info.title) +
                       (info.node.isEmpty()
                            ? 0
@@ -350,22 +353,46 @@ private:
                              3, r.height() - 2 * kTitleBarHighlightInset),
                        info.labelColor);
         const qreal cy = r.top() + r.height() / 2.0;
-        int dotX = r.left() + 11;
+        int iconX = r.left() + 9;
         if (info.pinned) {
-            // Pin marker: flat square head + stem, amber like
-            // the brand mark; drawn, not an emoji/icon font.
+            // Pin marker before the type icon (13px slot): flat
+            // square head + stem, amber like the brand mark.
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(0xd9, 0x77, 0x06));
-            p.drawRect(QRectF(r.left() + 8, cy - 5, 8, 6));
-            p.drawRect(QRectF(r.left() + 11, cy + 1, 2, 5));
-            dotX += 14;
+            p.drawRect(QRectF(iconX, cy - 5, 8, 6));
+            p.drawRect(QRectF(iconX + 3, cy + 1, 2, 5));
+            iconX += 13;
         }
-        // Status dot, geometric centre of the tab height.
+        // Type icon in the status colour (design A, replaces the
+        // separate status dot): agent = four-point sparkle,
+        // terminal = >_ prompt. Drawn, not an icon font, so the
+        // colour is exact at 14px.
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(Qt::NoPen);
-        p.setBrush(info.color);
-        p.drawEllipse(QRectF(dotX, cy - 4, 8, 8));
-        int x = dotX + 15;
+        const qreal ix = iconX + 7, iy = cy;
+        if (info.isShell) {
+            QPen pen(info.color, 2.0);
+            pen.setCapStyle(Qt::RoundCap);
+            pen.setJoinStyle(Qt::RoundJoin);
+            p.setPen(pen);
+            p.setBrush(Qt::NoBrush);
+            p.drawPolyline(QPolygonF{{ix - 5, iy - 4.5},
+                                      {ix - 0.5, iy},
+                                      {ix - 5, iy + 4.5}});
+            p.drawLine(QPointF(ix + 1.5, iy + 4.5),
+                       QPointF(ix + 6, iy + 4.5));
+        } else {
+            p.setPen(Qt::NoPen);
+            p.setBrush(info.color);
+            QPainterPath star;
+            const qreal R = 7, rIn = 2.2;
+            star.moveTo(ix, iy - R);
+            star.quadTo(ix + rIn, iy - rIn, ix + R, iy);
+            star.quadTo(ix + rIn, iy + rIn, ix, iy + R);
+            star.quadTo(ix - rIn, iy + rIn, ix - R, iy);
+            star.quadTo(ix - rIn, iy - rIn, ix, iy - R);
+            p.drawPath(star);
+        }
+        int x = iconX + 19;
         int closeW = 24;
         QFont f = font();
         f.setBold(info.bold || info.active);
@@ -374,11 +401,22 @@ private:
         QFont smallFont = font();
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
         QFontMetrics sfm(smallFont);
-        int nodeW = info.node.isEmpty()
-                        ? 0
-                        : sfm.horizontalAdvance(info.node) + 6;
-        int titleW = qMax(0, r.width() - (x - r.left()) - nodeW -
-                                 closeW - 4);
+        // Truncation: icon/close fixed, node elides first and
+        // hides below 150px, title elides last.
+        int avail = qMax(0, r.width() - (x - r.left()) - closeW - 4);
+        int nodeNatural = info.node.isEmpty()
+                              ? 0
+                              : sfm.horizontalAdvance(info.node) + 6;
+        int nodeW = 0;
+        if (nodeNatural > 0 &&
+            title_tabs_logic::showNode(r.width())) {
+            int titleNatural = fm.horizontalAdvance(info.title);
+            nodeW = qMin(nodeNatural,
+                         qMax(28, avail - titleNatural));
+            nodeW = qMin(nodeW, avail * 2 / 5);
+            if (avail - nodeW < 32) nodeW = 0; // keep title readable
+        }
+        int titleW = qMax(0, avail - nodeW);
         p.setPen(info.active || info.bold ? QColor(0x1c, 0x1d, 0x22)
                                           : QColor(0x3c, 0x3e, 0x47));
         // Baseline from ascent/descent (no leading): AlignVCenter
@@ -387,22 +425,30 @@ private:
         auto baseline = [cy](const QFontMetrics &m) {
             return cy + (m.ascent() - m.descent()) / 2.0;
         };
-        p.drawText(QPointF(x, baseline(fm)),
-                   fm.elidedText(info.title, Qt::ElideRight, titleW));
-        if (!info.node.isEmpty()) {
+        QString shownTitle =
+            fm.elidedText(info.title, Qt::ElideRight, titleW);
+        p.drawText(QPointF(x, baseline(fm)), shownTitle);
+        if (nodeW > 6) {
             p.setFont(smallFont);
             p.setPen(QColor(0x8a, 0x8d, 0x99));
-            int nx = x + qMin(fm.horizontalAdvance(info.title), titleW) + 6;
-            p.drawText(QPointF(nx, baseline(sfm)), info.node);
+            int nx = x + qMin(fm.horizontalAdvance(info.title),
+                              titleW) + 6;
+            p.drawText(QPointF(nx, baseline(sfm)),
+                       sfm.elidedText(info.node, Qt::ElideRight,
+                                      nodeW - 6));
         }
-        // Close × (always visible, brighter on hover): drawn as
-        // two strokes centred in the hit rect on both axes — the
-        // × glyph's own metrics sat high in its em box.
+        // Close x: fixed slot always (no layout shift); faint on
+        // inactive tabs, brighter on hover, red fill on close
+        // hover. Drawn as two strokes centred in the hit rect.
         QRect close = closeRect(index);
         bool ch = index == hover_ && closeHover_;
         if (ch) p.fillRect(close, QColor(0xe8, 0x11, 0x23));
         QPointF cc = QRectF(close).center();
-        QPen pen(ch ? Qt::white : QColor(0x8a, 0x8d, 0x99), 1.3);
+        QColor xColor = ch          ? QColor(Qt::white)
+                        : info.active || index == hover_
+                            ? QColor(0x8a, 0x8d, 0x99)
+                            : QColor(0xc3, 0xc6, 0xcf);
+        QPen pen(xColor, 1.3);
         pen.setCapStyle(Qt::RoundCap);
         p.setPen(pen);
         const qreal half = 4;

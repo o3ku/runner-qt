@@ -3899,6 +3899,7 @@ private:
             info.node = hostNames_.value(focused->host);
             info.color = statusColor(worst->status, worst->unread,
                                      flashOn_);
+            info.isShell = focused->isShell;
             info.active = i == tabs_->currentIndex();
             info.bold = worst->unread || worst->status == "needsYou";
             info.pinned = tab->pinned;
@@ -3906,10 +3907,13 @@ private:
                 info.labelColor = QColor(focused->labelColor);
             QStringList tips;
             for (auto *pane : tab->panes) {
-                QString tip = hostNames_.value(pane->host) + " · " +
-                              pane->title + "（" +
-                              statusLabel(pane->status, pane->unread) +
-                              "）";
+                // Tooltip carries the full info the tab may
+                // elide: full title, type, node, status.
+                QString tip = pane->title + "\n" +
+                              (pane->isShell ? "终端" : "Agent") +
+                              " · " + hostNames_.value(pane->host) +
+                              " · " +
+                              statusLabel(pane->status, pane->unread);
                 if (const ChatInfo *chat =
                         findChat(pane->host, pane->session)) {
                     if (chat->isMissionMember()) {

@@ -10,11 +10,20 @@ namespace title_tabs_logic {
 inline constexpr int kMinTabWidth = 132;
 inline constexpr int kMaxTabWidth = 232;
 
-// Tab width from measured content (status dot + title + node name
+// Tab width from measured content (type icon + title + node name
 // + close button + padding), clamped so long titles elide instead
 // of pushing the fixed + / settings buttons off the titlebar.
 inline int tabWidth(int contentWidth) {
     return std::clamp(contentWidth, kMinTabWidth, kMaxTabWidth);
+}
+
+// Truncation priority (design A): close button and type icon
+// keep fixed slots, the node name elides first and hides
+// entirely below 150px tab width, then the title elides; the
+// tooltip always carries type/status/node/full title.
+inline constexpr int kNodeHideBelowWidth = 150;
+inline bool showNode(int tabWidthPx) {
+    return tabWidthPx >= kNodeHideBelowWidth;
 }
 
 // Separator between two adjacent tabs: shown only when both are

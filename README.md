@@ -17,6 +17,14 @@ Frameless window + dialogs via `app/FramelessWin.h`.
 ## Status (prototype 0.23.4)
 
 Working (pending device verification on Windows):
+- Tab design A (v0.23.4): the status dot is gone; the type
+  icon carries the status colour (agent sparkle, terminal >_),
+  name first with the node name as small suffix. Truncation:
+  icon/close keep fixed slots (close faint on inactive tabs),
+  node elides first and hides below 150px, title elides last;
+  tooltip carries full title/type/node/status. Pin marker
+  sits before the icon, colour label stays a left 3px strip,
+  unread = orange icon + bold, active = highlight + bold.
 - Switcher order (v0.23.4): Ctrl+Shift+K, the palette Chats
   submenu and the palette root session list put already-open
   sessions first, most-recently-used first (tab order for panes

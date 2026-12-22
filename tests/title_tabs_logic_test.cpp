@@ -29,6 +29,11 @@ int main() {
     check(!showSeparator(false, true), "no separator left of current");
     check(!showSeparator(true, true), "no separator between actives");
 
+    check(!showNode(132), "node hidden at min width");
+    check(!showNode(149), "node hidden below 150");
+    check(showNode(150), "node shown at 150");
+    check(showNode(232), "node shown at max width");
+
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;
 }
