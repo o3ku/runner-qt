@@ -2784,7 +2784,10 @@ private:
         // Official Runner shape: Remote access lives inside
         // the account page, not as its own category.
         // v0.21.0: 7 -> 5 pages; v0.23.6: 终端类型 moved from
-        // Agents to the 终端 page. Shape: settings_logic.h.
+        // 智能体 to the 终端 page; v0.23.9 nav order 终端/智能体/
+        // 账户/通知/关于. Shape: settings_logic.h. Pages are
+        // constructed below in dependency order and inserted at
+        // their nav index.
         QStringList categories;
         for (const auto &c : settings_logic::categories())
             categories.append(QString::fromUtf8(c.c_str()));
@@ -2815,14 +2818,14 @@ private:
         };
         // Merged pages can outgrow the dialog: wrap content in a
         // flat scroll area (square corners, no frame).
-        auto makeScrollPage = [pages](QWidget *content) {
+        auto makeScrollPage = [pages](QWidget *content, int index) {
             auto *scroll = new QScrollArea(pages);
             scroll->setWidgetResizable(true);
             scroll->setFrameShape(QFrame::NoFrame);
             scroll->setHorizontalScrollBarPolicy(
                 Qt::ScrollBarAlwaysOff);
             scroll->setWidget(content);
-            pages->addWidget(scroll);
+            pages->insertWidget(index, scroll);
             return scroll;
         };
         auto sectionHeading = [](const QString &text, QWidget *parent) {
@@ -2881,15 +2884,16 @@ private:
             *tableOut = table;
             return page;
         };
-        // 终端 page, with 外观 merged into its top (v0.21.0).
-        // One scrollable content widget: 外观 section, then 终端.
+        // 终端 page (scheme B, v0.23.9): 终端 groups first
+        // （字体与配色 -> 光标 -> 选择与粘贴 -> 其他）, then
+        // 终端类型， and 外观与启动 (merged v0.21.0) last.
+        // The appearance form is built here but only added to
+        // the layout at the bottom, below the terminal types.
         auto *termContent = new QWidget(pages);
         auto *termLayout = new QVBoxLayout(termContent);
         termLayout->setContentsMargins(20, 16, 20, 16);
-        termLayout->addWidget(sectionHeading("外观", termContent));
         auto *aForm = new QFormLayout;
         aForm->setContentsMargins(0, 0, 0, 0);
-        termLayout->addLayout(aForm);
         auto *uiFamily = new QFontComboBox(termContent);
         uiFamily->setFixedWidth(240);
         uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
@@ -2919,12 +2923,35 @@ private:
                     saveSetting("window/restoreTabs", on);
                 });
         aForm->addRow(restoreCheck);
-        termLayout->addSpacing(10);
         termLayout->addWidget(sectionHeading("终端", termContent));
         auto *termPage = termContent;
         auto *tForm = new QFormLayout;
         tForm->setContentsMargins(0, 0, 0, 0);
         termLayout->addLayout(tForm);
+        auto groupHeading = [tForm, termPage](const QString &text) {
+            auto *label = new QLabel(text, termPage);
+            QFont f = label->font();
+            f.setBold(true);
+            label->setFont(f);
+            label->setStyleSheet("color: #5f616b;");
+            tForm->addRow(label);
+        };
+        auto addTermCheck = [this, tForm, termPage, saveSetting](
+                                const QString &label, bool checked,
+                                const QString &key,
+                                std::function<void(bool)> apply) {
+            auto *check = new QCheckBox(label, termPage);
+            check->setChecked(checked);
+            connect(check, &QCheckBox::toggled, this,
+                    [this, key, saveSetting, apply](bool on) {
+                        apply(on);
+                        saveSetting(key, on);
+                        applyTerminalSettings();
+                    });
+            tForm->addRow(check);
+            return check;
+        };
+        groupHeading("字体与配色");
         auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFixedWidth(240);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
@@ -2958,6 +2985,10 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("行高", lineHeight);
+        addTermCheck("配色跟随主机", followHostPalette_,
+                     "terminal/followHostPalette",
+                     [this](bool on) { followHostPalette_ = on; });
+        groupHeading("光标");
         auto *cursorStyle = new QComboBox(termPage);
         cursorStyle->setFixedWidth(240);
         cursorStyle->addItems({"方块", "下划线", "竖线"});
@@ -2969,6 +3000,42 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("光标样式", cursorStyle);
+        addTermCheck("光标闪烁", termSettings_.cursorBlink,
+                     "terminal/cursorBlink",
+                     [this](bool on) { termSettings_.cursorBlink = on; });
+        groupHeading("选择与粘贴");
+        auto *delimRow = new QWidget(termPage);
+        auto *delimLayout = new QHBoxLayout(delimRow);
+        delimLayout->setContentsMargins(0, 0, 0, 0);
+        auto *delimiters = new QLineEdit(termPage);
+        delimiters->setFixedWidth(240);
+        delimiters->setText(termSettings_.wordDelimiters);
+        auto *delimReset = new QPushButton("恢复默认", termPage);
+        delimLayout->addWidget(delimiters);
+        delimLayout->addWidget(delimReset);
+        delimLayout->addStretch();
+        connect(delimiters, &QLineEdit::textChanged, this,
+                [this, saveSetting](const QString &v) {
+                    termSettings_.wordDelimiters = v;
+                    saveSetting("terminal/wordDelimiters", v);
+                    applyTerminalSettings();
+                });
+        connect(delimReset, &QPushButton::clicked, delimiters,
+                [delimiters] {
+                    delimiters->setText(
+                        worddelimiters::defaultDelimiters());
+                });
+        tForm->addRow("双击选词分词符", delimRow);
+        addTermCheck("选中文本后自动复制", termSettings_.copyOnSelect,
+                     "terminal/autoCopy",
+                     [this](bool on) { termSettings_.copyOnSelect = on; });
+        addTermCheck("中键粘贴", termSettings_.middleClickPaste,
+                     "terminal/middleClickPaste",
+                     [this](bool on) { termSettings_.middleClickPaste = on; });
+        addTermCheck("多行粘贴前确认", termSettings_.pasteConfirm,
+                     "terminal/pasteConfirm",
+                     [this](bool on) { termSettings_.pasteConfirm = on; });
+        groupHeading("其他");
         auto *scrollback = new QSpinBox(termPage);
         scrollback->setFixedWidth(240);
         scrollback->setRange(1000, 50000);
@@ -2992,74 +3059,28 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("铃声（BEL）", bell);
-        auto *delimRow = new QWidget(termPage);
-        auto *delimLayout = new QHBoxLayout(delimRow);
-        delimLayout->setContentsMargins(0, 0, 0, 0);
-        auto *delimiters = new QLineEdit(termPage);
-        delimiters->setFixedWidth(240);
-        delimiters->setText(termSettings_.wordDelimiters);
-        auto *delimReset = new QPushButton("恢复默认", termPage);
-        delimLayout->addWidget(delimiters);
-        delimLayout->addWidget(delimReset);
-        delimLayout->addStretch();
-        connect(delimiters, &QLineEdit::textChanged, this,
-                [this, saveSetting](const QString &v) {
-                    termSettings_.wordDelimiters = v;
-                    saveSetting("terminal/wordDelimiters", v);
-                    applyTerminalSettings();
-                });
-        connect(delimReset, &QPushButton::clicked, delimiters,
-                [delimiters] {
-                    delimiters->setText(
-                        worddelimiters::defaultDelimiters());
-                });
-        tForm->addRow("双击选词分词符", delimRow);
-        auto addTermCheck = [this, tForm, termPage, saveSetting](
-                                const QString &label, bool checked,
-                                const QString &key,
-                                std::function<void(bool)> apply) {
-            auto *check = new QCheckBox(label, termPage);
-            check->setChecked(checked);
-            connect(check, &QCheckBox::toggled, this,
-                    [this, key, saveSetting, apply](bool on) {
-                        apply(on);
-                        saveSetting(key, on);
-                        applyTerminalSettings();
-                    });
-            tForm->addRow(check);
-            return check;
-        };
-        addTermCheck("光标闪烁", termSettings_.cursorBlink,
-                     "terminal/cursorBlink",
-                     [this](bool on) { termSettings_.cursorBlink = on; });
-        addTermCheck("配色跟随主机", followHostPalette_,
-                     "terminal/followHostPalette",
-                     [this](bool on) { followHostPalette_ = on; });
-        addTermCheck("选中文本后自动复制", termSettings_.copyOnSelect,
-                     "terminal/autoCopy",
-                     [this](bool on) { termSettings_.copyOnSelect = on; });
-        addTermCheck("多行粘贴前确认", termSettings_.pasteConfirm,
-                     "terminal/pasteConfirm",
-                     [this](bool on) { termSettings_.pasteConfirm = on; });
-        addTermCheck("中键粘贴", termSettings_.middleClickPaste,
-                     "terminal/middleClickPaste",
-                     [this](bool on) { termSettings_.middleClickPaste = on; });
         // 终端类型 lives on the 终端 page (v0.23.6, moved from
-        // Agents): shell definitions are terminal configuration.
+        // 智能体）: shell definitions are terminal configuration.
         termLayout->addSpacing(10);
         makeCrudSection(termContent, termLayout, "终端类型",
                         {"名称", "路径/脚本/命令", "参数"}, &termTable);
+        termLayout->addSpacing(10);
+        termLayout->addWidget(
+            sectionHeading("外观与启动", termContent));
+        termLayout->addLayout(aForm);
         termLayout->addStretch(1);
-        makeScrollPage(termContent);
+        makeScrollPage(termContent, settings_logic::kTerminalPage);
         // 通知
         auto *notifyPage = new QWidget(pages);
         auto *nLayout = new QVBoxLayout(notifyPage);
         nLayout->setContentsMargins(20, 16, 20, 16);
         auto addNotifyCheck = [this, nLayout, notifyPage, saveSetting](
                                   const QString &label, bool checked,
-                                  const QString &key, bool *member) {
+                                  const QString &key, bool *member,
+                                  bool sub = false) {
             auto *check = new QCheckBox(label, notifyPage);
             check->setChecked(checked);
+            if (sub) check->setContentsMargins(24, 0, 0, 0);
             connect(check, &QCheckBox::toggled, this,
                     [key, saveSetting, member](bool on) {
                         *member = on;
@@ -3071,15 +3092,21 @@ private:
         auto *notifyMaster = addNotifyCheck(
             "发送 Windows 通知", notificationsEnabled_,
             "notifications/enabled", &notificationsEnabled_);
+        // Event subs indented under the master, urgency order;
+        // sound is a modifier, separated below the events.
         QVector<QCheckBox *> notifySubs = {
-            addNotifyCheck("任务完成", notifyCompleted_,
-                           "notifications/completed", &notifyCompleted_),
             addNotifyCheck("需要你的决定", notifyNeedsYou_,
-                           "notifications/needsYou", &notifyNeedsYou_),
+                           "notifications/needsYou", &notifyNeedsYou_,
+                           true),
+            addNotifyCheck("任务完成", notifyCompleted_,
+                           "notifications/completed", &notifyCompleted_,
+                           true),
             addNotifyCheck("会话出错", notifyError_,
-                           "notifications/error", &notifyError_),
-            addNotifyCheck("通知声音", notifySound_,
-                           "notifications/sound", &notifySound_)};
+                           "notifications/error", &notifyError_, true)};
+        nLayout->addSpacing(8);
+        notifySubs.append(addNotifyCheck(
+            "通知声音", notifySound_, "notifications/sound",
+            &notifySound_));
         auto syncNotifySubs = [notifySubs](bool on) {
             for (auto *sub : notifySubs) sub->setEnabled(on);
         };
@@ -3094,7 +3121,7 @@ private:
         testRow->addStretch();
         nLayout->addLayout(testRow);
         nLayout->addStretch();
-        pages->addWidget(notifyPage);
+        pages->insertWidget(settings_logic::kNotifyPage, notifyPage);
         // 账户页的节点/远程访问部分（与已配对节点合并为一张
         // 表：本机行置顶，已配对节点一行含线路与手动地址；
         // toggles + manual endpoints instant-save into core
@@ -3222,13 +3249,13 @@ private:
         unpairRow->addStretch();
         dLayout->addLayout(unpairRow);
 
-        // Agents page: detected + custom agents only (terminal
+        // 智能体 page: detected + custom agents only (terminal
         // types moved to the 终端 page in v0.23.6).
         auto *agentsContent = new QWidget(pages);
         auto *agentsLayout = new QVBoxLayout(agentsContent);
         agentsLayout->setContentsMargins(20, 16, 20, 16);
         QTableWidget *agentTable = nullptr;
-        makeCrudSection(agentsContent, agentsLayout, "自定义 Agent",
+        makeCrudSection(agentsContent, agentsLayout, "自定义智能体",
                         {"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
                         &agentTable);
         // Detected agents (official catalog, this machine's PATH +
@@ -3239,7 +3266,7 @@ private:
             auto *v = agentsLayout;
             auto *detected = new QTableWidget(0, 4, page);
             detected->setHorizontalHeaderLabels(
-                {"Agent", "状态", "路径", "启用"});
+                {"智能体", "状态", "路径", "启用"});
             detected->horizontalHeader()->setSectionResizeMode(
                 0, QHeaderView::ResizeToContents);
             detected->horizontalHeader()->setSectionResizeMode(
@@ -3286,7 +3313,7 @@ private:
             };
             refreshDetected();
             auto *headRow = new QHBoxLayout;
-            auto *headLabel = new QLabel("已检测的 Agent（本机）", page);
+            auto *headLabel = new QLabel("已检测的智能体（本机）", page);
             QFont headFont = headLabel->font();
             headFont.setBold(true);
             headLabel->setFont(headFont);
@@ -3311,7 +3338,7 @@ private:
             }
         };
         agentsLayout->addStretch(1);
-        makeScrollPage(agentsContent);
+        makeScrollPage(agentsContent, settings_logic::kAgentsPage);
         addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
         addBuiltinRow(termTable, {"cmd（内置）", "cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
@@ -3384,7 +3411,7 @@ private:
                       : "未注册", account));
         directPage->setParent(account);
         accLayout->addWidget(directPage, 1);
-        pages->addWidget(account);
+        pages->insertWidget(settings_logic::kAccountPage, account);
         // 关于 (version + common shortcuts; full table in README)
         auto *about = new QWidget(pages);
         auto *aboutLayout = new QVBoxLayout(about);
@@ -3447,39 +3474,6 @@ private:
                       : "尚未检查过更新");
         aboutLayout->addWidget(settingsUpdateStatus_);
         refreshUpdateUi();
-        // Toast identity: the one piece of shell state we write.
-        QString shortcutPath;
-        bool identityOk = win_toast::identityInstalled(&shortcutPath);
-        auto *identityLabel = new QLabel(
-            QString("通知身份：%1（开始菜单快捷方式 %2）")
-                .arg(QString::fromLatin1(win_toast::appUserModelId()),
-                     identityOk ? "已创建" : "未创建"),
-            about);
-        identityLabel->setToolTip(shortcutPath);
-        aboutLayout->addWidget(identityLabel);
-        // No repair button (v0.21.0): the shortcut is created /
-        // repaired automatically on startup (initNotifications).
-        // Hidden perf instrumentation (perf_log.h): off by
-        // default, zero overhead while off. Env RUNNER_QT_PERF
-        // overrides this checkbox for the current run.
-        auto *perfCheck = new QCheckBox(
-            "性能日志（诊断，写入 perf.log）", about);
-        perfCheck->setChecked(perf_log::settingEnabled());
-        perfCheck->setToolTip(
-            "记录 feed/paint/overview 耗时与各标签内存估计到\n" +
-            perf_log::logPath() +
-            "\n（上限 1 MiB，轮转 perf.log.1；环境变量 "
-            "RUNNER_QT_PERF=1/0 可覆盖）");
-        connect(perfCheck, &QCheckBox::toggled, this,
-                [this](bool on) {
-                    QSettings s;
-                    s.setValue("perf/enabled", on);
-                    s.sync();
-                    perf_log::setEnabled(perf_log::resolveEnabled(
-                        perf_log::envOverride(), on));
-                    applyPerfEnabled();
-                });
-        aboutLayout->addWidget(perfCheck);
         auto *shortcutTitle = new QLabel("快捷键", about);
         QFont shortcutFont = shortcutTitle->font();
         shortcutFont.setBold(true);
@@ -3514,7 +3508,46 @@ private:
             "完整快捷键表见 README</a>", about);
         fullShortcuts->setOpenExternalLinks(true);
         aboutLayout->addWidget(fullShortcuts);
-        pages->addWidget(about);
+        aboutLayout->addSpacing(10);
+        auto *diagTitle = new QLabel("诊断", about);
+        QFont diagFont = diagTitle->font();
+        diagFont.setBold(true);
+        diagTitle->setFont(diagFont);
+        aboutLayout->addWidget(diagTitle);
+        // Toast identity: the one piece of shell state we write.
+        QString shortcutPath;
+        bool identityOk = win_toast::identityInstalled(&shortcutPath);
+        auto *identityLabel = new QLabel(
+            QString("通知身份：%1（开始菜单快捷方式 %2）")
+                .arg(QString::fromLatin1(win_toast::appUserModelId()),
+                     identityOk ? "已创建" : "未创建"),
+            about);
+        identityLabel->setToolTip(shortcutPath);
+        aboutLayout->addWidget(identityLabel);
+        // No repair button (v0.21.0): the shortcut is created /
+        // repaired automatically on startup (initNotifications).
+        // Hidden perf instrumentation (perf_log.h): off by
+        // default, zero overhead while off. Env RUNNER_QT_PERF
+        // overrides this checkbox for the current run.
+        auto *perfCheck = new QCheckBox(
+            "性能日志（诊断，写入 perf.log）", about);
+        perfCheck->setChecked(perf_log::settingEnabled());
+        perfCheck->setToolTip(
+            "记录 feed/paint/overview 耗时与各标签内存估计到\n" +
+            perf_log::logPath() +
+            "\n（上限 1 MiB，轮转 perf.log.1；环境变量 "
+            "RUNNER_QT_PERF=1/0 可覆盖）");
+        connect(perfCheck, &QCheckBox::toggled, this,
+                [this](bool on) {
+                    QSettings s;
+                    s.setValue("perf/enabled", on);
+                    s.sync();
+                    perf_log::setEnabled(perf_log::resolveEnabled(
+                        perf_log::envOverride(), on));
+                    applyPerfEnabled();
+                });
+        aboutLayout->addWidget(perfCheck);
+        pages->insertWidget(settings_logic::kAboutPage, about);
 
         int startPage = settings_logic::resolvePage(page);
         navGroup->button(startPage)->setChecked(true);
@@ -5077,7 +5110,7 @@ private:
                 (i == settings_logic::kTerminalPage
                      ? " 终端类型 terminal types shell PowerShell cmd"
                      : i == settings_logic::kAgentsPage
-                           ? " agent 检测 自定义"
+                           ? " agent agents 智能体 检测 自定义"
                            : "");
             item.run = [this, i] { openSettings(i); };
             items.append(item);
@@ -5527,7 +5560,7 @@ private:
                 "computers hosts nodes 电脑 节点");
         addMenu("Chats…", "菜单 · 全部会话", "", "bot.svg",
                 "palette-chats", "chats sessions 会话");
-        addMenu("设置…", "菜单 · 终端（含终端类型）/ 通知 / Agents / 账户",
+        addMenu("设置…", "菜单 · 终端（含终端类型）/ 智能体 / 账户 / 通知",
                 "Ctrl+,", "settings.svg", "palette-settings",
                 "settings preferences 设置");
         addMenu("新建…", "菜单 · 在各电脑新建 Agent / 终端", "",

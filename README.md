@@ -14,9 +14,17 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.8)
+## Status (prototype 0.23.9)
 
 Working (pending device verification on Windows):
+- Settings reorder (v0.23.9, scheme B): nav is now
+  终端 / 智能体 / 账户 / 通知 / 关于 (Agents renamed 智能体).
+  The Terminal page leads with grouped terminal settings
+  （字体与配色 -> 光标 -> 选择与粘贴 -> 其他）, then terminal
+  types, with 外观与启动 last. Notification event toggles are
+  indented under the master in urgency order with sound
+  separated; About puts shortcuts above a 诊断 section
+  （通知身份 + 性能日志）.
 - Agent fake-cursor blink (v0.23.8): agent TUIs (pi) hide the
   hardware cursor and draw their own inverse cell, which never
   blinked under the user's cursor-blink setting. That cell now
@@ -101,7 +109,7 @@ Working (pending device verification on Windows):
 - Settings simplification (v0.21.0, terminal types moved
   v0.23.6): nav 7 -> 5 pages -- Appearance and terminal
   types (PowerShell/cmd/custom shells) live on the Terminal
-  page, Agents (detected + custom) stands alone; the merged
+  page, 智能体 (detected + custom) stands alone; the merged
   Terminal page scrolls.
   The low-frequency "Windows 通知设置" and "创建/修复通知
   快捷方式" buttons are gone: the WinRT toast shortcut is

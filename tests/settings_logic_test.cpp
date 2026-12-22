@@ -1,5 +1,6 @@
-// Settings nav shape: 5 pages, Appearance + terminal types on
-// the Terminal page, Agents alone, About last;
+// Settings nav shape: 5 pages in boss order 终端/智能体/账户/
+// 通知/关于, Appearance + terminal types on the Terminal page,
+// 智能体 alone, About last;
 // common-shortcut list stays short.
 #include <cstdio>
 #include <string>
@@ -21,12 +22,15 @@ int main() {
     auto cats = categories();
     CHECK(cats.size() == 5);
     CHECK(cats[kTerminalPage] == "终端");
-    CHECK(cats[kNotifyPage] == "通知");
-    CHECK(cats[kAgentsPage].find("Agents") != std::string::npos);
-    CHECK(cats[kAgentsPage] == "Agents");
+    CHECK(cats[kAgentsPage] == "智能体");
     CHECK(cats[kAgentsPage].find("终端类型") == std::string::npos);
     CHECK(cats[kAccountPage] == "账户");
+    CHECK(cats[kNotifyPage] == "通知");
     CHECK(cats[kAboutPage] == "关于");
+    // Exact boss nav order.
+    CHECK(cats[0] == "终端" && cats[1] == "智能体" &&
+          cats[2] == "账户" && cats[3] == "通知" &&
+          cats[4] == "关于");
     // No standalone Appearance / terminal-types page any more.
     for (const auto &c : cats) {
         CHECK(c != "外观");
