@@ -145,6 +145,14 @@ add_executable(settings-logic-test tests/settings_logic_test.cpp)
 target_include_directories(settings-logic-test PRIVATE app)
 add_test(NAME settings-logic COMMAND settings-logic-test)
 
+# New-session menu lifetime regression (picker-parented QMenu
+# deleted during exec -> crash picking cmd/PowerShell/agent).
+add_executable(new-popup-lifetime-test tests/new_popup_lifetime_test.cpp)
+target_compile_definitions(new-popup-lifetime-test PRIVATE
+    RQ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(new-popup-lifetime-test PRIVATE Qt6::Widgets)
+add_test(NAME new-popup-lifetime COMMAND new-popup-lifetime-test)
+
 # Pure-logic test for tab/split layout math (no Qt needed).
 add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
 target_include_directories(tabs-logic-test PRIVATE app)

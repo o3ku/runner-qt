@@ -1,5 +1,5 @@
-// Settings nav shape (v0.21.0): 5 pages, Appearance folded into
-// Terminal, Agents + terminal types on one page, About last;
+// Settings nav shape: 5 pages, Appearance + terminal types on
+// the Terminal page, Agents alone, About last;
 // common-shortcut list stays short.
 #include <cstdio>
 #include <string>
@@ -23,7 +23,8 @@ int main() {
     CHECK(cats[kTerminalPage] == "终端");
     CHECK(cats[kNotifyPage] == "通知");
     CHECK(cats[kAgentsPage].find("Agents") != std::string::npos);
-    CHECK(cats[kAgentsPage].find("终端类型") != std::string::npos);
+    CHECK(cats[kAgentsPage] == "Agents");
+    CHECK(cats[kAgentsPage].find("终端类型") == std::string::npos);
     CHECK(cats[kAccountPage] == "账户");
     CHECK(cats[kAboutPage] == "关于");
     // No standalone Appearance / terminal-types page any more.

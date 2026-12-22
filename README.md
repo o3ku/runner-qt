@@ -14,7 +14,7 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.5)
+## Status (prototype 0.23.6)
 
 Working (pending device verification on Windows):
 - Fractional cell width (v0.23.5): painting positions text
@@ -85,10 +85,11 @@ Working (pending device verification on Windows):
   session (host+session, QSettings tabs/prefs) across tab
   close and restart; ordering/clamping rules are pure logic
   in app/tab_prefs_logic.h, unit-tested.
-- Settings simplification (v0.21.0): nav 7 -> 5 pages --
-  Appearance merged into the top of the Terminal page,
-  Agents (detected + custom) and terminal types merged into
-  one "Agents 与终端类型" page; both merged pages scroll.
+- Settings simplification (v0.21.0, terminal types moved
+  v0.23.6): nav 7 -> 5 pages -- Appearance and terminal
+  types (PowerShell/cmd/custom shells) live on the Terminal
+  page, Agents (detected + custom) stands alone; the merged
+  Terminal page scrolls.
   The low-frequency "Windows 通知设置" and "创建/修复通知
   快捷方式" buttons are gone: the WinRT toast shortcut is
   created/repaired automatically just after startup

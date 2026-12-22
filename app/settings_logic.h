@@ -1,8 +1,9 @@
 #pragma once
 
-// Settings navigation shape (v0.21.0 simplification): Appearance
-// merged into the top of the Terminal page and Agents + terminal
-// types merged into one page, so the nav went 7 -> 5 entries.
+// Settings navigation shape (v0.21.0 simplification, terminal
+// types moved to the Terminal page in v0.23.6): Appearance and
+// terminal types live on the Terminal page, Agents stands alone,
+// nav is 5 entries.
 // Pure data, unit-tested (tests/settings_logic_test.cpp); the
 // dialog in app/main.cpp builds its nav/pages from this list so
 // the two can never drift apart.
@@ -13,14 +14,14 @@
 namespace settings_logic {
 
 // Page indices, in nav order.
-inline constexpr int kTerminalPage = 0; // 外观 (top) + 终端
+inline constexpr int kTerminalPage = 0; // 外观 + 终端 + 终端类型
 inline constexpr int kNotifyPage = 1;
-inline constexpr int kAgentsPage = 2; // Agents + 终端类型
+inline constexpr int kAgentsPage = 2; // Agents only
 inline constexpr int kAccountPage = 3;
 inline constexpr int kAboutPage = 4;
 
 inline std::vector<std::string> categories() {
-    return {"终端", "通知", "Agents 与终端类型", "账户", "关于"};
+    return {"终端", "通知", "Agents", "账户", "关于"};
 }
 
 // Clamp a requested page (palette / deep link) into range; a

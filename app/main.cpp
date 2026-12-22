@@ -2774,8 +2774,8 @@ private:
         navGroup->setExclusive(true);
         // Official Runner shape: Remote access lives inside
         // the account page, not as its own category.
-        // v0.21.0: 7 -> 5 pages (外观 into 终端 top, Agents +
-        // 终端类型 merged); shape lives in settings_logic.h.
+        // v0.21.0: 7 -> 5 pages; v0.23.6: 终端类型 moved from
+        // Agents to the 终端 page. Shape: settings_logic.h.
         QStringList categories;
         for (const auto &c : settings_logic::categories())
             categories.append(QString::fromUtf8(c.c_str()));
@@ -2823,6 +2823,55 @@ private:
             label->setFont(f);
             return label;
         };
+        QTableWidget *termTable = nullptr;
+        auto makeCrudSection = [sectionHeading](
+                                   QWidget *content,
+                                   QVBoxLayout *contentLayout,
+                                   const QString &title,
+                                   const QStringList &headers,
+                                   QTableWidget **tableOut) {
+            auto *page = new QWidget(content);
+            auto *v = new QVBoxLayout(page);
+            v->setContentsMargins(0, 0, 0, 0);
+            v->addWidget(sectionHeading(title, page));
+            auto *table = new QTableWidget(0, headers.size(), page);
+            table->setMinimumHeight(150);
+            table->setHorizontalHeaderLabels(headers);
+            table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+            table->verticalHeader()->hide();
+            table->verticalHeader()->setDefaultSectionSize(28);
+            table->setSelectionBehavior(QAbstractItemView::SelectRows);
+            v->addWidget(table, 1);
+            auto *row = new QHBoxLayout;
+            auto *add = new QPushButton("添加", page);
+            auto *del = new QPushButton("删除选中", page);
+            del->setEnabled(false);
+            connect(table, &QTableWidget::itemSelectionChanged, del,
+                    [table, del] {
+                        del->setEnabled(!table->selectedItems().isEmpty());
+                    });
+            connect(add, &QPushButton::clicked, table, [table] {
+                table->insertRow(table->rowCount());
+            });
+            connect(del, &QPushButton::clicked, table, [table] {
+                QList<int> rows;
+                for (auto *item : table->selectedItems()) {
+                    auto *first = table->item(item->row(), 0);
+                    if (first && first->data(Qt::UserRole).toString() == "builtin")
+                        continue; // built-ins are not deletable
+                    if (!rows.contains(item->row())) rows.append(item->row());
+                }
+                std::sort(rows.begin(), rows.end(), std::greater<int>());
+                for (int r : rows) table->removeRow(r);
+            });
+            row->addWidget(add);
+            row->addWidget(del);
+            row->addStretch();
+            v->addLayout(row);
+            contentLayout->addWidget(page);
+            *tableOut = table;
+            return page;
+        };
         // 终端 page, with 外观 merged into its top (v0.21.0).
         // One scrollable content widget: 外观 section, then 终端.
         auto *termContent = new QWidget(pages);
@@ -2867,7 +2916,6 @@ private:
         auto *tForm = new QFormLayout;
         tForm->setContentsMargins(0, 0, 0, 0);
         termLayout->addLayout(tForm);
-        termLayout->addStretch(1);
         auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFixedWidth(240);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
@@ -2987,6 +3035,12 @@ private:
         addTermCheck("中键粘贴", termSettings_.middleClickPaste,
                      "terminal/middleClickPaste",
                      [this](bool on) { termSettings_.middleClickPaste = on; });
+        // 终端类型 lives on the 终端 page (v0.23.6, moved from
+        // Agents): shell definitions are terminal configuration.
+        termLayout->addSpacing(10);
+        makeCrudSection(termContent, termLayout, "终端类型",
+                        {"名称", "路径/脚本/命令", "参数"}, &termTable);
+        termLayout->addStretch(1);
         makeScrollPage(termContent);
         // 通知
         auto *notifyPage = new QWidget(pages);
@@ -3159,61 +3213,13 @@ private:
         unpairRow->addStretch();
         dLayout->addLayout(unpairRow);
 
-        // Agents + 终端类型 on one scrollable page (v0.21.0):
-        // detected agents, custom agents, terminal types -- all
-        // three tables and their CRUD kept.
+        // Agents page: detected + custom agents only (terminal
+        // types moved to the 终端 page in v0.23.6).
         auto *agentsContent = new QWidget(pages);
         auto *agentsLayout = new QVBoxLayout(agentsContent);
         agentsLayout->setContentsMargins(20, 16, 20, 16);
-        auto makeCrudSection = [agentsContent, agentsLayout,
-                                sectionHeading](
-                                   const QString &title,
-                                   const QStringList &headers,
-                                   QTableWidget **tableOut) {
-            auto *page = new QWidget(agentsContent);
-            auto *v = new QVBoxLayout(page);
-            v->setContentsMargins(0, 0, 0, 0);
-            v->addWidget(sectionHeading(title, page));
-            auto *table = new QTableWidget(0, headers.size(), page);
-            table->setMinimumHeight(150);
-            table->setHorizontalHeaderLabels(headers);
-            table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-            table->verticalHeader()->hide();
-            table->verticalHeader()->setDefaultSectionSize(28);
-            table->setSelectionBehavior(QAbstractItemView::SelectRows);
-            v->addWidget(table, 1);
-            auto *row = new QHBoxLayout;
-            auto *add = new QPushButton("添加", page);
-            auto *del = new QPushButton("删除选中", page);
-            del->setEnabled(false);
-            connect(table, &QTableWidget::itemSelectionChanged, del,
-                    [table, del] {
-                        del->setEnabled(!table->selectedItems().isEmpty());
-                    });
-            connect(add, &QPushButton::clicked, table, [table] {
-                table->insertRow(table->rowCount());
-            });
-            connect(del, &QPushButton::clicked, table, [table] {
-                QList<int> rows;
-                for (auto *item : table->selectedItems()) {
-                    auto *first = table->item(item->row(), 0);
-                    if (first && first->data(Qt::UserRole).toString() == "builtin")
-                        continue; // built-ins are not deletable
-                    if (!rows.contains(item->row())) rows.append(item->row());
-                }
-                std::sort(rows.begin(), rows.end(), std::greater<int>());
-                for (int r : rows) table->removeRow(r);
-            });
-            row->addWidget(add);
-            row->addWidget(del);
-            row->addStretch();
-            v->addLayout(row);
-            agentsLayout->addWidget(page);
-            *tableOut = table;
-            return page;
-        };
-        QTableWidget *agentTable = nullptr, *termTable = nullptr;
-        makeCrudSection("自定义 Agent",
+        QTableWidget *agentTable = nullptr;
+        makeCrudSection(agentsContent, agentsLayout, "自定义 Agent",
                         {"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
                         &agentTable);
         // Detected agents (official catalog, this machine's PATH +
@@ -3295,8 +3301,6 @@ private:
                 table->setItem(r, c, item);
             }
         };
-        makeCrudSection("终端类型", {"名称", "路径/脚本/命令", "参数"},
-                        &termTable);
         agentsLayout->addStretch(1);
         makeScrollPage(agentsContent);
         addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
@@ -4446,8 +4450,12 @@ private:
     // picker at the node row. Built-ins + Settings-defined custom
     // agents/terminals listed directly.
     void showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
-        QMenu menu(picker_ ? static_cast<QWidget *>(picker_)
-                           : static_cast<QWidget *>(this));
+        // Parent is the main window, never the picker: the picker
+        // is WA_DeleteOnClose, so closing it from a menu action
+        // deleted this stack QMenu (and its actions) while
+        // menu.exec() was still on the stack -- crash on picking
+        // an entry (reported: local node + -> cmd).
+        QMenu menu(this);
         menu.setObjectName("newPopup");
         QAction *header = menu.addAction(
             "在 " + hostNames_.value(host) + " 新建");
@@ -4458,8 +4466,14 @@ private:
             menu.addAction(
                 QIcon(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a))),
                 text, this, [this, fn] {
-                    closePicker(false);
-                    fn();
+                    // Defer past menu.exec() unwinding: closing
+                    // the picker and creating the session from
+                    // inside the action handler re-enters UI
+                    // teardown while the menu is still live.
+                    QTimer::singleShot(0, this, [this, fn] {
+                        closePicker(false);
+                        fn();
+                    });
                 });
         };
         auto agents = agentsForHost(host);
@@ -4973,7 +4987,12 @@ private:
             item.title = "设置：" + cats[i];
             item.subtitle = "设置";
             item.icon = runnerIcon("settings.svg");
-            item.search = item.title + " settings 设置 " + cats[i];
+            item.search = item.title + " settings 设置 " + cats[i] +
+                (i == settings_logic::kTerminalPage
+                     ? " 终端类型 terminal types shell PowerShell cmd"
+                     : i == settings_logic::kAgentsPage
+                           ? " agent 检测 自定义"
+                           : "");
             item.run = [this, i] { openSettings(i); };
             items.append(item);
         }
@@ -5419,7 +5438,7 @@ private:
                 "computers hosts nodes 电脑 节点");
         addMenu("Chats…", "菜单 · 全部会话", "", "bot.svg",
                 "palette-chats", "chats sessions 会话");
-        addMenu("设置…", "菜单 · 终端 / 通知 / Agents 与终端类型 / 账户",
+        addMenu("设置…", "菜单 · 终端（含终端类型）/ 通知 / Agents / 账户",
                 "Ctrl+,", "settings.svg", "palette-settings",
                 "settings preferences 设置");
         addMenu("新建…", "菜单 · 在各电脑新建 Agent / 终端", "",
