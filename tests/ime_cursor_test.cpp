@@ -31,6 +31,10 @@ int main(int argc, char **argv) {
         CHECK(st.cursorSample(5, 2, true, false));
         CHECK(st.anchorRect(80, 24, 9, 18, 720, 432) ==
               QRect(45, 36, 9, 18));
+        // Fractional cell width (Sarasa 11pt advance ~7.33):
+        // anchor x follows round(col * exact), not col * round.
+        CHECK(st.anchorRect(80, 24, 7.33, 18, 720, 432).x() ==
+              37); // round(5*7.33), not 5*7=35
         // Wrap-pending / out-of-viewport samples never move it.
         CHECK(!st.cursorSample(80, 0, true, true));
         CHECK(!st.cursorSample(0, 0, false, false));

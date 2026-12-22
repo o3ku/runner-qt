@@ -8,6 +8,7 @@
 #include <QString>
 #include <QVector>
 #include <QWidget>
+#include <cmath>
 #include <optional>
 
 #include "ime_state.h"
@@ -151,6 +152,7 @@ public:
     // IME state machine snapshot (diagnostics/tests).
     imestate::State imeState() const { return ime_.state; }
     int cellWidthPx() const { return cellW_; }
+    qreal cellWidthExactPx() const { return cellWf_; }
     int cellHeightPx() const { return cellH_; }
     bool autoCopy() const { return autoCopy_; }
     // Perf diagnostics: counters/timings accumulated only while
@@ -213,6 +215,18 @@ private:
 
     int cols_ = 80, rows_ = 24;
     int cellW_ = 9, cellH_ = 18;
+    // Exact fractional cell width (font advance). cellW_ is its
+    // rounding for libghostty geometry APIs, but painting must
+    // position runs on the fractional grid: with Sarasa Fixed at
+    // 11pt the advance is ~7.33px, so an integer 7px grid made
+    // every run drift left inside itself and jump back at the
+    // next run/CJK boundary -- irregular mixed CJK/Latin gaps.
+    qreal cellWf_ = 9;
+    int xPx(int col) const { return int(std::lround(col * cellWf_)); }
+    QRect cellRectPx(int col, int row, int colsWide = 1) const {
+        return QRect(xPx(col), row * cellH_,
+                     xPx(col + colsWide) - xPx(col), cellH_);
+    }
     QFont font_;
     // Effective palette; valid=false means built-in fallback.
     session_actions_logic::Palette palette_;

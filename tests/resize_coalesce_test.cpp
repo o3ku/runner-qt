@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     pump(200); // trailing 60ms fires
     CHECK(!term.resizePending());
     CHECK(emissions == 1);
-    CHECK(term.cols() == qMax(20, term.width() / term.cellWidthPx()));
+    CHECK(term.cols() == qMax(20, int(term.width() / term.cellWidthExactPx())));
     CHECK(term.rows() == qMax(8, term.height() / term.cellHeightPx()));
     CHECK(lastCols == term.cols() && lastRows == term.rows());
 
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     term.syncGrid();
     CHECK(!term.resizePending());
     CHECK(emissions == 1);
-    CHECK(term.cols() == qMax(20, term.width() / term.cellWidthPx()));
+    CHECK(term.cols() == qMax(20, int(term.width() / term.cellWidthExactPx())));
     CHECK(term.rows() == qMax(8, term.height() / term.cellHeightPx()));
     pump(150);
     CHECK(emissions == 1); // trailing timer was cancelled
@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     CHECK(emissions >= 1); // tracked during the drag, not frozen
     pump(200);
     CHECK(!term.resizePending());
-    CHECK(term.cols() == qMax(20, term.width() / term.cellWidthPx()));
+    CHECK(term.cols() == qMax(20, int(term.width() / term.cellWidthExactPx())));
     CHECK(term.rows() == qMax(8, term.height() / term.cellHeightPx()));
     CHECK(lastCols == term.cols() && lastRows == term.rows());
     std::printf("long-drag emissions=%d steps=%d\n", emissions, step);

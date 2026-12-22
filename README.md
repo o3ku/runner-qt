@@ -14,9 +14,15 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.4)
+## Status (prototype 0.23.5)
 
 Working (pending device verification on Windows):
+- Fractional cell width (v0.23.5): painting positions text
+  runs on the font's exact advance (e.g. Sarasa Fixed 11pt
+  ~7.33px) instead of a rounded integer grid, which made
+  mixed CJK/Latin spacing drift inside a run and jump at
+  run boundaries. Cursor, IME anchor, mouse cell, search
+  highlights and images use the same fractional grid.
 - Tab design A (v0.23.4): the status dot is gone; the type
   icon carries the status colour (agent sparkle, terminal >_),
   name first with the node name as small suffix. Truncation:

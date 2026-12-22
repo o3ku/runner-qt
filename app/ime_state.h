@@ -132,15 +132,17 @@ struct ImeState {
         preedit.clear();
     }
 
-    QRect anchorRect(int cols, int rows, int cellW, int cellH,
+    QRect anchorRect(int cols, int rows, qreal cellW, int cellH,
                      int widgetW, int widgetH) const {
         int col = qBound(0, anchorCol, qMax(0, cols - 1));
         int row = qBound(0, anchorRow, qMax(0, rows - 1));
-        cellW = qMax(1, cellW);
+        cellW = qMax<qreal>(1, cellW);
         cellH = qMax(1, cellH);
-        int x = qBound(0, col * cellW, qMax(0, widgetW - cellW));
+        int w = qMax(1, int(qRound(cellW)));
+        int x = qBound(0, int(qRound(col * cellW)),
+                       qMax(0, widgetW - w));
         int y = qBound(0, row * cellH, qMax(0, widgetH - cellH));
-        return QRect(x, y, cellW, cellH);
+        return QRect(x, y, w, cellH);
     }
 };
 

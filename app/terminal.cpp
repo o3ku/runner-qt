@@ -528,7 +528,9 @@ void TerminalWidget::applyTheme() {
 
 void TerminalWidget::updateCellSize() {
     QFontMetrics fm(font_);
-    cellW_ = qMax(1, fm.horizontalAdvance('M'));
+    QFontMetricsF fmf(font_);
+    cellWf_ = qMax<qreal>(1, fmf.horizontalAdvance(QLatin1Char('M')));
+    cellW_ = qMax(1, int(std::lround(cellWf_)));
     cellH_ = qMax(1, int(std::lround(fm.height() * settings_.lineHeight)));
 }
 
@@ -659,7 +661,7 @@ void TerminalWidget::applyGridFromWidget() {
     // Recompute from the widget's size NOW: the trailing
     // application must land on the exact final grid, not the
     // size captured when the drag started.
-    const int cols = qMax(20, width() / cellW_);
+    const int cols = qMax(20, int(width() / cellWf_));
     const int rows = qMax(8, height() / cellH_);
     if (cols != cols_ || rows != rows_) {
         setGridSize(cols, rows);
@@ -668,7 +670,7 @@ void TerminalWidget::applyGridFromWidget() {
 }
 
 void TerminalWidget::syncGridToWidget(bool immediate) {
-    const int cols = qMax(20, width() / cellW_);
+    const int cols = qMax(20, int(width() / cellWf_));
     const int rows = qMax(8, height() / cellH_);
     if (cols == cols_ && rows == rows_) {
         // Dragged back to the applied grid: nothing pending.
@@ -988,7 +990,7 @@ void TerminalWidget::placeInlineImage(const inlineimage::Parsed &parsed) {
     if (placement.anchorRow < 0) placement.anchorRow = cursorY;
     placement.col = cursorX;
     // Keep the image inside the grid horizontally when possible.
-    int maxCol = qMax(0, (cols_ * cellW_ - disp.width()) / cellW_);
+    int maxCol = qMax(0, int((xPx(cols_) - disp.width()) / cellWf_));
     placement.col = qMin(placement.col, maxCol);
     placement.widthPx = disp.width();
     placement.heightPx = disp.height();
@@ -1127,7 +1129,7 @@ QVector<TerminalWidget::ImageDraw> TerminalWidget::collectImages() {
             usedGenerations.append(generation);
             ImageDraw draw;
             draw.image = image;
-            draw.dest = QRect(col * cellW_ + int(offsetX),
+            draw.dest = QRect(xPx(int(col)) + int(offsetX),
                               row * cellH_ + int(offsetY), int(pixelW),
                               int(pixelH));
             draw.source =
@@ -1165,7 +1167,7 @@ QVector<TerminalWidget::ImageDraw> TerminalWidget::collectImages() {
         if (viewportRow + rowsTall <= 0 || viewportRow >= rows_) continue;
         ImageDraw draw;
         draw.image = pl.image;
-        draw.dest = QRect(pl.col * cellW_, int(viewportRow) * cellH_,
+        draw.dest = QRect(xPx(pl.col), int(viewportRow) * cellH_,
                           pl.widthPx, pl.heightPx);
         draw.layer = 2; // above text, like kitty z >= 0
         out.append(draw);
@@ -1427,7 +1429,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QRegion region;
         for (int y = 0; y < rows_; ++y)
             if (rows[y])
-                region += QRect(0, y * cellH_, cols_ * cellW_,
+                region += QRect(0, y * cellH_, xPx(cols_),
                                 cellH_);
         return region;
     };
@@ -1510,8 +1512,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
             ghostty_cell_get(rawCell, GHOSTTY_CELL_DATA_WIDE, &wide);
             int cellCols = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1;
-            QRect cellRect(x * cellW_, viewportY * cellH_, cellW_ * cellCols,
-                           cellH_);
+            QRect cellRect = cellRectPx(x, viewportY, cellCols);
 
             GhosttyColorRgb cellBg{}, cellFg{};
             bool hasBg = ghostty_render_state_row_cells_get(
@@ -1636,7 +1637,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     const QRegion bandClip = bandRegion(rowsToPaint);
     if (fullPaint) {
         cachePainter.setClipRect(
-            QRect(0, 0, cols_ * cellW_, rows_ * cellH_));
+            QRect(0, 0, xPx(cols_), rows_ * cellH_));
     } else {
         cachePainter.setClipRegion(collectClip);
     }
@@ -1655,7 +1656,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QRegion clip;
         for (int ry = y - 1; ry <= y + 1; ++ry)
             if (ry >= 0 && ry < rows_ && rowsToCollect[ry])
-                clip += QRect(0, ry * cellH_, cols_ * cellW_,
+                clip += QRect(0, ry * cellH_, xPx(cols_),
                               cellH_);
         cachePainter.setClipRegion(clip);
     };
@@ -1700,7 +1701,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                                   fontForKind(run.fontKind));
         if (entry) {
             const QPointF origin(
-                run.x * cellW_,
+                xPx(run.x),
                 run.y * cellH_ + baseline - entry->ascent);
             for (const QGlyphRun &gr : entry->runs)
                 cachePainter.drawGlyphRun(origin, gr);
@@ -1709,7 +1710,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 curFontKind = run.fontKind;
                 cachePainter.setFont(fontForKind(curFontKind));
             }
-            cachePainter.drawText(run.x * cellW_,
+            cachePainter.drawText(xPx(run.x),
                                   run.y * cellH_ + baseline, run.text);
         }
     }
@@ -1776,8 +1777,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     if (hoverLink_.row >= 0 && ctrlHeld_) {
         painter.setPen(fg);
         int y = (hoverLink_.row + 1) * cellH_ - 2;
-        painter.drawLine(hoverLink_.startCol * cellW_, y,
-                         hoverLink_.endCol * cellW_ - 1, y);
+        painter.drawLine(xPx(hoverLink_.startCol), y,
+                         xPx(hoverLink_.endCol) - 1, y);
     }
 
     // Cursor (block/bar/underline/hollow per DECSCUSR), only when the
@@ -1791,7 +1792,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         (hasFocus() || isActiveWindow()) &&
         !(effectiveBlink && !blinkPhase_)) {
         int cx = cursor.viewport_x, cy = cursor.viewport_y;
-        QRect cellRect(cx * cellW_, cy * cellH_, cellW_, cellH_);
+        QRect cellRect = cellRectPx(cx, cy);
         QColor cursorColor = colors.cursor_has_value
                                  ? toQColor(colors.cursor)
                                  : toQColor(pal.cursor);
@@ -1807,7 +1808,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             break;
         case GHOSTTY_CURSOR_STYLE_UNDERLINE:
             painter.fillRect(
-                QRect(cellRect.x(), cellRect.bottom() - 1, cellW_, 2),
+                QRect(cellRect.x(), cellRect.bottom() - 1, cellRect.width(), 2),
                 cursorColor);
             break;
         case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW:
@@ -1839,11 +1840,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         int w = 0;
         for (uint cp : ime_.preedit.toUcs4())
             w += ghostty_unicode_codepoint_width(cp);
-        QPoint anchor = ime_.anchorRect(cols_, rows_, cellW_, cellH_,
+        QPoint anchor = ime_.anchorRect(cols_, rows_, cellWf_, cellH_,
                                         width(), height())
                             .topLeft();
         QRect rect(anchor.x(), anchor.y(),
-                   qMax(cellW_, w * cellW_), cellH_);
+                   qMax(cellW_, xPx(w)), cellH_);
         painter.fillRect(rect, selection);
         painter.setPen(fg);
         QFont underline = font_;
@@ -2031,7 +2032,7 @@ void TerminalWidget::sendFocus(bool gained) {
 // never notify while composing, so streaming output cannot
 // drag the candidate window.
 void TerminalWidget::imeNotify(const char *why) {
-    QRect r = ime_.anchorRect(cols_, rows_, cellW_, cellH_, width(),
+    QRect r = ime_.anchorRect(cols_, rows_, cellWf_, cellH_, width(),
                               height());
     ime_log::write(QStringLiteral(
                        "term %1 state=%2 anchor=(%3,%4) valid=%5 "
@@ -2137,7 +2138,7 @@ QVariant TerminalWidget::inputMethodQuery(
     case Qt::ImEnabled:
         return !ime_.suspended();
     case Qt::ImCursorRectangle:
-        return ime_.anchorRect(cols_, rows_, cellW_, cellH_,
+        return ime_.anchorRect(cols_, rows_, cellWf_, cellH_,
                                width(), height());
     case Qt::ImFont:
         return font_;
@@ -2154,7 +2155,7 @@ QVariant TerminalWidget::inputMethodQuery(
 
 // --- Mouse, selection, clipboard, paste ------------------------------
 QPoint TerminalWidget::cellAt(const QPoint &pos) const {
-    return QPoint(qBound(0, pos.x() / cellW_, cols_ - 1),
+    return QPoint(qBound(0, int(pos.x() / cellWf_), cols_ - 1),
                   qBound(0, pos.y() / cellH_, rows_ - 1));
 }
 
@@ -2917,15 +2918,15 @@ QVector<QRect> TerminalWidget::searchHighlightRects(bool *selectedOut,
             return false;
         if (int(start.y) >= rows_ || int(end.y) >= rows_) return false;
         if (start.y == end.y) {
-            *rect = QRect(int(start.x) * cellW_, int(start.y) * cellH_,
-                          (int(end.x) - int(start.x) + 1) * cellW_, cellH_);
+            *rect = cellRectPx(int(start.x), int(start.y),
+                               int(end.x) - int(start.x) + 1);
         } else {
             // Multi-row match: highlight from start to row end plus
             // full middle rows and the last row prefix, as one
             // bounding rect per row would need a list; use the
             // start-row segment (matches rarely span rows).
-            *rect = QRect(int(start.x) * cellW_, int(start.y) * cellH_,
-                          (cols_ - int(start.x)) * cellW_, cellH_);
+            *rect = cellRectPx(int(start.x), int(start.y),
+                               cols_ - int(start.x));
         }
         return true;
     };
