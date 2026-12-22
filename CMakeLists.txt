@@ -150,7 +150,6 @@ add_test(NAME settings-logic COMMAND settings-logic-test)
 add_executable(new-popup-lifetime-test tests/new_popup_lifetime_test.cpp)
 target_compile_definitions(new-popup-lifetime-test PRIVATE
     RQ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(new-popup-lifetime-test PRIVATE Qt6::Widgets)
 add_test(NAME new-popup-lifetime COMMAND new-popup-lifetime-test)
 
 # Pure-logic test for tab/split layout math (no Qt needed).

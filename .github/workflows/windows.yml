@@ -112,9 +112,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "box-drawing-test failed" }
           .\build\settings-controls-test.exe
           if ($LASTEXITCODE -ne 0) { throw "settings-controls-test failed" }
-          $proc = Start-Process .\build\new-popup-lifetime-test.exe -NoNewWindow -PassThru
-          if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "new-popup-lifetime-test timed out" }
-          if ($proc.ExitCode -ne 0) { throw "new-popup-lifetime-test failed" }
+          .\build\new-popup-lifetime-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "new-popup-lifetime-test failed" }
           .\build\cursor-blink-test.exe
           if ($LASTEXITCODE -ne 0) { throw "cursor-blink-test failed" }
           .\build\dirty-paint-test.exe
