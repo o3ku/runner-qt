@@ -14,9 +14,16 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.1)
+## Status (prototype 0.23.2)
 
 Working (pending device verification on Windows):
+- IME anchor drift fix (v0.23.2): pi hides the hardware
+  cursor and draws its own block, parking the hidden cursor
+  at the input line; the IME anchor only sampled visible
+  cursors, so it stayed at (0,0) and the candidate window
+  drifted to the top-left. Anchor now follows the parked
+  (hidden) cursor, re-samples at composition start, and
+  re-queries after a palette overlay closes.
 - Palette IME routing (v0.23.1): Ctrl+Shift+H/K/P palette
   (and the + picker) are child overlays of the main window,
   not Qt::Popup top-levels -- the popup kept the Windows

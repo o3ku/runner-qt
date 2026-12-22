@@ -823,11 +823,18 @@ void TerminalWidget::noteCursor(bool visible, bool inViewport,
     // cell; clamp so the IME anchor never leaves the widget.
     cursorCol_ = qBound(0, x, qMax(0, cols_ - 1));
     cursorRow_ = qBound(0, y, qMax(0, rows_ - 1));
-    // Last-good IME anchor only from stable samples: visible
-    // cursor, not wrap-pending (x == cols_ parks the candidate
-    // at the right edge), and not mid-composition (streaming
-    // output moves/hides the cursor under the candidate).
-    if (visible && x < cols_ && preedit_.isEmpty()) {
+    // Last-good IME anchor from stable samples: in viewport,
+    // not wrap-pending (x == cols_ parks the candidate at the
+    // right edge), and not mid-composition (streaming output
+    // moves the cursor under the candidate). Visibility must
+    // NOT gate this: pi hides the hardware cursor permanently
+    // and draws its own block, parking the (hidden) cursor at
+    // the input line -- gating on visible left imeGood at its
+    // initial (0,0), so the candidate window drifted to the
+    // top-left while the input sat at the bottom (boss report
+    // v0.23.1 screenshot).
+    (void)visible;
+    if (x < cols_ && preedit_.isEmpty()) {
         imeGoodCol_ = cursorCol_;
         imeGoodRow_ = cursorRow_;
     }
@@ -2026,6 +2033,16 @@ void TerminalWidget::setImeSuspended(bool suspended) {
         preedit_.clear();
         imeFrozenValid_ = false;
         update();
+    } else {
+        // Overlay closed: Qt/Windows may still hold the palette
+        // search box's cursor rect (top of window). Re-sample
+        // the terminal cursor and force an IME re-query so the
+        // next composition anchors here, not at the palette.
+        // (Focus restore alone is not enough: setFocus() on an
+        // already-focused terminal emits no focusInEvent.)
+        refreshCursorPosition();
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
     }
 }
 
@@ -2058,13 +2075,19 @@ bool TerminalWidget::event(QEvent *e) {
             refreshCursorPosition();
         } else if (!preedit_.isEmpty()) {
             if (!wasComposing) {
-                // Composition starts: freeze the anchor at the
-                // last stable cursor cell. Later preedit changes
-                // (user typing more pinyin) keep the same rect;
-                // streaming output never moves it.
+                // Composition starts: re-sample first (paint/feed
+                // sampling may be stale, e.g. right after an
+                // overlay closed or a tab switch), then freeze
+                // at the current cursor cell -- hidden or not,
+                // pi parks it at the input line. Later preedit
+                // changes keep the same rect; streaming output
+                // never moves it.
+                refreshCursorPosition();
+                int col = cursorInViewport_ ? cursorCol_ : imeGoodCol_;
+                int row = cursorInViewport_ ? cursorRow_ : imeGoodRow_;
                 imeFrozenRect_ = imecursor::cursorRect(
-                    imeGoodCol_, imeGoodRow_, cols_, rows_, cellW_,
-                    cellH_, width(), height());
+                    col, row, cols_, rows_, cellW_, cellH_, width(),
+                    height());
                 imeFrozenValid_ = true;
             }
         } else {
@@ -2085,7 +2108,7 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     switch (query) {
     case Qt::ImEnabled:
         return !imeSuspended_;
-    case Qt::ImCursorRectangle:
+    case Qt::ImCursorRectangle: {
         if (!preedit_.isEmpty() && imeFrozenValid_) {
             // Frozen for the whole composition; only clamped
             // into the widget if it shrank meanwhile.
@@ -2096,9 +2119,14 @@ QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
                              qMax(0, height() - r.height())));
             return r;
         }
-        return imecursor::cursorRect(imeGoodCol_, imeGoodRow_, cols_,
-                                     rows_, cellW_, cellH_, width(),
-                                     height());
+        // Prefer the latest sampled cursor (hidden included:
+        // pi parks it at the input); imeGood is the fallback
+        // when the cursor is scrolled out of the viewport.
+        int col = cursorInViewport_ ? cursorCol_ : imeGoodCol_;
+        int row = cursorInViewport_ ? cursorRow_ : imeGoodRow_;
+        return imecursor::cursorRect(col, row, cols_, rows_, cellW_,
+                                     cellH_, width(), height());
+    }
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:

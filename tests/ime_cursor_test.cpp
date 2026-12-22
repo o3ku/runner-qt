@@ -216,6 +216,48 @@ int main(int argc, char **argv) {
         CHECK(sent == QStringLiteral("好").toUtf8());
     }
 
+    // Hidden-cursor drift (boss report v0.23.1 screenshot):
+    // pi hides the hardware cursor permanently and draws its
+    // own block, parking the hidden cursor at the input line
+    // (bottom). The anchor must follow that parked position,
+    // not stay at the initial (0,0) top-left. Also after a
+    // palette suspend/restore cycle.
+    {
+        struct TestTerm3 : TerminalWidget {
+            using TerminalWidget::inputMethodQuery;
+        } t3;
+        t3.resize(720, 432);
+        t3.show();
+        t3.setFocus();
+        QApplication::processEvents();
+        // pi-like: cursor hidden from the start, input at
+        // bottom row (row 21 of 24), col 2.
+        t3.feed("\x1b[?25l\x1b[22;3H");
+        QApplication::processEvents();
+        t3.repaint();
+        QRect r3 = t3.inputMethodQuery(Qt::ImCursorRectangle).toRect();
+        CHECK(r3.x() == 2 * t3.cellWidthPx());
+        CHECK(r3.y() == 21 * t3.cellHeightPx());
+        // Composition freezes at the bottom input, not (0,0).
+        QInputMethodEvent pre(
+            QStringLiteral("shi"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t3, &pre);
+        CHECK(t3.inputMethodQuery(Qt::ImCursorRectangle).toRect() == r3);
+        QInputMethodEvent commit3;
+        commit3.setCommitString(QStringLiteral("是"));
+        QApplication::sendEvent(&t3, &commit3);
+        // Palette cycle: suspend, move hidden cursor, restore;
+        // anchor re-samples instead of keeping a stale rect.
+        t3.setImeSuspended(true);
+        t3.feed("\x1b[?25l\x1b[23;5H");
+        QApplication::processEvents();
+        t3.setImeSuspended(false);
+        r3 = t3.inputMethodQuery(Qt::ImCursorRectangle).toRect();
+        CHECK(r3.x() == 4 * t3.cellWidthPx());
+        CHECK(r3.y() == 22 * t3.cellHeightPx());
+    }
+
     if (!failures)
         std::printf("ime_cursor_test: all checks passed\n");
     return failures ? 1 : 0;
