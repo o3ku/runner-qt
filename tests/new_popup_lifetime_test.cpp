@@ -57,9 +57,12 @@ int main(int argc, char **argv) {
                 created = true;
             });
         });
-        QTimer::singleShot(0, &menu, [cmd] { cmd->trigger(); });
-        QTimer::singleShot(50, &menu, &QMenu::close);
-        menu.exec(QPoint(0, 0));
+        // popup(), not exec(): exec() can block indefinitely
+        // under Windows offscreen; the lifetime pattern under
+        // test does not need the modal loop.
+        menu.popup(QPoint(0, 0));
+        cmd->trigger();
+        menu.close();
     } // menu destroyed normally, no double-free
     for (int i = 0; i < 20 && !created; ++i)
         QApplication::processEvents(QEventLoop::AllEvents, 10);
