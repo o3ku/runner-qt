@@ -22,8 +22,9 @@ Working (pending device verification on Windows):
   name first with the node name as small suffix. Truncation:
   icon/close keep fixed slots (close faint on inactive tabs),
   node elides first and hides below 150px, title elides last;
-  tooltip carries full title/type/node/status. Pin marker
-  sits before the icon, colour label stays a left 3px strip,
+  tooltip carries full title/type/node/status. Pin is an
+  amber triangle in the top-left corner (overlay, no layout
+  space), colour label stays a left 3px strip,
   unread = orange icon + bold, active = highlight + bold.
 - Switcher order (v0.23.4): Ctrl+Shift+K, the palette Chats
   submenu and the palette root session list put already-open

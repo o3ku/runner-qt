@@ -274,7 +274,7 @@ private:
         QFontMetrics fm(f);
         QFont smallFont = font();
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-        int content = 28 + (info.pinned ? 13 : 0) +
+        int content = 28 +
                       fm.horizontalAdvance(info.title) +
                       (info.node.isEmpty()
                            ? 0
@@ -355,13 +355,15 @@ private:
         const qreal cy = r.top() + r.height() / 2.0;
         int iconX = r.left() + 9;
         if (info.pinned) {
-            // Pin marker before the type icon (13px slot): flat
-            // square head + stem, amber like the brand mark.
+            // Pin marker: amber triangle in the tab's top-left
+            // corner, overlay only -- occupies no layout space,
+            // so pinning never shifts icon/title (boss
+            // refinement of design A).
+            p.setRenderHint(QPainter::Antialiasing, true);
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(0xd9, 0x77, 0x06));
-            p.drawRect(QRectF(iconX, cy - 5, 8, 6));
-            p.drawRect(QRectF(iconX + 3, cy + 1, 2, 5));
-            iconX += 13;
+            const qreal tx = r.left(), ty = r.top() + kTitleBarHighlightInset;
+            p.drawPolygon(QPolygonF{{tx, ty}, {tx + 10, ty}, {tx, ty + 10}});
         }
         // Type icon in the status colour (design A, replaces the
         // separate status dot): agent = four-point sparkle,
