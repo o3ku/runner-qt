@@ -10,7 +10,7 @@
 #include <QWidget>
 #include <optional>
 
-#include "ime_cursor_logic.h"
+#include "ime_state.h"
 #include "inline_image.h"
 #include "path_detect.h"
 #include "session_actions_logic.h"
@@ -147,7 +147,9 @@ public:
     // landed in the terminal underneath (Qt::Popup top-level
     // kept the IME context on the main window).
     void setImeSuspended(bool suspended);
-    bool imeSuspended() const { return imeSuspended_; }
+    bool imeSuspended() const { return ime_.suspended(); }
+    // IME state machine snapshot (diagnostics/tests).
+    imestate::State imeState() const { return ime_.state; }
     int cellWidthPx() const { return cellW_; }
     int cellHeightPx() const { return cellH_; }
     bool autoCopy() const { return autoCopy_; }
@@ -215,8 +217,9 @@ private:
     // Effective palette; valid=false means built-in fallback.
     session_actions_logic::Palette palette_;
     QString preceding_;
-    QString preedit_;
-    bool imeSuspended_ = false;
+    // The one IME state machine (ime_state.h): composition,
+    // overlay suspension and the candidate anchor cell.
+    imestate::ImeState ime_;
     bool autoCopy_ = false;
     Settings settings_;
     int effectiveScrollbackLines_ = 10000; // see setScrollbackBudget
@@ -262,20 +265,10 @@ private:
     };
     QVector<InlinePlacement> inlineImages_;
 
-    // Cursor cell (viewport coords) from the last render snapshot,
-    // for the IME candidate rectangle. -1 when not in the viewport.
+    // Cursor cell (viewport coords) from the last render
+    // snapshot, for painting; the IME anchor lives in ime_.
     int cursorCol_ = 0, cursorRow_ = 0;
     bool cursorInViewport_ = true;
-    // IME anchor freeze (boss report: candidate window flashes
-    // between cursor and window right edge while pi streams
-    // output during composition). imeGood* is the last stable
-    // cursor cell (visible, in viewport, not wrap-pending,
-    // not composing); when composition starts the anchor rect
-    // freezes there and feed/paint cursor movement neither
-    // moves it nor notifies the IME until commit/cancel.
-    int imeGoodCol_ = 0, imeGoodRow_ = 0;
-    QRect imeFrozenRect_;
-    bool imeFrozenValid_ = false;
 
     // Mouse interaction state.
     bool selecting_ = false;     // local selection drag in progress
@@ -361,8 +354,9 @@ private:
 
     // Selection / clipboard / paste.
     void refreshCursorPosition(); // render-state cursor -> cursorCol_/Row_
-    // Record one render-state cursor sample: live cell always,
-    // IME last-good only for stable non-composing samples.
+    // Record one render-state cursor sample into the IME
+    // state machine (anchor rules live there).
+    void imeNotify(const char *why); // log + IME re-query
     void noteCursor(bool visible, bool inViewport, int x, int y);
     void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);

@@ -112,6 +112,7 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "lazy_attach_logic.h"
 #include "scrollback_budget.h"
 #include "perf_log.h"
+#include "ime_log.h"
 #include "overview_diff.h"
 #include "single_instance.h"
 #include "settings_logic.h"
@@ -3944,6 +3945,9 @@ private:
     // target; a composition must never commit into the
     // session underneath (boss report v0.23.0).
     void setTerminalImeSuspended(bool suspended) {
+        ime_log::write(suspended
+                           ? QStringLiteral("overlay open: suspend terminals")
+                           : QStringLiteral("overlay close: resume terminals"));
         for (auto *tab : tabPages_)
             for (auto *pane : tab->panes)
                 pane->term->setImeSuspended(suspended);

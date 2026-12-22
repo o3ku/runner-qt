@@ -1,5 +1,6 @@
 // Terminal widget backed by libghostty-vt 1.0.2 (see terminal.h).
 #include "terminal.h"
+#include "ime_log.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -541,8 +542,8 @@ void TerminalWidget::resetTerminal() {
     inlineImages_.clear();
     kittyCache_.clear();
     preceding_.clear();
-    preedit_.clear();
-    imeFrozenValid_ = false;
+    ime_.reset();
+    imeNotify("reset");
     hoverLink_ = LinkSpan();
     invalidateFrameCache();
     paintDirty_ = true; // hidden pane: showEvent repaints
@@ -622,8 +623,8 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     inlineImages_.clear();
     kittyCache_.clear();
     preceding_.clear();
-    preedit_.clear();
-    imeFrozenValid_ = false;
+    ime_.reset();
+    imeNotify("reset");
     hoverLink_ = LinkSpan();
     // Local sessions attach via GhosttyBinary restore, often
     // while the tab is still hidden: update() alone is dropped
@@ -699,7 +700,12 @@ void TerminalWidget::syncGridToWidget(bool immediate) {
     }
 }
 
-void TerminalWidget::resizeEvent(QResizeEvent *) { syncGridToWidget(); }
+void TerminalWidget::resizeEvent(QResizeEvent *) {
+    syncGridToWidget();
+    // Anchor is a cell; only the derived rect changes.
+    if (!ime_.composing() && !ime_.suspended())
+        imeNotify("resize");
+}
 
 void TerminalWidget::setTerminalFont(const QFont &font) {
     glyphcache::shared().noteFont(font);
@@ -761,7 +767,7 @@ void TerminalWidget::feed(const QByteArray &data, bool countPerf) {
     if (perf) ++perf_.updateRequests;
     scheduleFeedUpdate();
     if (perf) perf_.feedNs += perfTimer.nsecsElapsed();
-    if (hasFocus() && preedit_.isEmpty()) {
+    if (hasFocus() && !ime_.composing() && !ime_.suspended()) {
         // Refresh before notifying IME: paint is coalesced, so
         // querying now would otherwise return the pre-feed cursor
         // (remote TUI redraws hide/move it between chunks).
@@ -823,21 +829,12 @@ void TerminalWidget::noteCursor(bool visible, bool inViewport,
     // cell; clamp so the IME anchor never leaves the widget.
     cursorCol_ = qBound(0, x, qMax(0, cols_ - 1));
     cursorRow_ = qBound(0, y, qMax(0, rows_ - 1));
-    // Last-good IME anchor from stable samples: in viewport,
-    // not wrap-pending (x == cols_ parks the candidate at the
-    // right edge), and not mid-composition (streaming output
-    // moves the cursor under the candidate). Visibility must
-    // NOT gate this: pi hides the hardware cursor permanently
-    // and draws its own block, parking the (hidden) cursor at
-    // the input line -- gating on visible left imeGood at its
-    // initial (0,0), so the candidate window drifted to the
-    // top-left while the input sat at the bottom (boss report
-    // v0.23.1 screenshot).
+    // Feed the sample to the IME state machine: visibility is
+    // irrelevant (pi parks its hidden cursor at the input
+    // line); wrap-pending and mid-composition samples never
+    // move the anchor (rules in ime_state.h).
     (void)visible;
-    if (x < cols_ && preedit_.isEmpty()) {
-        imeGoodCol_ = cursorCol_;
-        imeGoodRow_ = cursorRow_;
-    }
+    ime_.cursorSample(cursorCol_, cursorRow_, true, x >= cols_);
 }
 
 void TerminalWidget::refreshCursorPosition() {
@@ -875,6 +872,10 @@ void TerminalWidget::showEvent(QShowEvent *event) {
     // paint (same cost as pre-v0.18.0 tab switches).
     paintDirty_ = false;
     invalidateFrameCache();
+    // Tab switch: re-sample + re-query so the next composition
+    // anchors in THIS pane, not the previously shown one.
+    refreshCursorPosition();
+    if (!ime_.suspended()) imeNotify("show");
     update();
 }
 
@@ -922,6 +923,7 @@ void TerminalWidget::scrollToBottom() {
     GhosttyTerminalScrollViewport v{};
     v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
     ghostty_terminal_scroll_viewport(term_, v);
+    refreshCursorPosition();
 }
 
 
@@ -1833,14 +1835,13 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         painter.fillRect(rect(), QColor(0x57, 0x52, 0x79, 36));
     // IME preedit overlay at the frozen anchor (streaming
     // output must not drag it around with the cursor).
-    if (!preedit_.isEmpty() &&
-        (imeFrozenValid_ || cursorInViewport_)) {
+    if (ime_.composing() && !ime_.preedit.isEmpty()) {
         int w = 0;
-        for (uint cp : preedit_.toUcs4())
+        for (uint cp : ime_.preedit.toUcs4())
             w += ghostty_unicode_codepoint_width(cp);
-        QPoint anchor = imeFrozenValid_
-            ? imeFrozenRect_.topLeft()
-            : QPoint(cursorCol_ * cellW_, cursorRow_ * cellH_);
+        QPoint anchor = ime_.anchorRect(cols_, rows_, cellW_, cellH_,
+                                        width(), height())
+                            .topLeft();
         QRect rect(anchor.x(), anchor.y(),
                    qMax(cellW_, w * cellW_), cellH_);
         painter.fillRect(rect, selection);
@@ -1848,7 +1849,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QFont underline = font_;
         underline.setUnderline(true);
         painter.setFont(underline);
-        painter.drawText(rect.x(), rect.y() + baseline, preedit_);
+        painter.drawText(rect.x(), rect.y() + baseline, ime_.preedit);
     }
 }
 
@@ -2023,26 +2024,50 @@ void TerminalWidget::sendFocus(bool gained) {
             QByteArray(reinterpret_cast<const char *>(buf), int(written)));
 }
 
+// --- IME: one state machine (ime_state.h) ----------------------
+// Every IME transition goes through ime_ and imeNotify(): log
+// the transition (ime.log, capped) and force Qt to re-query
+// ImCursorRectangle. Feed/paint only sample the cursor; they
+// never notify while composing, so streaming output cannot
+// drag the candidate window.
+void TerminalWidget::imeNotify(const char *why) {
+    QRect r = ime_.anchorRect(cols_, rows_, cellW_, cellH_, width(),
+                              height());
+    ime_log::write(QStringLiteral(
+                       "term %1 state=%2 anchor=(%3,%4) valid=%5 "
+                       "rect=(%6,%7,%8x%9) focus=%10 visible=%11")
+                       .arg(QLatin1String(why),
+                            QLatin1String(
+                                imestate::stateName(ime_.state)))
+                       .arg(ime_.anchorCol)
+                       .arg(ime_.anchorRow)
+                       .arg(ime_.anchorValid)
+                       .arg(r.x()).arg(r.y()).arg(r.width())
+                       .arg(r.height())
+                       .arg(hasFocus())
+                       .arg(isVisible()));
+    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+}
+
 void TerminalWidget::setImeSuspended(bool suspended) {
-    if (imeSuspended_ == suspended) return;
-    imeSuspended_ = suspended;
+    if (ime_.suspended() == suspended) return;
     setAttribute(Qt::WA_InputMethodEnabled, !suspended);
     if (suspended) {
-        // Drop any live composition: it belongs to the overlay
-        // now, and a late commit must not reach the session.
-        preedit_.clear();
-        imeFrozenValid_ = false;
+        // Overlay owns text input: drop any live composition,
+        // late commits are swallowed by the state machine.
+        ime_.suspend();
+        QGuiApplication::inputMethod()->reset();
+        imeNotify("suspend");
         update();
     } else {
         // Overlay closed: Qt/Windows may still hold the palette
-        // search box's cursor rect (top of window). Re-sample
-        // the terminal cursor and force an IME re-query so the
-        // next composition anchors here, not at the palette.
-        // (Focus restore alone is not enough: setFocus() on an
-        // already-focused terminal emits no focusInEvent.)
+        // search box's rect (top of window). Re-sample and
+        // re-query; focus restore alone is not enough
+        // (setFocus on an already-focused terminal emits no
+        // focusInEvent).
         refreshCursorPosition();
-        QGuiApplication::inputMethod()->update(
-            Qt::ImCursorRectangle);
+        ime_.resume();
+        imeNotify("resume");
     }
 }
 
@@ -2051,82 +2076,69 @@ void TerminalWidget::focusInEvent(QFocusEvent *event) {
     blinkPhase_ = true;
     sendFocus(true);
     refreshCursorPosition();
-    QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+    imeNotify("focus-in");
     update();
 }
 
 void TerminalWidget::focusOutEvent(QFocusEvent *event) {
     QWidget::focusOutEvent(event);
     sendFocus(false);
+    ime_log::write(QStringLiteral("term focus-out state=%1")
+                       .arg(QLatin1String(
+                           imestate::stateName(ime_.state))));
     update();
 }
 
 bool TerminalWidget::event(QEvent *e) {
     if (e->type() == QEvent::InputMethod) {
-        if (imeSuspended_) return true; // overlay owns IME now
         auto *ime = static_cast<QInputMethodEvent *>(e);
-        bool wasComposing = !preedit_.isEmpty();
-        preedit_ = ime->preeditString();
+        if (ime_.suspended()) {
+            ime_log::write(QStringLiteral(
+                "term swallow-suspended preeditLen=%1 commitLen=%2")
+                               .arg(ime->preeditString().size())
+                               .arg(ime->commitString().size()));
+            return true; // overlay owns IME now
+        }
         if (!ime->commitString().isEmpty()) {
-            preedit_.clear();
-            imeFrozenValid_ = false; // unfreeze on commit
+            ime_.compositionEnd();
             scrollToBottom();
             emit inputBytes(ime->commitString().toUtf8());
             refreshCursorPosition();
-        } else if (!preedit_.isEmpty()) {
-            if (!wasComposing) {
-                // Composition starts: re-sample first (paint/feed
-                // sampling may be stale, e.g. right after an
-                // overlay closed or a tab switch), then freeze
-                // at the current cursor cell -- hidden or not,
-                // pi parks it at the input line. Later preedit
-                // changes keep the same rect; streaming output
-                // never moves it.
+            imeNotify("commit");
+        } else if (!ime->preeditString().isEmpty()) {
+            if (!ime_.composing()) {
+                // Re-sample before freezing: paint/feed sampling
+                // may be stale after tab switch / overlay close.
                 refreshCursorPosition();
-                int col = cursorInViewport_ ? cursorCol_ : imeGoodCol_;
-                int row = cursorInViewport_ ? cursorRow_ : imeGoodRow_;
-                imeFrozenRect_ = imecursor::cursorRect(
-                    col, row, cols_, rows_, cellW_, cellH_, width(),
-                    height());
-                imeFrozenValid_ = true;
+                ime_.compositionStart(ime->preeditString());
+                imeNotify("compose-start");
+            } else {
+                ime_.compositionUpdate(ime->preeditString());
             }
         } else {
-            // Composition cancelled/ended without commit.
-            imeFrozenValid_ = false;
+            ime_.compositionEnd();
             refreshCursorPosition();
+            imeNotify("compose-cancel");
         }
         update();
-        QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
         return true;
     }
     return QWidget::event(e);
 }
 
-// The IME candidate window anchors to ImCursorRectangle; without
-// this Qt reports the widget origin and candidates land top-left.
-QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
+// The IME candidate window anchors to ImCursorRectangle; the
+// rect is derived from the anchor CELL + current geometry, so
+// resize/font/DPI changes need no state fixup.
+QVariant TerminalWidget::inputMethodQuery(
+    Qt::InputMethodQuery query) const {
     switch (query) {
     case Qt::ImEnabled:
-        return !imeSuspended_;
-    case Qt::ImCursorRectangle: {
-        if (!preedit_.isEmpty() && imeFrozenValid_) {
-            // Frozen for the whole composition; only clamped
-            // into the widget if it shrank meanwhile.
-            QRect r = imeFrozenRect_;
-            r.moveLeft(qBound(0, r.x(),
-                              qMax(0, width() - r.width())));
-            r.moveTop(qBound(0, r.y(),
-                             qMax(0, height() - r.height())));
-            return r;
-        }
-        // Prefer the latest sampled cursor (hidden included:
-        // pi parks it at the input); imeGood is the fallback
-        // when the cursor is scrolled out of the viewport.
-        int col = cursorInViewport_ ? cursorCol_ : imeGoodCol_;
-        int row = cursorInViewport_ ? cursorRow_ : imeGoodRow_;
-        return imecursor::cursorRect(col, row, cols_, rows_, cellW_,
-                                     cellH_, width(), height());
-    }
+        return !ime_.suspended();
+    case Qt::ImCursorRectangle:
+        return ime_.anchorRect(cols_, rows_, cellW_, cellH_,
+                               width(), height());
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:

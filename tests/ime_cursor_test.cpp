@@ -10,7 +10,7 @@
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <cstdio>
-#include "ime_cursor_logic.h"
+#include "ime_state.h"
 #include "terminal.h"
 
 static int failures = 0;
@@ -23,19 +23,36 @@ static int failures = 0;
     } while (0)
 
 int main(int argc, char **argv) {
-    using imecursor::cursorRect;
-    // Normal cell.
-    CHECK(cursorRect(5, 2, 80, 24, 9, 18, 720, 432) == QRect(45, 36, 9, 18));
-    // Wrap-pending: col == cols clamps to last cell, not right edge.
-    QRect r = cursorRect(80, 0, 80, 24, 9, 18, 720, 432);
-    CHECK(r.x() + r.width() <= 720);
-    CHECK(r.x() == 79 * 9);
-    // Stale position after pane shrink.
-    r = cursorRect(120, 40, 40, 10, 9, 18, 360, 180);
-    CHECK(r.x() + r.width() <= 360 && r.y() + r.height() <= 180);
-    // Negative / degenerate inputs stay valid.
-    r = cursorRect(-3, -1, 0, 0, 0, 0, 100, 100);
-    CHECK(r.x() >= 0 && r.y() >= 0 && r.width() >= 1 && r.height() >= 1);
+    // State machine unit checks (ime_state.h).
+    QRect r;
+    {
+        imestate::ImeState st;
+        CHECK(st.state == imestate::State::Idle);
+        CHECK(st.cursorSample(5, 2, true, false));
+        CHECK(st.anchorRect(80, 24, 9, 18, 720, 432) ==
+              QRect(45, 36, 9, 18));
+        // Wrap-pending / out-of-viewport samples never move it.
+        CHECK(!st.cursorSample(80, 0, true, true));
+        CHECK(!st.cursorSample(0, 0, false, false));
+        CHECK(st.anchorCol == 5 && st.anchorRow == 2);
+        // Composition freezes; samples only update latest.
+        CHECK(st.compositionStart(QStringLiteral("ni")));
+        CHECK(!st.cursorSample(10, 10, true, false));
+        CHECK(st.anchorCol == 5 && st.latestCol == 10);
+        CHECK(st.compositionEnd());
+        CHECK(st.anchorCol == 10 && st.anchorRow == 10);
+        // Suspend swallows composition; resume snaps to latest.
+        st.suspend();
+        CHECK(!st.compositionStart(QStringLiteral("x")));
+        st.cursorSample(3, 20, true, false);
+        st.resume();
+        CHECK(st.state == imestate::State::Idle);
+        CHECK(st.anchorCol == 3 && st.anchorRow == 20);
+        // Anchor cell survives geometry change (derived rect).
+        r = st.anchorRect(40, 10, 9, 18, 360, 180);
+        CHECK(r.x() + r.width() <= 360 &&
+              r.y() + r.height() <= 180);
+    }
 
     QApplication app(argc, argv);
     struct TestTerm : TerminalWidget {
@@ -256,6 +273,50 @@ int main(int argc, char **argv) {
         r3 = t3.inputMethodQuery(Qt::ImCursorRectangle).toRect();
         CHECK(r3.x() == 4 * t3.cellWidthPx());
         CHECK(r3.y() == 22 * t3.cellHeightPx());
+    }
+
+    // Resize + tab switch (show/hide) during/after composition:
+    // anchor cell derives the rect from current geometry.
+    {
+        struct TestTerm4 : TerminalWidget {
+            using TerminalWidget::inputMethodQuery;
+        } t4;
+        t4.resize(720, 432);
+        t4.show();
+        t4.setFocus();
+        QApplication::processEvents();
+        t4.feed("\x1b[?25l\x1b[20;10H"); // hidden, row19 col9
+        QApplication::processEvents();
+        t4.repaint();
+        QInputMethodEvent pre4(
+            QStringLiteral("zhong"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t4, &pre4);
+        QRect before = t4.inputMethodQuery(Qt::ImCursorRectangle)
+                           .toRect();
+        CHECK(before.x() == 9 * t4.cellWidthPx());
+        CHECK(before.y() == 19 * t4.cellHeightPx());
+        // Shrink widget mid-composition: rect stays in bounds,
+        // anchor cell unchanged.
+        t4.resize(360, 216);
+        QApplication::processEvents();
+        QRect shrunk = t4.inputMethodQuery(Qt::ImCursorRectangle)
+                           .toRect();
+        CHECK(shrunk.x() + shrunk.width() <= 360);
+        CHECK(shrunk.y() + shrunk.height() <= 216);
+        QInputMethodEvent commit4;
+        commit4.setCommitString(QStringLiteral("中"));
+        QApplication::sendEvent(&t4, &commit4);
+        // Tab switch away and back: show re-samples the cursor.
+        t4.hide();
+        t4.feed("\x1b[?25l\x1b[5;5H");
+        t4.show();
+        QApplication::processEvents();
+        QRect back = t4.inputMethodQuery(Qt::ImCursorRectangle)
+                         .toRect();
+        CHECK(back.x() == 4 * t4.cellWidthPx());
+        CHECK(back.y() == 4 * t4.cellHeightPx());
+        CHECK(t4.imeState() == imestate::State::Idle);
     }
 
     if (!failures)
