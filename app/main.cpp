@@ -1077,7 +1077,8 @@ public:
                     pane->snapshotSeen = true;
                     pane->clearPlaceholder();
                     resendViewport(pane);
-                    if (pane == focusedPane() && isVisible() && isActiveWindow())
+                    if (pane == focusedPane() && isVisible() &&
+                        isActiveWindow() && !overlay_ && !picker_)
                         pane->term->setFocus();
                     maybeSendPendingShellCommand(pane);
                     return;
@@ -1093,7 +1094,8 @@ public:
                 resendViewport(pane);
                 // Only the focused pane grabs keyboard focus; a
                 // background tab attaching must not steal typing.
-                if (pane == focusedPane() && isVisible() && isActiveWindow())
+                if (pane == focusedPane() && isVisible() &&
+                        isActiveWindow() && !overlay_ && !picker_)
                     pane->term->setFocus();
                 maybeSendPendingShellCommand(pane);
             }
@@ -1280,8 +1282,39 @@ protected:
         if (toast_ && toast_->isVisible())
             toast_->move((width() - toast_->width()) / 2,
                          height() - toast_->height() - 16);
+        if (overlay_)
+            overlay_->move((width() - overlay_->width()) / 2, 56);
+        if (picker_)
+            picker_->move(qMax(0, width() - picker_->width() - 8),
+                          38);
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
+        // Palette/picker are child overlays (not Qt::Popup
+        // top-levels -- see showOverlay), so click-outside is
+        // handled here: a press outside the overlay closes it
+        // and is consumed, like a popup. Presses inside a
+        // context menu / modal opened from the overlay are
+        // exempt (their actions still need the overlay state).
+        if (event->type() == QEvent::MouseButtonPress &&
+            (overlay_ || picker_) &&
+            !QApplication::activeModalWidget()) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            QWidget *popup = QApplication::activePopupWidget();
+            bool inPopup = false;
+            for (QObject *o = watched; o; o = o->parent())
+                if (popup && o == popup) inPopup = true;
+            if (!inPopup) {
+                QFrame *frame = overlay_ ? overlay_ : picker_;
+                QPoint global = mouse->globalPosition().toPoint();
+                if (!QRect(frame->mapToGlobal(QPoint(0, 0)),
+                           frame->size())
+                         .contains(global)) {
+                    if (overlay_) closeOverlay(false);
+                    else closePicker(false);
+                    return true;
+                }
+            }
+        }
         // Reserved shortcuts, intercepted at application level
         // before the focus widget (terminal included) sees them.
         // The overlay input keeps its own keys (navigation/Esc);
@@ -3847,6 +3880,18 @@ private:
         titleTabBar_->setTabs(infos);
     }
 
+    // Suspend/restore terminal IME while palette/picker owns
+    // text input. The overlay search box is the only IME
+    // target; a composition must never commit into the
+    // session underneath (boss report v0.23.0).
+    void setTerminalImeSuspended(bool suspended) {
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                pane->term->setImeSuspended(suspended);
+        if (suspended)
+            QGuiApplication::inputMethod()->reset();
+    }
+
     // ---- + session picker ----
     // Right-aligned popover under the fixed titlebar +: search,
     // nodes grouped 本机 -> online paired -> online unpaired ->
@@ -3859,8 +3904,11 @@ private:
             return;
         }
         if (overlay_) closeOverlay(false);
-        auto *frame = new QFrame(this, Qt::Popup |
-                                           Qt::FramelessWindowHint);
+        // Child overlay, not Qt::Popup: a popup top-level kept
+        // the Windows IME context on the main window, so
+        // composition/commit went to the terminal underneath
+        // while the search box had keyboard focus.
+        auto *frame = new QFrame(this);
         picker_ = frame;
         frame->setObjectName("pickerPopup");
         frame->setAttribute(Qt::WA_DeleteOnClose);
@@ -3870,6 +3918,8 @@ private:
         layout->setSpacing(0);
         pickerEdit_ = new QLineEdit(frame);
         pickerEdit_->setObjectName("pickerEdit");
+        pickerEdit_->setAttribute(Qt::WA_InputMethodEnabled,
+                                  true);
         pickerEdit_->setPlaceholderText("搜索会话…");
         pickerEdit_->setClearButtonEnabled(true);
         layout->addWidget(pickerEdit_);
@@ -3958,16 +4008,22 @@ private:
         int width = qBound(340, 430, qMax(340, this->width() - 24));
         frame->resize(width, pickerHeight());
         QPoint anchor = plusButton_
-            ? plusButton_->mapToGlobal(
-                  QPoint(plusButton_->width(), plusButton_->height()))
-            : mapToGlobal(QPoint(this->width(), 38));
+            ? plusButton_->mapTo(
+                  this, QPoint(plusButton_->width(),
+                               plusButton_->height()))
+            : QPoint(this->width(), 38);
         int x = qMax(0, anchor.x() - width);
         frame->move(x, anchor.y());
+        setTerminalImeSuspended(true);
         frame->show();
-        pickerEdit_->setFocus();
+        frame->raise();
+        pickerEdit_->setFocus(Qt::OtherFocusReason);
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
     }
     void closePicker(bool restoreFocus) {
         if (!picker_) return;
+        if (!overlay_) setTerminalImeSuspended(false);
         QFrame *frame = picker_;
         picker_ = nullptr;
         pickerEdit_ = nullptr;
@@ -4721,7 +4777,7 @@ private:
     }
     // Frameless square popup under the titlebar, keyboard-first:
     // type to fuzzy-filter, arrows/Ctrl+N/P move, Enter runs,
-    // Esc closes, click-outside closes (Qt::Popup).
+    // Esc closes, click-outside closes (event filter).
     void showOverlay(const QString &kind) {
         if (picker_) closePicker(false);
         QWidget *returnFocus = overlay_ ? overlayReturnFocus_
@@ -4731,8 +4787,8 @@ private:
         overlayReturnFocus_ = returnFocus;
         overlayComposing_ = false;
         overlayItems_.clear(); // populated after show (instant)
-        auto *frame = new QFrame(this, Qt::Popup |
-                                           Qt::FramelessWindowHint);
+        // Child overlay, not Qt::Popup (IME context, above).
+        auto *frame = new QFrame(this);
         overlay_ = frame;
         frame->setObjectName("paletteOverlay");
         frame->setAttribute(Qt::WA_DeleteOnClose);
@@ -4742,6 +4798,8 @@ private:
         layout->setSpacing(0);
         overlayEdit_ = new QLineEdit(frame);
         overlayEdit_->setObjectName("paletteEdit");
+        overlayEdit_->setAttribute(Qt::WA_InputMethodEnabled,
+                                   true);
         overlayEdit_->setPlaceholderText(
             kind == "host"        ? "切换电脑（输入过滤）…"
             : kind == "session"   ? "切换会话（输入过滤）…"
@@ -4802,10 +4860,13 @@ private:
         int width = qBound(360, kind == "host" ? 520 : 640,
                            qMax(360, this->width() - 48));
         frame->resize(width, overlayHeight());
-        frame->move(mapToGlobal(
-            QPoint((this->width() - width) / 2, 56)));
+        frame->move((this->width() - width) / 2, 56);
+        setTerminalImeSuspended(true);
         frame->show();
-        overlayEdit_->setFocus();
+        frame->raise();
+        overlayEdit_->setFocus(Qt::OtherFocusReason);
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
         // Show first, build items next event-loop turn: building
         // used to block the popup (agent discovery + icons).
         QTimer::singleShot(0, this, [this, kind, frame] {
@@ -4985,6 +5046,7 @@ private:
     }
     void closeOverlay(bool restoreFocus) {
         if (!overlay_) return;
+        if (!picker_) setTerminalImeSuspended(false);
         QFrame *frame = overlay_;
         QWidget *returnFocus = overlayReturnFocus_;
         // Clear first so the destroyed handler does not treat

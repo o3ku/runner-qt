@@ -2016,6 +2016,19 @@ void TerminalWidget::sendFocus(bool gained) {
             QByteArray(reinterpret_cast<const char *>(buf), int(written)));
 }
 
+void TerminalWidget::setImeSuspended(bool suspended) {
+    if (imeSuspended_ == suspended) return;
+    imeSuspended_ = suspended;
+    setAttribute(Qt::WA_InputMethodEnabled, !suspended);
+    if (suspended) {
+        // Drop any live composition: it belongs to the overlay
+        // now, and a late commit must not reach the session.
+        preedit_.clear();
+        imeFrozenValid_ = false;
+        update();
+    }
+}
+
 void TerminalWidget::focusInEvent(QFocusEvent *event) {
     QWidget::focusInEvent(event);
     blinkPhase_ = true;
@@ -2033,6 +2046,7 @@ void TerminalWidget::focusOutEvent(QFocusEvent *event) {
 
 bool TerminalWidget::event(QEvent *e) {
     if (e->type() == QEvent::InputMethod) {
+        if (imeSuspended_) return true; // overlay owns IME now
         auto *ime = static_cast<QInputMethodEvent *>(e);
         bool wasComposing = !preedit_.isEmpty();
         preedit_ = ime->preeditString();
@@ -2070,7 +2084,7 @@ bool TerminalWidget::event(QEvent *e) {
 QVariant TerminalWidget::inputMethodQuery(Qt::InputMethodQuery query) const {
     switch (query) {
     case Qt::ImEnabled:
-        return true;
+        return !imeSuspended_;
     case Qt::ImCursorRectangle:
         if (!preedit_.isEmpty() && imeFrozenValid_) {
             // Frozen for the whole composition; only clamped

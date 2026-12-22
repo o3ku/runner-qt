@@ -14,9 +14,17 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
-## Status (prototype 0.23.0)
+## Status (prototype 0.23.1)
 
 Working (pending device verification on Windows):
+- Palette IME routing (v0.23.1): Ctrl+Shift+H/K/P palette
+  (and the + picker) are child overlays of the main window,
+  not Qt::Popup top-levels -- the popup kept the Windows
+  IME context on the main window, so composition/commit
+  landed in the terminal underneath while the search box
+  had keyboard focus. Terminal IME is suspended while an
+  overlay is open (late commits swallowed), restored on
+  close; click-outside closes via the app event filter.
 - Session title follows agent (v0.23.0): the tab/picker/
   palette name follows the agent/host-reported session
   title from overview updates (remote and local). Manual

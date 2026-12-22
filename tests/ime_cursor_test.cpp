@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
@@ -167,6 +168,52 @@ int main(int argc, char **argv) {
         r = query2();
         CHECK(r.x() == 3 * t2.cellWidthPx());
         CHECK(r.y() == 3 * t2.cellHeightPx());
+    }
+
+    // Palette IME routing (boss report v0.23.0): while the
+    // command palette owns text input, terminal IME is
+    // suspended -- composition/commit must not reach the
+    // session; the palette QLineEdit (same window, child
+    // overlay) receives it instead. Restore re-enables.
+    {
+        QWidget host;
+        host.resize(800, 600);
+        TerminalWidget term2(&host);
+        term2.resize(800, 500);
+        auto *edit = new QLineEdit(&host);
+        edit->setAttribute(Qt::WA_InputMethodEnabled, true);
+        edit->move(100, 8);
+        host.show();
+        term2.setFocus();
+        QApplication::processEvents();
+        QByteArray sent;
+        QObject::connect(&term2, &TerminalWidget::inputBytes,
+                         [&sent](const QByteArray &b) { sent += b; });
+        term2.setImeSuspended(true);
+        CHECK(term2.imeSuspended());
+        CHECK(!term2.testAttribute(Qt::WA_InputMethodEnabled));
+        CHECK(edit->testAttribute(Qt::WA_InputMethodEnabled));
+        edit->setFocus(Qt::OtherFocusReason);
+        QApplication::processEvents();
+        CHECK(QApplication::focusWidget() == edit);
+        // Misrouted commit to the terminal is swallowed.
+        QInputMethodEvent stray;
+        stray.setCommitString(QStringLiteral("误投"));
+        QApplication::sendEvent(&term2, &stray);
+        CHECK(sent.isEmpty());
+        // Commit to the focused edit lands in the search box.
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("会话"));
+        QApplication::sendEvent(edit, &commit);
+        CHECK(edit->text() == QStringLiteral("会话"));
+        CHECK(sent.isEmpty());
+        // Restore: terminal IME works again.
+        term2.setImeSuspended(false);
+        CHECK(term2.testAttribute(Qt::WA_InputMethodEnabled));
+        QInputMethodEvent ok;
+        ok.setCommitString(QStringLiteral("好"));
+        QApplication::sendEvent(&term2, &ok);
+        CHECK(sent == QStringLiteral("好").toUtf8());
     }
 
     if (!failures)

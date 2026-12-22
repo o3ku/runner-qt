@@ -139,6 +139,15 @@ public:
     // Open the find bar (Ctrl+Shift+F, also dispatched by the main
     // window when focus is outside the terminal).
     void openFind();
+    // Suspend terminal IME while a modal-ish overlay (command
+    // palette / picker) owns text input: WA_InputMethodEnabled
+    // off, any live preedit dropped, and InputMethod events
+    // swallowed instead of committed into the session. Boss
+    // report: palette search focused, but composition/commit
+    // landed in the terminal underneath (Qt::Popup top-level
+    // kept the IME context on the main window).
+    void setImeSuspended(bool suspended);
+    bool imeSuspended() const { return imeSuspended_; }
     int cellWidthPx() const { return cellW_; }
     int cellHeightPx() const { return cellH_; }
     bool autoCopy() const { return autoCopy_; }
@@ -207,6 +216,7 @@ private:
     session_actions_logic::Palette palette_;
     QString preceding_;
     QString preedit_;
+    bool imeSuspended_ = false;
     bool autoCopy_ = false;
     Settings settings_;
     int effectiveScrollbackLines_ = 10000; // see setScrollbackBudget
