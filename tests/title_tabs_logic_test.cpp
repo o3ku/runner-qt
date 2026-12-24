@@ -33,6 +33,31 @@ int main() {
     check(!showNode(149), "node hidden below 150");
     check(showNode(150), "node shown at 150");
     check(showNode(232), "node shown at max width");
+    check(kMaxTabWidth == kBaseMaxTabWidth + 24,
+          "expansion capped at 24px");
+
+    // Long title + long node at expanded width: node slot gets
+    // the full expansion (52), title keeps its base-cap space.
+    // avail at 256 = 256-28(icon)-24(close)-4 = 200.
+    check(nodeSlotWidth(200, 400, 90, 256) == kNodeExpandedReserve,
+          "expanded tab earmarks extra for node");
+    check(200 - nodeSlotWidth(200, 400, 90, 256) ==
+              176 - kNodeBaseReserve,
+          "title space unchanged by expansion");
+    // Same at base cap: old 28px floor.
+    check(nodeSlotWidth(176, 400, 90, 232) == kNodeBaseReserve,
+          "base cap keeps old node floor");
+    // Short title: node takes its natural width.
+    check(nodeSlotWidth(200, 60, 90, 256) == 80,
+          "node capped at 40% of avail");
+    check(nodeSlotWidth(200, 60, 50, 256) == 50,
+          "short node keeps natural width");
+    // No node / narrow tab / title would starve.
+    check(nodeSlotWidth(200, 60, 0, 256) == 0, "no node no slot");
+    check(nodeSlotWidth(80, 400, 90, 132) == 0,
+          "node hidden at min width slot");
+    check(nodeSlotWidth(50, 400, 90, 160) == 0,
+          "node dropped when title unreadable");
 
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;

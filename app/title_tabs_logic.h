@@ -8,7 +8,18 @@
 namespace title_tabs_logic {
 
 inline constexpr int kMinTabWidth = 132;
-inline constexpr int kMaxTabWidth = 232;
+// Base cap 232, plus up to 24px (~4 chars) of auto-expansion
+// earmarked for the node name: with a long title the node used
+// to elide to "DE.."; the extra width goes to the node slot
+// (see nodeSlotWidth), so the title keeps its old space.
+inline constexpr int kBaseMaxTabWidth = 232;
+inline constexpr int kNodeExpandExtra = 24;
+inline constexpr int kMaxTabWidth = kBaseMaxTabWidth + kNodeExpandExtra;
+// Node slot (gap + text) floor at base width, and with the
+// expansion applied.
+inline constexpr int kNodeBaseReserve = 28;
+inline constexpr int kNodeExpandedReserve =
+    kNodeBaseReserve + kNodeExpandExtra;
 
 // Tab width from measured content (type icon + title + node name
 // + close button + padding), clamped so long titles elide instead
@@ -24,6 +35,24 @@ inline int tabWidth(int contentWidth) {
 inline constexpr int kNodeHideBelowWidth = 150;
 inline bool showNode(int tabWidthPx) {
     return tabWidthPx >= kNodeHideBelowWidth;
+}
+
+// Node slot width (6px gap + elided text) within `avail` px
+// shared with the title. The node gets whatever the title does
+// not need, at least kNodeBaseReserve; once the tab expanded
+// past the base cap, at least kNodeExpandedReserve, so the
+// expansion shows more of the node name instead of the title.
+// Capped at 40% of avail; 0 when it would leave the title
+// unreadable (<32px).
+inline int nodeSlotWidth(int avail, int titleNatural,
+                         int nodeNatural, int tabWidthPx) {
+    if (nodeNatural <= 0 || !showNode(tabWidthPx)) return 0;
+    int desired = std::max(kNodeBaseReserve, avail - titleNatural);
+    if (tabWidthPx > kBaseMaxTabWidth)
+        desired = std::max(desired, kNodeExpandedReserve);
+    int nodeW = std::min({nodeNatural, desired, avail * 2 / 5});
+    if (avail - nodeW < 32) return 0;
+    return nodeW;
 }
 
 // Separator between two adjacent tabs: shown only when both are

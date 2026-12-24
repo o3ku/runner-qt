@@ -416,15 +416,11 @@ private:
         int nodeNatural = info.node.isEmpty()
                               ? 0
                               : sfm.horizontalAdvance(info.node) + 6;
-        int nodeW = 0;
-        if (nodeNatural > 0 &&
-            title_tabs_logic::showNode(r.width())) {
-            int titleNatural = fm.horizontalAdvance(info.title);
-            nodeW = qMin(nodeNatural,
-                         qMax(28, avail - titleNatural));
-            nodeW = qMin(nodeW, avail * 2 / 5);
-            if (avail - nodeW < 32) nodeW = 0; // keep title readable
-        }
+        // Node slot: expansion past the base cap is earmarked
+        // for the node name (boss: "DE.." too truncated).
+        int nodeW = title_tabs_logic::nodeSlotWidth(
+            avail, fm.horizontalAdvance(info.title), nodeNatural,
+            r.width());
         int titleW = qMax(0, avail - nodeW);
         p.setPen(info.active || info.bold ? uitheme::fg()
                                           : uitheme::fg2());
