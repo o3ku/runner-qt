@@ -425,6 +425,7 @@ void TerminalWidget::setSuppressBold(bool on) {
 void TerminalWidget::setPalette(const Palette &palette) {
     if (palette_ == palette) return; // overview ticks: no flicker
     palette_ = palette;
+    restyleFindBar();
     glyphcache::shared().invalidateTheme();
     if (term_) applyTheme();
     invalidateFrameCache(); // theme change: full paint
@@ -2842,15 +2843,27 @@ void TerminalWidget::updateHover(const QPoint &pos,
 }
 
 // --- Find bar --------------------------------------------------------
+void TerminalWidget::restyleFindBar() {
+    if (!findBar_) return;
+    const bool dark = palette_.valid && palette_.isDark();
+    findBar_->setStyleSheet(
+        dark ? QStringLiteral(
+                   "#findBar{background:#3a3d45;border:1px solid "
+                   "#555861;border-radius:0;color:#dcdfe4;}"
+                   "QLineEdit{border:none;background:transparent;color:#dcdfe4;}"
+                   "QToolButton{border:none;padding:2px 6px;color:#dcdfe4;}"
+                   "QToolButton:hover{background:#4b4f59;}")
+             : QStringLiteral(
+                   "#findBar{background:#fffdfa;border:1px solid "
+                   "#dfdad9;border-radius:0;}"
+                   "QLineEdit{border:none;background:transparent;}"
+                   "QToolButton{border:none;padding:2px 6px;}"
+                   "QToolButton:hover{background:#f2e9e1;}"));
+}
 void TerminalWidget::buildFindBar() {
     findBar_ = new QWidget(this);
     findBar_->setObjectName(QStringLiteral("findBar"));
-    findBar_->setStyleSheet(
-        QStringLiteral("#findBar{background:#fffdfa;border:1px solid "
-                       "#dfdad9;border-radius:0;}"
-                       "QLineEdit{border:none;background:transparent;}"
-                       "QToolButton{border:none;padding:2px 6px;}"
-                       "QToolButton:hover{background:#f2e9e1;}"));
+    restyleFindBar();
     auto *layout = new QHBoxLayout(findBar_);
     layout->setContentsMargins(8, 4, 4, 4);
     layout->setSpacing(4);

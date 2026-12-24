@@ -412,6 +412,7 @@ private:
 
     // Find bar.
     void buildFindBar();
+    void restyleFindBar();
     void closeFind();
     void runSearch(bool selectFirst);
     void searchStep(bool next);

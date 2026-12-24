@@ -92,6 +92,13 @@ int main() {
     dark2.ansi[0] = {1, 2, 3};
     CHECK(dark != dark2);
 
+    // One Half Dark (boss WT overrides #40434B / #C678DD).
+    Palette ohd = oneHalfDarkPalette();
+    CHECK(ohd.valid && ohd.isDark());
+    CHECK(ohd.background == (Rgb{0x40, 0x43, 0x4b}));
+    CHECK(ohd.cursor == (Rgb{0xc6, 0x78, 0xdd}));
+    CHECK(ohd.ansi[2] == (Rgb{0x98, 0xc3, 0x79}));
+
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;

@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "tab_prefs_logic.h"
+#include "ui_theme.h"
 #include "title_tabs_logic.h"
 
 // Shared vertical inset for titlebar highlight backgrounds
@@ -140,7 +141,7 @@ protected:
         // never at the mercy of stylesheet background propagation
         // (custom QWidget subclasses don't get QSS backgrounds
         // without WA_StyledBackground).
-        p.fillRect(rect(), QColor(0xf3, 0xe7, 0xd7)); // amber-tinted titlebar
+        p.fillRect(rect(), uitheme::titleBg()); // amber-tinted titlebar
         int x = -offset_;
         for (int i = 0; i < tabs_.size(); ++i) {
             QRect r(x, 0, widths_[i], height());
@@ -155,7 +156,7 @@ protected:
                                                 tabs_[i + 1].active))
                 p.fillRect(QRect(r.right(), r.top() + 7, 1,
                                  r.height() - 14),
-                           QColor(0xe3, 0xc9, 0xa8));
+                           uitheme::titleLine());
             x += widths_[i];
         }
         if (dragging_ && dragTarget_ >= 0) {
@@ -163,7 +164,7 @@ protected:
             if (dragTarget_ > dragFrom_) ix += widths_[dragTarget_] - 2;
             p.fillRect(QRect(ix, kTitleBarHighlightInset, 2,
                          height() - 2 * kTitleBarHighlightInset),
-                   QColor(0x00, 0xa6, 0x6a));
+                   uitheme::accent());
         }
         // Thin overlay scrollbar when tabs overflow (sits above
         // the bottom separator line).
@@ -175,14 +176,14 @@ protected:
                              ? (width() - thumbW) * offset_ / maxOff
                              : 0;
             p.fillRect(QRect(thumbX, height() - 4, thumbW, 3),
-                       QColor(0xb9, 0xbc, 0xc6));
+                       uitheme::sep());
         }
         // One long separator along the titlebar bottom (matching
         // #titleBar border-bottom outside the strip), continuous
         // across: the active highlight is inset, so it no longer
         // merges into the terminal and needs no interruption.
         p.fillRect(QRect(0, height() - 1, width(), 1),
-                   QColor(0xe3, 0xc9, 0xa8));
+                   uitheme::titleLine());
     }
 
     void resizeEvent(QResizeEvent *event) override {
@@ -340,17 +341,17 @@ private:
             // height matches the top-right buttons.
             p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
                                   -kTitleBarHighlightInset),
-                       QColor(0xff, 0xfa, 0xf2));
+                       uitheme::activeTabBg());
             // Amber underline marks the active tab (brand
             // colour, flat 2px, inside the highlight band).
             p.fillRect(QRect(r.left() + 6,
                              r.bottom() - kTitleBarHighlightInset - 1,
                              r.width() - 12, 2),
-                       QColor(0xd9, 0x77, 0x06));
+                       uitheme::amber());
         } else if (index == hover_) {
             p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
                                   -kTitleBarHighlightInset),
-                       QColor(0xef, 0xe0, 0xcb));
+                       uitheme::tabHoverBg());
         }
         // Colour label: flat square strip on the tab's left
         // edge (no rounded backing), full highlight height.
@@ -367,7 +368,7 @@ private:
             // refinement of design A).
             p.setRenderHint(QPainter::Antialiasing, true);
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(0xd9, 0x77, 0x06));
+            p.setBrush(uitheme::amber());
             const qreal tx = r.left(), ty = r.top() + kTitleBarHighlightInset;
             p.drawPolygon(QPolygonF{{tx, ty}, {tx + 10, ty}, {tx, ty + 10}});
         }
@@ -425,8 +426,8 @@ private:
             if (avail - nodeW < 32) nodeW = 0; // keep title readable
         }
         int titleW = qMax(0, avail - nodeW);
-        p.setPen(info.active || info.bold ? QColor(0x1c, 0x1d, 0x22)
-                                          : QColor(0x3c, 0x3e, 0x47));
+        p.setPen(info.active || info.bold ? uitheme::fg()
+                                          : uitheme::fg2());
         // Baseline from ascent/descent (no leading): AlignVCenter
         // centres the full line box, and YaHei's asymmetric
         // leading left the glyphs visibly off-centre.
@@ -438,7 +439,7 @@ private:
         p.drawText(QPointF(x, baseline(fm)), shownTitle);
         if (nodeW > 6) {
             p.setFont(smallFont);
-            p.setPen(QColor(0x8a, 0x8d, 0x99));
+            p.setPen(uitheme::muted());
             int nx = x + qMin(fm.horizontalAdvance(info.title),
                               titleW) + 6;
             p.drawText(QPointF(nx, baseline(sfm)),
@@ -454,8 +455,8 @@ private:
         QPointF cc = QRectF(close).center();
         QColor xColor = ch          ? QColor(Qt::white)
                         : info.active || index == hover_
-                            ? QColor(0x8a, 0x8d, 0x99)
-                            : QColor(0xc3, 0xc6, 0xcf);
+                            ? uitheme::muted()
+                            : uitheme::faint();
         QPen pen(xColor, 1.3);
         pen.setCapStyle(Qt::RoundCap);
         p.setPen(pen);

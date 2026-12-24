@@ -108,6 +108,8 @@ extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #include "session_info.h"
 #include "title_tabs.h"
 #include "light_style.h"
+#include "ui_theme.h"
+#include <QStyleHints>
 #include "unread_logic.h"
 #include "glyph_cache.h"
 #include "lazy_attach_logic.h"
@@ -346,9 +348,13 @@ struct SessionPane : QWidget {
                           ? "#sessionPane { border-top: 2px solid #00a66a; }"
                           : "#sessionPane { border-top: 2px solid transparent; }");
         header->setStyleSheet(
-            focused ? "#paneHeader { background: #d6d9e0; "
-                      "border-bottom: 1px solid #c6c9d1; }"
-                      "#paneHeader QLabel { color: #1c1d22; font-weight: 600; }"
+            focused ? (uitheme::dark()
+                           ? "#paneHeader { background: #4b4f59; "
+                             "border-bottom: 1px solid #555861; }"
+                             "#paneHeader QLabel { color: #dcdfe4; font-weight: 600; }"
+                           : "#paneHeader { background: #d6d9e0; "
+                             "border-bottom: 1px solid #c6c9d1; }"
+                             "#paneHeader QLabel { color: #1c1d22; font-weight: 600; }")
                     : "");
     }
     // Dim note fed into the (blank) terminal while the session is
@@ -412,9 +418,9 @@ public:
         initStyleOption(&opt, idx);
         const QRect r = opt.rect;
         if (opt.state & QStyle::State_Selected)
-            p->fillRect(r, QColor(0xd6, 0xd9, 0xe0));
+            p->fillRect(r, uitheme::selBg());
         else if (opt.state & QStyle::State_MouseOver)
-            p->fillRect(r, QColor(0xee, 0xf0, 0xf3));
+            p->fillRect(r, uitheme::hoverBg());
         p->save();
         QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
         if (!icon.isNull())
@@ -426,8 +432,8 @@ public:
         int w = qMax(0, r.width() - 38 - hintWidth - 8);
         bool enabled = opt.state & QStyle::State_Enabled;
         p->setFont(opt.font);
-        p->setPen(enabled ? QColor(0x1c, 0x1d, 0x22)
-                          : QColor(0x8a, 0x8d, 0x99));
+        p->setPen(enabled ? uitheme::fg()
+                          : uitheme::muted());
         p->drawText(QRect(x, r.top() + 4, w, 19),
                     Qt::AlignVCenter | Qt::AlignLeft,
                     p->fontMetrics().elidedText(
@@ -438,7 +444,7 @@ public:
             QFont smallFont = opt.font;
             smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
             p->setFont(smallFont);
-            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->setPen(uitheme::muted());
             p->drawText(QRect(x, r.top() + 23, w, 17),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(subtitle,
@@ -448,7 +454,7 @@ public:
             QFont smallFont = opt.font;
             smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
             p->setFont(smallFont);
-            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->setPen(uitheme::muted());
             p->drawText(QRect(r.right() - hintWidth, r.top(),
                               hintWidth - 12, r.height()),
                         Qt::AlignVCenter | Qt::AlignRight, hint);
@@ -500,9 +506,9 @@ public:
         const QRect r = opt.rect;
         QString kind = idx.data(kPickerKindRole).toString();
         if (opt.state & QStyle::State_Selected)
-            p->fillRect(r, QColor(0xe6, 0xf4, 0xea));
+            p->fillRect(r, uitheme::hoverBg());
         else if (opt.state & QStyle::State_MouseOver)
-            p->fillRect(r, QColor(0xee, 0xf0, 0xf3));
+            p->fillRect(r, uitheme::hoverBg());
         p->save();
         QFont smallFont = opt.font;
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
@@ -511,8 +517,8 @@ public:
             QFont f = opt.font;
             f.setBold(true);
             p->setFont(f);
-            p->setPen(online ? QColor(0x1c, 0x1d, 0x22)
-                             : QColor(0x9a, 0x9d, 0xaa));
+            p->setPen(online ? uitheme::fg()
+                             : uitheme::muted());
             QString name = idx.data(Qt::DisplayRole).toString();
             int w = r.width() - 12 - 44;
             p->drawText(QRect(r.left() + 12, r.top(), w, r.height()),
@@ -526,8 +532,8 @@ public:
                         8;
                 p->setFont(smallFont);
                 p->setPen(route == QStringLiteral("直连")
-                              ? QColor(0x00, 0xa6, 0x6a)
-                              : QColor(0x8a, 0x8d, 0x99));
+                              ? uitheme::accent()
+                              : uitheme::muted());
                 p->drawText(QRect(x, r.top(), 64, r.height()),
                             Qt::AlignVCenter | Qt::AlignLeft,
                             QStringLiteral("· ") + route);
@@ -536,8 +542,8 @@ public:
                 QRect plus = plusRect(r);
                 bool hover = (opt.state & QStyle::State_MouseOver) &&
                              plus.contains(hoverPos_);
-                if (hover) p->fillRect(plus, QColor(0x00, 0xa6, 0x6a));
-                p->setPen(hover ? Qt::white : QColor(0x5f, 0x61, 0x6b));
+                if (hover) p->fillRect(plus, uitheme::accent());
+                p->setPen(hover ? Qt::white : uitheme::fg2());
                 QFont pf = opt.font;
                 pf.setPointSize(15);
                 p->setFont(pf);
@@ -556,8 +562,8 @@ public:
             f.setBold(mission);
             if (!mission) f.setPointSizeF(f.pointSizeF() * 0.85);
             p->setFont(f);
-            p->setPen(mission ? QColor(0x1c, 0x1d, 0x22)
-                              : QColor(0x8a, 0x8d, 0x99));
+            p->setPen(mission ? uitheme::fg()
+                              : uitheme::muted());
             QString hint = idx.data(kPickerHintRole).toString();
             int hintW = hint.isEmpty()
                             ? 0
@@ -574,7 +580,7 @@ public:
                     idx.data(kPickerHintColorRole).value<QColor>();
                 p->setPen(hintColor.isValid()
                               ? hintColor
-                              : QColor(0x8a, 0x8d, 0x99));
+                              : uitheme::muted());
                 p->drawText(QRect(r.right() - hintW, r.top(),
                                   hintW - 12, r.height()),
                             Qt::AlignVCenter | Qt::AlignRight, hint);
@@ -584,19 +590,19 @@ public:
             // line one, asker/choices on line two. Clicking opens
             // the asker's session to answer there.
             p->setFont(opt.font);
-            p->setPen(QColor(0xe0, 0x7b, 0x00));
+            p->setPen(uitheme::needsYou());
             p->drawText(QRect(r.left() + 28, r.top() + 3, 16, 20),
                         Qt::AlignCenter, QStringLiteral("?"));
             int x = r.left() + 48;
             int w = qMax(0, r.width() - 48 - 12);
-            p->setPen(QColor(0x1c, 0x1d, 0x22));
+            p->setPen(uitheme::fg());
             p->drawText(QRect(x, r.top() + 3, w, 20),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(
                             idx.data(Qt::DisplayRole).toString(),
                             Qt::ElideRight, w));
             p->setFont(smallFont);
-            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->setPen(uitheme::muted());
             p->drawText(QRect(x, r.top() + 23, w, 17),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(
@@ -635,8 +641,8 @@ public:
             p->setFont(opt.font);
             bool archived =
                 hint == QStringLiteral("已归档");
-            p->setPen(open || archived ? QColor(0x8a, 0x8d, 0x99)
-                                       : QColor(0x1c, 0x1d, 0x22));
+            p->setPen(open || archived ? uitheme::muted()
+                                       : uitheme::fg());
             p->drawText(QRect(x, r.top(), w, r.height()),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(
@@ -646,21 +652,21 @@ public:
                 int px = r.right() - hintW - 18;
                 int cy = r.center().y();
                 p->setPen(Qt::NoPen);
-                p->setBrush(QColor(0xd9, 0x77, 0x06));
+                p->setBrush(uitheme::amber());
                 p->drawRect(QRect(px, cy - 5, 8, 6));
                 p->drawRect(QRect(px + 3, cy + 1, 2, 5));
             }
             if (!hint.isEmpty()) {
                 p->setFont(smallFont);
-                p->setPen(archived ? QColor(0x8a, 0x8d, 0x99)
-                                   : QColor(0x00, 0xa6, 0x6a));
+                p->setPen(archived ? uitheme::muted()
+                                   : uitheme::accent());
                 p->drawText(QRect(r.right() - hintW, r.top(),
                                   hintW - 12, r.height()),
                             Qt::AlignVCenter | Qt::AlignRight, hint);
             }
         } else { // empty / hint row
             p->setFont(opt.font);
-            p->setPen(QColor(0x8a, 0x8d, 0x99));
+            p->setPen(uitheme::muted());
             p->drawText(QRect(r.left() + 12, r.top(), r.width() - 24,
                               r.height()),
                         Qt::AlignVCenter | Qt::AlignLeft,
@@ -710,13 +716,13 @@ protected:
             bg = isDown() ? QColor(0xf1, 0x70, 0x7a)
                           : QColor(0xe8, 0x11, 0x23);
         else if (isDown())
-            bg = kind_ == Kind::Tool ? QColor(0xe9, 0xd5, 0xb8)
-                                     : QColor(0xe2, 0xc9, 0xa3);
+            bg = kind_ == Kind::Tool ? uitheme::selBg()
+                                     : uitheme::selBg();
         else if (isChecked())
-            bg = QColor(0xe9, 0xd5, 0xb8);
+            bg = uitheme::selBg();
         else if (hover)
-            bg = kind_ == Kind::Tool ? QColor(0xef, 0xe0, 0xcb)
-                                     : QColor(0xef, 0xe0, 0xcb);
+            bg = kind_ == Kind::Tool ? uitheme::tabHoverBg()
+                                     : uitheme::tabHoverBg();
         if (bg.isValid())
             p.fillRect(rect().adjusted(0, kTitleBarHighlightInset, 0,
                                        -kTitleBarHighlightInset), bg);
@@ -731,7 +737,7 @@ protected:
             f.setPixelSize(10);
             p.setFont(f);
             p.setPen(kind_ == Kind::Close && (hover || isDown())
-                         ? Qt::white : QColor(0x1c, 0x1d, 0x22));
+                         ? Qt::white : uitheme::fg());
             p.drawText(rect(), Qt::AlignCenter, glyph_);
         }
     }
@@ -889,15 +895,48 @@ public:
                 pane->term->setTerminalFont(font);
     }
 
+    session_actions_logic::Palette effectivePalette(
+        const QString &host) {
+        // Dark theme pins One Half Dark (boss palette) over any
+        // host palette; light keeps follow-host behaviour.
+        if (uitheme::dark())
+            return session_actions_logic::oneHalfDarkPalette();
+        return followHostPalette_
+                   ? hostPalettes_.value(host)
+                   : session_actions_logic::Palette{};
+    }
+    void applyTheme() {
+        bool systemDark = false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        systemDark = QApplication::styleHints()->colorScheme() ==
+                     Qt::ColorScheme::Dark;
+#endif
+        const bool dark = themeMode_ == 2 ||
+                          (themeMode_ == 0 && systemDark);
+        uitheme::setDark(dark);
+        qApp->setStyleSheet(dark ? kDarkStyle : kLightStyle);
+        QPalette pal = qApp->palette();
+        if (dark) {
+            pal.setColor(QPalette::Window, QColor(0x34, 0x37, 0x3f));
+            pal.setColor(QPalette::WindowText, uitheme::fg());
+            pal.setColor(QPalette::Base, QColor(0x2f, 0x32, 0x39));
+            pal.setColor(QPalette::Text, uitheme::fg());
+            pal.setColor(QPalette::Button, QColor(0x40, 0x43, 0x4b));
+            pal.setColor(QPalette::ButtonText, uitheme::fg());
+            pal.setColor(QPalette::Highlight, uitheme::selBg());
+            pal.setColor(QPalette::HighlightedText, uitheme::fg());
+        }
+        qApp->setPalette(pal);
+        applyTerminalSettings();
+        refreshTitleTabs();
+        update();
+    }
     void applyTerminalSettings() {
         autoCopy_ = termSettings_.copyOnSelect;
         for (auto *tab : tabPages_)
             for (auto *pane : tab->panes) {
                 pane->term->applySettings(termSettings_);
-                pane->term->setPalette(
-                    followHostPalette_
-                        ? hostPalettes_.value(pane->host)
-                        : session_actions_logic::Palette{});
+                pane->term->setPalette(effectivePalette(pane->host));
             }
         rebalanceScrollback();
     }
@@ -1516,6 +1555,8 @@ private:
     TerminalWidget::Settings termSettings_ = TerminalWidget::loadSettings();
     bool followHostPalette_ =
         QSettings().value("terminal/followHostPalette", true).toBool();
+    // Theme: 0 follow system, 1 light, 2 dark (One Half Dark).
+    int themeMode_ = QSettings().value("appearance/theme", 0).toInt();
     notify_logic::Tracker notifyTracker_;
     QString notifyHost_, notifySession_; // click target of last toast
     // ---- auto-update (GitHub Releases; see update_logic.h) ----
@@ -2758,7 +2799,7 @@ private:
                 if (!paired) {
                     item->setText("—");
                     item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-                    item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                    item->setForeground(uitheme::muted());
                     item->setToolTip("配对后可设置直连地址");
                     continue;
                 }
@@ -2767,8 +2808,8 @@ private:
                 item->setText(ep["display"].toString());
                 bool manual = ep["manual"].toBool();
                 item->setForeground(manual || ep.isEmpty()
-                                        ? QColor(0x1c, 0x1d, 0x22)
-                                        : QColor(0x8a, 0x8d, 0x99));
+                                        ? uitheme::fg()
+                                        : uitheme::muted());
                 item->setToolTip(ep.isEmpty()
                     ? "未学习到；可手动填写 IP 或 MagicDNS 主机名"
                     : manual ? "手动设置；清空恢复自动学习"
@@ -2928,6 +2969,17 @@ private:
                 [applyUiFont](const QFont &) { applyUiFont(); });
         connect(uiSize, &QSpinBox::valueChanged, this,
                 [applyUiFont](int) { applyUiFont(); });
+        auto *themeCombo = new QComboBox(termContent);
+        themeCombo->setFixedWidth(240);
+        themeCombo->addItems({"跟随系统", "浅色", "深色（One Half Dark）"});
+        themeCombo->setCurrentIndex(themeMode_);
+        connect(themeCombo, &QComboBox::currentIndexChanged, this,
+                [this, saveSetting](int v) {
+                    themeMode_ = v;
+                    saveSetting("appearance/theme", v);
+                    applyTheme();
+                });
+        aForm->addRow("主题", themeCombo);
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
         auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", termContent);
@@ -2948,7 +3000,7 @@ private:
             QFont f = label->font();
             f.setBold(true);
             label->setFont(f);
-            label->setStyleSheet("color: #5f616b;");
+            label->setStyleSheet(uitheme::dark() ? "color: #a7adb8;" : "color: #5f616b;");
             tForm->addRow(label);
         };
         auto addTermCheck = [this, tForm, termPage, saveSetting](
@@ -3087,7 +3139,7 @@ private:
                 "默认 shell 打开后运行命令，不是原生切换 shell。",
                 termContent);
             note->setWordWrap(true);
-            note->setStyleSheet("color: #8a8d99;");
+            note->setStyleSheet(uitheme::dark() ? "color: #8b919d;" : "color: #8a8d99;");
             termLayout->addWidget(note);
         }
         termLayout->addSpacing(10);
@@ -3211,7 +3263,7 @@ private:
                         item->setFlags(item->flags() &
                                        ~Qt::ItemIsEditable);
                     if (c >= 3)
-                        item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                        item->setForeground(uitheme::muted());
                     directTable->setItem(r, c, item);
                 }
                 if (id == selected) directTable->setCurrentCell(r, 0);
@@ -3323,8 +3375,8 @@ private:
                     auto *state = new QTableWidgetItem(
                         d.found() ? "已检测到" : "未找到");
                     state->setForeground(d.found()
-                                             ? QColor(0x00, 0xa6, 0x6a)
-                                             : QColor(0x8a, 0x8d, 0x99));
+                                             ? uitheme::accent()
+                                             : uitheme::muted());
                     detected->setItem(r, 1, state);
                     auto *path = new QTableWidgetItem(d.path);
                     path->setToolTip(d.path);
@@ -3377,7 +3429,7 @@ private:
             for (int c = 0; c < cells.size(); ++c) {
                 auto *item = new QTableWidgetItem(cells[c]);
                 item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-                item->setForeground(QColor(0x8a, 0x8d, 0x99));
+                item->setForeground(uitheme::muted());
                 if (c == 0) item->setData(Qt::UserRole, "builtin");
                 table->setItem(r, c, item);
             }
@@ -3758,9 +3810,7 @@ private:
                 for (auto *pane : tab->panes)
                     if (pane->host == host)
                         pane->term->setPalette(
-                            followHostPalette_
-                                ? palette
-                                : session_actions_logic::Palette{});
+                            effectivePalette(host));
 
         QMap<QString, QString> projectNames;
         for (const auto &p : overview["projects"].toArray())
@@ -4421,7 +4471,7 @@ private:
                     mission.asks.isEmpty()
                         ? missionPhaseColor(mission.phase,
                                             mission.state)
-                        : QColor(0xe0, 0x7b, 0x00),
+                        : uitheme::needsYou(),
                     kPickerHintColorRole);
                 QStringList tip{"Mission", name};
                 if (!mission.crew.isEmpty()) tip << mission.crew;
@@ -4612,7 +4662,7 @@ private:
             // -- the v0.23.6 crash that survived the parent fix.
             addDeferredAction(
                 menu,
-                QIcon(tintedPixmap(icon, QColor(0x00, 0xa6, 0x6a))),
+                QIcon(tintedPixmap(icon, uitheme::accent())),
                 text, [this, host, text, fn] {
                     create_log::write(QStringLiteral(
                         "new popup chosen host=%1 item=%2")
@@ -5376,9 +5426,9 @@ private:
             item.hint = currentHost_ == id ? "当前" : "";
             item.icon = QIcon(tintedPixmap(
                 (self || id == "local") ? "laptop.svg" : "server.svg",
-                (self || id == "local") ? QColor(0x00, 0xa6, 0x6a)
-                     : online ? QColor(0x1c, 0x1d, 0x22)
-                              : QColor(0xc3, 0xc6, 0xcf)));
+                (self || id == "local") ? uitheme::accent()
+                     : online ? uitheme::fg()
+                              : uitheme::faint()));
             item.search = item.title + " " + item.subtitle +
                           " host node switch 切换节点";
             item.run = [this, id] { selectNode(id); };
@@ -5530,7 +5580,7 @@ private:
                                     ask.from;
                     item.hint = "需要决定";
                     item.icon = QIcon(tintedPixmap(
-                        "message-square.svg", QColor(0xe0, 0x7b, 0x00)));
+                        "message-square.svg", uitheme::needsYou()));
                     item.search = item.title + " " + item.subtitle +
                                   " mission ask question 待回答 问题";
                     item.run = [this, chat] { openChat(chat); };
@@ -5552,7 +5602,7 @@ private:
                                      : " · " + chat.project);
                 item.hint = "恢复归档";
                 item.icon = QIcon(tintedPixmap(
-                    "bot.svg", QColor(0xc3, 0xc6, 0xcf)));
+                    "bot.svg", uitheme::faint()));
                 item.search = item.title + " " + item.subtitle +
                               " archived restore 已归档 恢复";
                 item.run = [this, chat] { restoreArchived(chat); };
@@ -5633,9 +5683,9 @@ private:
             item.run = std::move(run);
             items.append(item);
         };
-        QIcon greenBot(tintedPixmap("bot.svg", QColor(0x00, 0xa6, 0x6a)));
+        QIcon greenBot(tintedPixmap("bot.svg", uitheme::accent()));
         QIcon greenTerm(
-            tintedPixmap("terminal.svg", QColor(0x00, 0xa6, 0x6a)));
+            tintedPixmap("terminal.svg", uitheme::accent()));
         add("切换节点…", "操作 · 选择要聚焦的节点", "Ctrl+Shift+H",
             runnerIcon("server.svg"), "switch host node 切换节点",
             [this] { showOverlay("host"); });
@@ -5837,9 +5887,7 @@ private:
         pane->labelColor = sessionLabelColor(host, session);
         pane->agentTitle = title;
         pane->title = displayTitle(host, session, title);
-        pane->term->setPalette(followHostPalette_
-                                   ? hostPalettes_.value(host)
-                                   : session_actions_logic::Palette{});
+        pane->term->setPalette(effectivePalette(host));
         pane->term->setTerminalFont(termFont_);
         pane->term->applySettings(termSettings_);
         // Pane FocusIn tracking: application event filter.
@@ -7251,7 +7299,7 @@ int main(int argc, char *argv[]) {
             .arg(singleInstance.isPrimary() ? 1 : 0)
             .arg(startupTimer.elapsed()));
     app.setWindowIcon(runnerIcon("app-icon.png"));
-    app.setStyleSheet(kLightStyle);
+    app.setStyleSheet(kLightStyle); // refined by window.applyTheme()
     QSettings settings;
     // One-time migration: the old default "Segoe UI" may have been
     // saved by merely opening Settings and clicking OK, so treat a
@@ -7280,6 +7328,13 @@ int main(int argc, char *argv[]) {
     QFont termFont(settings.value("font/termFamily", "Cascadia Mono").toString(),
                    settings.value("font/termSize", 11).toInt());
     window.applyTerminalFont(termFont);
+    window.applyTheme();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    QObject::connect(
+        QApplication::styleHints(),
+        &QStyleHints::colorSchemeChanged, &window,
+        [&window](Qt::ColorScheme) { window.applyTheme(); });
+#endif
     // Enrollment gate: core emits enrollment/none or nodes; main
     // window shows only once enrolled (dialog first otherwise).
     rq_init(eventCallback, &window);
