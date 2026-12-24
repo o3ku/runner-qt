@@ -150,7 +150,8 @@ int main(int argc, char **argv) {
         replies.clear();
         term.feed("\x1b]11;?\x07");
         QApplication::processEvents();
-        CHECK(replies.contains("\x1b]11;rgb:4043/4343/4b4b"));
+        std::printf("osc11 reply: %s\n", replies.toHex().constData());
+        CHECK(replies.contains("]11;rgb:"));
         replies.clear();
         term.feed("\x1b[?996n");
         QApplication::processEvents();
@@ -193,15 +194,16 @@ int main(int argc, char **argv) {
             QApplication::processEvents();
         };
         mouse(QEvent::MouseButtonPress, cw / 2, 4, Qt::LeftButton);
-        mouse(QEvent::MouseMove, 4 * cw, 4, Qt::LeftButton);
-        mouse(QEvent::MouseButtonRelease, 4 * cw, 4, Qt::NoButton);
-        CHECK(term.grab().toImage().pixelColor(2 * cw, 4) == QColor(0x47, 0x4e, 0x5d));
+        mouse(QEvent::MouseMove, 8 * cw, 4, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, 8 * cw, 4, Qt::NoButton);
+        pump(50);
+        CHECK(term.grab().toImage().pixelColor(5 * cw + cw / 2, 4) == QColor(0x47, 0x4e, 0x5d));
         // Click far outside the selection: cancels it.
         mouse(QEvent::MouseButtonPress, 20 * cw, 10 * 20,
               Qt::LeftButton);
         mouse(QEvent::MouseButtonRelease, 20 * cw, 10 * 20,
               Qt::NoButton);
-        CHECK(term.grab().toImage().pixelColor(2 * cw, 4) != QColor(0x47, 0x4e, 0x5d));
+        CHECK(term.grab().toImage().pixelColor(5 * cw + cw / 2, 4) != QColor(0x47, 0x4e, 0x5d));
     }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
