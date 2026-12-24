@@ -125,16 +125,16 @@ int main(int argc, char **argv) {
     auto ink = [&] {
         QApplication::processEvents();
         QImage img = term.grab().toImage();
-        int dark = 0;
+        double dark = 0;
         for (int y = 0; y < 24 && y < img.height(); ++y)
             for (int x = 0; x < 4 * term.cellWidthPx() && x < img.width(); ++x)
-                if (img.pixelColor(x, y).lightnessF() < 0.6) ++dark;
+                dark += 1.0 - img.pixelColor(x, y).lightnessF();
         return dark;
     };
-    int boldInk = ink();
+    double boldInk = ink();
     term.setSuppressBold(true);
     pump(50);
-    int plainInk = ink();
+    double plainInk = ink();
     CHECK(plainInk < boldInk);
     term.setSuppressBold(false);
 
