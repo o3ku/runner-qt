@@ -415,6 +415,13 @@ void TerminalWidget::bellEffect() {
     }
 }
 
+void TerminalWidget::setSuppressBold(bool on) {
+    if (suppressBold_ == on) return;
+    suppressBold_ = on;
+    forceFullPaint_ = true;
+    update();
+}
+
 void TerminalWidget::setPalette(const Palette &palette) {
     if (palette_ == palette) return; // overview ticks: no flicker
     palette_ = palette;
@@ -1581,13 +1588,15 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
                         boxFg = faintBlend(boxFg, drawBg);
                     boxDraws.append({cellRect, graphemeBuf[0], boxFg,
-                                     bool(style.flags &
-                                          GHOSTTY_STYLE_FLAG_BOLD),
+                                     !suppressBold_ &&
+                                         bool(style.flags &
+                                              GHOSTTY_STYLE_FLAG_BOLD),
                                      viewportY});
                 } else {
                 bool isSpace = buf.len == 1 && graphemeBuf[0] == ' ';
                 if (!isSpace || !runs.isEmpty()) {
-                    bool bold = style.flags & GHOSTTY_STYLE_FLAG_BOLD;
+                    bool bold = !suppressBold_ &&
+                                (style.flags & GHOSTTY_STYLE_FLAG_BOLD);
                     bool italic = style.flags & GHOSTTY_STYLE_FLAG_ITALIC;
                     int fontKind = bold && italic ? 3 : bold ? 1 : italic ? 2 : 0;
                     QColor textFg = drawFg;

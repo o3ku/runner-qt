@@ -136,6 +136,10 @@ public:
     // Rosé Pine Dawn. No-op when unchanged, so overview ticks and
     // tab switches never flicker.
     void setPalette(const session_actions_logic::Palette &palette);
+    // Shell sessions render SGR bold as normal weight (boss:
+    // bold keywords in terminal pages; agent pages keep bold).
+    void setSuppressBold(bool on);
+    bool suppressBold() const { return suppressBold_; }
     session_actions_logic::Palette palette() const { return palette_; }
     // Open the find bar (Ctrl+Shift+F, also dispatched by the main
     // window when focus is outside the terminal).
@@ -230,6 +234,7 @@ private:
     QFont font_;
     // Effective palette; valid=false means built-in fallback.
     session_actions_logic::Palette palette_;
+    bool suppressBold_ = false;
     QString preceding_;
     // The one IME state machine (ime_state.h): composition,
     // overlay suspension and the candidate anchor cell.

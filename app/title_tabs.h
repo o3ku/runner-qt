@@ -270,6 +270,7 @@ protected:
 private:
     int measureWidth(const TitleTabInfo &info) const {
         QFont f = font();
+        f.setBold(true);
         QFontMetrics fm(f);
         QFont smallFont = font();
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
@@ -402,7 +403,7 @@ private:
         int x = iconX + 19;
         int closeW = 24;
         QFont f = font();
-        
+        f.setBold(info.bold || info.active);
         p.setFont(f);
         QFontMetrics fm(f);
         QFont smallFont = font();

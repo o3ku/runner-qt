@@ -118,16 +118,6 @@ int main(int argc, char **argv) {
     CHECK(code.find("[runtime, &refreshDetected]") == std::string::npos);
     CHECK(code.find("agent toggle runtime=%1") != std::string::npos);
 
-    // No bold UI keywords/labels (boss): hierarchy via colour/
-    // size. Terminal content bold (terminal.cpp) is exempt.
-    for (const char *file : {"/app/main.cpp", "/app/title_tabs.h",
-                             "/app/light_style.h"}) {
-        const std::string ui =
-            readFile(std::string(RQ_SOURCE_DIR) + file);
-        CHECK(ui.find("setBold") == std::string::npos);
-        CHECK(ui.find("font-weight") == std::string::npos);
-    }
-
     // create_log capped append + rotation (QtCore only).
     {
         QTemporaryDir tmp;

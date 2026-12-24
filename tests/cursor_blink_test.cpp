@@ -117,6 +117,27 @@ int main(int argc, char **argv) {
         CHECK(lum(faint) - lum(normal) > 0.25);
     }
 
+    // Shell sessions suppress SGR bold (boss: bold keywords in
+    // terminal pages; agent pages keep bold): same bold W must
+    // paint less ink with suppression on.
+    term.feed("\x1b[2J\x1b[H\x1b[1mWWWW\x1b[0m");
+    pump(50);
+    auto ink = [&] {
+        QApplication::processEvents();
+        QImage img = term.grab().toImage();
+        int dark = 0;
+        for (int y = 0; y < 24 && y < img.height(); ++y)
+            for (int x = 0; x < 4 * term.cellWidthPx() && x < img.width(); ++x)
+                if (img.pixelColor(x, y).lightnessF() < 0.6) ++dark;
+        return dark;
+    };
+    int boldInk = ink();
+    term.setSuppressBold(true);
+    pump(50);
+    int plainInk = ink();
+    CHECK(plainInk < boldInk);
+    term.setSuppressBold(false);
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }
