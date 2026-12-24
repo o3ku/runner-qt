@@ -61,6 +61,27 @@ int main(int argc, char **argv) {
     check(press(Qt::Key_A, Qt::ShiftModifier, "A"), "A",
           "kitty shift+a");
 
+    // Esc vs selection (boss rule): with a selection, plain
+    // Esc cancels it locally and sends nothing (release too);
+    // with no selection, Esc forwards to the program.
+    term.feed("hello world\r\nsecond line\r\n");
+    press(Qt::Key_A, Qt::ControlModifier | Qt::ShiftModifier, "");
+    check(press(Qt::Key_Escape, Qt::NoModifier, "\x1b"), "",
+          "esc with selection sends nothing");
+    {
+        sent.clear();
+        QKeyEvent rel(QEvent::KeyRelease, Qt::Key_Escape,
+                      Qt::NoModifier, "\x1b");
+        QApplication::sendEvent(&term, &rel);
+        check(sent, "", "esc release after selection-cancel swallowed");
+    }
+    // Kitty disambiguate may encode Esc as CSI 27u; either way
+    // it must forward (non-empty), unlike the selection case.
+    if (press(Qt::Key_Escape, Qt::NoModifier, "\x1b").isEmpty()) {
+        std::printf("FAIL esc without selection forwards\n");
+        ++failures;
+    }
+
     if (failures == 0) std::printf("key_encoding_test: all ok\n");
     return failures ? 1 : 0;
 }

@@ -2006,6 +2006,19 @@ bool TerminalWidget::encodeKey(QKeyEvent *event, bool release,
 void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     bool ctrl = event->modifiers() & Qt::ControlModifier;
     bool shift = event->modifiers() & Qt::ShiftModifier;
+    // Plain Esc with an active selection cancels the selection
+    // locally (boss rule); only with no selection does Esc reach
+    // the program/agent. Modified Esc (Alt+Esc etc.) always
+    // forwards. The matching key release is swallowed too, or
+    // Kitty report-events mode would leak an orphan Esc release.
+    if (event->key() == Qt::Key_Escape &&
+        !(event->modifiers() &
+          (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) &&
+        hasSelection()) {
+        clearSelection();
+        escReleaseSwallow_ = true;
+        return;
+    }
     // Ctrl+Shift+C copies only with a selection; without one it
     // falls through to the VT encoder.
     if (ctrl && shift && event->key() == Qt::Key_C && hasSelection()) {
@@ -2045,6 +2058,10 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
 }
 
 void TerminalWidget::keyReleaseEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Escape && escReleaseSwallow_) {
+        escReleaseSwallow_ = false;
+        return;
+    }
     // Only meaningful under the Kitty keyboard protocol (report
     // events); the encoder emits nothing in legacy mode.
     QByteArray out;

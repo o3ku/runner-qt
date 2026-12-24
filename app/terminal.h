@@ -295,6 +295,7 @@ private:
 
     // Mouse interaction state.
     bool selecting_ = false;     // local selection drag in progress
+    bool escReleaseSwallow_ = false; // Esc press ate selection; eat its release too
     bool mouseForward_ = false;  // forwarding press/drag/release to the app
     int wheelAccum_ = 0;
     QTimer *autoscrollTimer_ = nullptr;

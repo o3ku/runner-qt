@@ -1,16 +1,21 @@
 #pragma once
-// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa titlebar #e8eaef line
-// #d9dbe1 fg #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
+// RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa line #d9dbe1 fg
+// #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
+// Brand amber (boss orange theme, v0.23.11): titlebar warm tint
+// #f3e7d7, its bottom line #e3c9a8, main window 1px frame
+// #d97706 (the logo amber), active tab amber underline.
+// Interface accent/status colours stay as before.
 // Extracted from main.cpp so tests can verify control geometry.
 static const char *kLightStyle = R"(
 QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
-#titleBar { background: #e8eaef; border-bottom: 1px solid #d9dbe1; }
+#mainFrame { background: #d97706; }
+#titleBar { background: #f3e7d7; border-bottom: 1px solid #e3c9a8; }
 #titleBar QLabel { color: #5f616b; }
 #titleBar QLabel#appTitle { color: #1c1d22; font-weight: 600; }
 #titleBar QToolButton { background: transparent; border: none; border-radius: 0;
                         padding: 4px 8px; color: #1c1d22; }
-#titleBar QToolButton:hover { background: #ecedf1; }
-#titleBar QToolButton:checked { background: #e2e4e9; }
+#titleBar QToolButton:hover { background: #efe0cb; }
+#titleBar QToolButton:checked { background: #e9d5b8; }
 #captionButton { background: transparent; border: none; border-radius: 0;
                  color: #1c1d22; padding: 0; font-family: "Segoe MDL2 Assets";
                  font-size: 10px; }
@@ -21,7 +26,7 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
                  font-family: "Segoe MDL2 Assets"; font-size: 10px; }
 #closeButton:hover, #framelessCloseButton:hover { background: #e81123; color: #ffffff; }
 #closeButton:pressed { background: #f1707a; color: #ffffff; }
-#framelessTitleBar { background: #f8f8fa; border-bottom: 1px solid #d9dbe1; }
+#framelessTitleBar { background: #f3e7d7; border-bottom: 1px solid #e3c9a8; }
 #framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
 #framelessMaxButton { background: transparent; border: none; border-radius: 0; }
 #framelessMaxButton:hover { background: #ecedf1; }

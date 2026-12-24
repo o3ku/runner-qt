@@ -709,13 +709,13 @@ protected:
             bg = isDown() ? QColor(0xf1, 0x70, 0x7a)
                           : QColor(0xe8, 0x11, 0x23);
         else if (isDown())
-            bg = kind_ == Kind::Tool ? QColor(0xd6, 0xd9, 0xe0)
-                                     : QColor(0xcc, 0xcc, 0xcc);
+            bg = kind_ == Kind::Tool ? QColor(0xe9, 0xd5, 0xb8)
+                                     : QColor(0xe2, 0xc9, 0xa3);
         else if (isChecked())
-            bg = QColor(0xe2, 0xe4, 0xe9);
+            bg = QColor(0xe9, 0xd5, 0xb8);
         else if (hover)
-            bg = kind_ == Kind::Tool ? QColor(0xec, 0xed, 0xf1)
-                                     : QColor(0xe5, 0xe5, 0xe5);
+            bg = kind_ == Kind::Tool ? QColor(0xef, 0xe0, 0xcb)
+                                     : QColor(0xef, 0xe0, 0xcb);
         if (bg.isValid())
             p.fillRect(rect().adjusted(0, kTitleBarHighlightInset, 0,
                                        -kTitleBarHighlightInset), bg);
@@ -1334,6 +1334,13 @@ protected:
         if (event->type() == QEvent::WindowStateChange && maxButton_)
             maxButton_->setGlyph(isMaximized() ? QStringLiteral("\uE923")
                                               : QStringLiteral("\uE922"));
+        if (event->type() == QEvent::WindowStateChange &&
+            centralLayout_) {
+            const int frame =
+                (isMaximized() || isFullScreen()) ? 0 : 1;
+            centralLayout_->setContentsMargins(frame, frame, frame,
+                                               frame);
+        }
         // Returning to the window views the current tab: clear
         // its unread now (not on background attach/overview).
         if (event->type() == QEvent::ActivationChange ||
@@ -1451,6 +1458,7 @@ private:
     qint64 perfLastAttachCount_ = 0, perfLastDetachCount_ = 0,
            perfLastSnapshotCount_ = 0;
     QWidget *titleBar_ = nullptr;
+    QVBoxLayout *centralLayout_ = nullptr; // amber frame inset
     TitleTabBar *titleTabBar_ = nullptr;
     TitleBarButton *plusButton_ = nullptr;
     TitleBarButton *settingsButton_ = nullptr;
@@ -2550,8 +2558,14 @@ private:
     // metric caption buttons. Empty strip drags the window. ----
     void buildTitleBar(QWidget *center) {
         auto *central = new QWidget(this);
+        // 1px amber frame around the whole window (brand
+        // colour): the central widget paints #d97706 and the
+        // layout inset leaves it visible on all four edges.
+        // Maximized/fullscreen drops the inset (changeEvent).
+        central->setObjectName("mainFrame");
         auto *layout = new QVBoxLayout(central);
-        layout->setContentsMargins(0, 0, 0, 0);
+        centralLayout_ = layout;
+        layout->setContentsMargins(1, 1, 1, 1);
         layout->setSpacing(0);
         auto *bar = new QWidget(central);
         bar->setObjectName("titleBar");

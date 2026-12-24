@@ -140,7 +140,7 @@ protected:
         // never at the mercy of stylesheet background propagation
         // (custom QWidget subclasses don't get QSS backgrounds
         // without WA_StyledBackground).
-        p.fillRect(rect(), QColor(0xe8, 0xea, 0xef));
+        p.fillRect(rect(), QColor(0xf3, 0xe7, 0xd7)); // amber-tinted titlebar
         int x = -offset_;
         for (int i = 0; i < tabs_.size(); ++i) {
             QRect r(x, 0, widths_[i], height());
@@ -155,7 +155,7 @@ protected:
                                                 tabs_[i + 1].active))
                 p.fillRect(QRect(r.right(), r.top() + 7, 1,
                                  r.height() - 14),
-                           QColor(0xd9, 0xdb, 0xe1));
+                           QColor(0xe3, 0xc9, 0xa8));
             x += widths_[i];
         }
         if (dragging_ && dragTarget_ >= 0) {
@@ -182,7 +182,7 @@ protected:
         // across: the active highlight is inset, so it no longer
         // merges into the terminal and needs no interruption.
         p.fillRect(QRect(0, height() - 1, width(), 1),
-                   QColor(0xd9, 0xdb, 0xe1));
+                   QColor(0xe3, 0xc9, 0xa8));
     }
 
     void resizeEvent(QResizeEvent *event) override {
@@ -340,11 +340,17 @@ private:
             // height matches the top-right buttons.
             p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
                                   -kTitleBarHighlightInset),
-                       QColor(0xfa, 0xf4, 0xed));
+                       QColor(0xff, 0xfa, 0xf2));
+            // Amber underline marks the active tab (brand
+            // colour, flat 2px, inside the highlight band).
+            p.fillRect(QRect(r.left() + 6,
+                             r.bottom() - kTitleBarHighlightInset - 1,
+                             r.width() - 12, 2),
+                       QColor(0xd9, 0x77, 0x06));
         } else if (index == hover_) {
             p.fillRect(r.adjusted(0, kTitleBarHighlightInset, 0,
                                   -kTitleBarHighlightInset),
-                       QColor(0xec, 0xed, 0xf1));
+                       QColor(0xef, 0xe0, 0xcb));
         }
         // Colour label: flat square strip on the tab's left
         // edge (no rounded backing), full highlight height.
