@@ -3,6 +3,7 @@
 // the Settings toggle appeared dead. Blink on + steady program
 // => cursor alternates; blink off + blinking program => steady.
 #include <QApplication>
+#include <QMouseEvent>
 #include <QElapsedTimer>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
@@ -163,6 +164,44 @@ int main(int argc, char **argv) {
         term.setPalette(session_actions_logic::oneHalfDarkPalette());
         QApplication::processEvents();
         CHECK(replies.contains("\x1b[?997;1n")); // flip to dark
+    }
+
+    // Dark faint must stay readable on #40434B (boss: pi 》
+    // lines unreadable at the light-tuned 0.40 blend), and a
+    // click outside the selection cancels it.
+    {
+        term.feed("\x1b[?25h\x1b[2J\x1b[H\xe2\x96\x88\x1b[2m\xe2\x96\x88\x1b[0m");
+        pump(50);
+        QApplication::processEvents();
+        QImage img = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        auto lum = [](const QColor &c) {
+            return 0.2126 * c.redF() + 0.7152 * c.greenF() +
+                   0.0722 * c.blueF();
+        };
+        QColor bg = img.pixelColor(5 * cw + cw / 2, 4);
+        QColor faint = img.pixelColor(cw + cw / 2, 4);
+        CHECK(lum(faint) - lum(bg) > 0.25);
+
+        term.feed("\x1b[2J\x1b[Hhello world");
+        pump(50);
+        auto mouse = [&term](QEvent::Type type, int x, int y,
+                             Qt::MouseButtons buttons) {
+            QMouseEvent ev(type, QPointF(x, y), QPointF(x, y),
+                           Qt::LeftButton, buttons, Qt::NoModifier);
+            QApplication::sendEvent(&term, &ev);
+            QApplication::processEvents();
+        };
+        mouse(QEvent::MouseButtonPress, cw / 2, 4, Qt::LeftButton);
+        mouse(QEvent::MouseMove, 4 * cw, 4, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, 4 * cw, 4, Qt::NoButton);
+        CHECK(term.grab().toImage().pixelColor(2 * cw, 4) == QColor(0x47, 0x4e, 0x5d));
+        // Click far outside the selection: cancels it.
+        mouse(QEvent::MouseButtonPress, 20 * cw, 10 * 20,
+              Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, 20 * cw, 10 * 20,
+              Qt::NoButton);
+        CHECK(term.grab().toImage().pixelColor(2 * cw, 4) != QColor(0x47, 0x4e, 0x5d));
     }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);

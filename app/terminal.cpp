@@ -79,14 +79,18 @@ static QColor toQColor(GhosttyColorRgb c) { return QColor(c.r, c.g, c.b); }
 static QColor toQColor(Rgb c) { return QColor(c.r, c.g, c.b); }
 static GhosttyColorRgb toGhostty(Rgb c) { return {c.r, c.g, c.b}; }
 
-// SGR 2 faint/dim: blend fg toward bg. 0.40 (not the old 0.58):
-// on the light palette 0.58 was barely distinguishable from
-// normal text (boss: pwsh PSReadLine inline prediction hint
-// looked like typed text).
+// SGR 2 faint/dim: blend fg toward bg. Light palette 0.40
+// (not the old 0.58: pwsh PSReadLine inline prediction hint
+// looked like typed text). Dark palette 0.65: at 0.40 on
+// #40434B, already-grey faint text (pi 》 lines) sank into
+// the background and was unreadable (boss report).
 static QColor faintBlend(const QColor &fg, const QColor &bg) {
-    return QColor::fromRgbF(fg.redF() * 0.40 + bg.redF() * 0.60,
-                            fg.greenF() * 0.40 + bg.greenF() * 0.60,
-                            fg.blueF() * 0.40 + bg.blueF() * 0.60);
+    const double bgLum = 0.2126 * bg.redF() + 0.7152 * bg.greenF() +
+                         0.0722 * bg.blueF();
+    const double k = bgLum < 0.5 ? 0.65 : 0.40;
+    return QColor::fromRgbF(fg.redF() * k + bg.redF() * (1 - k),
+                            fg.greenF() * k + bg.greenF() * (1 - k),
+                            fg.blueF() * k + bg.blueF() * (1 - k));
 }
 
 static GhosttyMods toMods(Qt::KeyboardModifiers mods) {
@@ -2509,6 +2513,24 @@ void TerminalWidget::sendPasteText(const QString &text,
 
 void TerminalWidget::mousePressEvent(QMouseEvent *event) {
     setFocus();
+    // Click outside the selection cancels it (boss rule), even
+    // when the click itself is forwarded to a mouse-tracking
+    // program; a click inside keeps it (drag/copy workflows).
+    if (event->button() == Qt::LeftButton && hasSelection()) {
+        GhosttySelection sel{};
+        bool contains = false;
+        if (ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SELECTION,
+                                 &sel) == GHOSTTY_SUCCESS) {
+            QPoint cell = cellAt(event->pos());
+            GhosttyPoint point{};
+            point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+            point.value.coordinate.x = uint16_t(cell.x());
+            point.value.coordinate.y = uint32_t(cell.y());
+            ghostty_terminal_selection_contains(term_, &sel, point,
+                                                &contains);
+        }
+        if (!contains) clearSelection();
+    }
     bool shift = event->modifiers() & Qt::ShiftModifier;
     bool ctrl = event->modifiers() & Qt::ControlModifier;
     if (event->button() == Qt::LeftButton && ctrl) {
