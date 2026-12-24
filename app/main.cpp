@@ -3609,6 +3609,12 @@ private:
                     applyPerfEnabled();
                 });
         aboutLayout->addWidget(perfCheck);
+        // Bottom spring: content hugs the top, extra height
+        // collects below (boss report v0.23.14: About page had
+        // no stretch, widgets spread over the full height).
+        // Other pages audited: 终端/智能体/通知 have addStretch,
+        // 账户/快捷键 fill via stretch-factor table widgets.
+        aboutLayout->addStretch(1);
         // 快捷键 (own page, v0.23.10): full table; About no
         // longer carries a short list or README link.
         auto *shortcutsPage = new QWidget(pages);

@@ -143,6 +143,8 @@ add_test(NAME tab-prefs-logic COMMAND tab-prefs-logic-test)
 # Settings nav shape (v0.21.0): 5 pages, merged sections.
 add_executable(settings-logic-test tests/settings_logic_test.cpp)
 target_include_directories(settings-logic-test PRIVATE app)
+target_compile_definitions(settings-logic-test PRIVATE
+    RQ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME settings-logic COMMAND settings-logic-test)
 
 # New-session menu lifetime regression: singleShot(0) create was

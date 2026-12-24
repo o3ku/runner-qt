@@ -3,6 +3,8 @@
 // page, 智能体 alone, shortcuts own page, About last;
 // full shortcut table present.
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "settings_logic.h"
@@ -52,6 +54,23 @@ int main() {
         CHECK(!s.first.empty() && !s.second.empty());
     }
     CHECK(palette && settings);
+    // Bottom-spring audit (v0.23.15): every settings page must
+    // hug the top -- explicit stretch or a stretch-factor fill
+    // widget. About lacked it (boss report v0.23.14).
+#ifdef RQ_SOURCE_DIR
+    {
+        std::ifstream in(std::string(RQ_SOURCE_DIR) + "/app/main.cpp");
+        std::ostringstream ss; ss << in.rdbuf();
+        const std::string code = ss.str();
+        CHECK(!code.empty());
+        CHECK(code.find("termLayout->addStretch(1)") != std::string::npos);
+        CHECK(code.find("agentsLayout->addStretch(1)") != std::string::npos);
+        CHECK(code.find("accLayout->addWidget(directPage, 1)") != std::string::npos);
+        CHECK(code.find("nLayout->addStretch()") != std::string::npos);
+        CHECK(code.find("scLayout->addWidget(shortcutTable, 1)") != std::string::npos);
+        CHECK(code.find("aboutLayout->addStretch(1)") != std::string::npos);
+    }
+#endif
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
