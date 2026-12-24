@@ -1446,6 +1446,7 @@ private:
     bool autoCopy_ = false;
     bool layoutRestored_ = false; // saveLayout guard during startup
     bool switchingTabs_ = false;  // reentrancy guard
+    int tabSwitchGen_ = 0; // rapid-switch coalescing generation
     // Perf instrumentation state (perf_log.h): summary timer runs
     // only while enabled; counters accumulate only then.
     QTimer *perfTimer_ = nullptr;
@@ -6391,8 +6392,13 @@ private:
     // fires only from here / window activation, never from
     // background overview or attach.
     void focusPane(SessionPane *pane, bool grabFocus) {
+        ++tabSwitchGen_; // cancel any pending deferred switch
         int index = tabIndexOfPane(pane);
         if (index < 0) return;
+        create_log::write(QStringLiteral(
+            "focusPane tab=%1 host=%2 session=%3")
+                              .arg(index)
+                              .arg(pane->host, pane->session.left(8)));
         TabPage *tab = tabPages_[index];
         tab->focused = int(tab->panes.indexOf(pane));
         const int fromIndex = tabs_->currentIndex();
@@ -6449,12 +6455,27 @@ private:
     void onTabChanged(int index) {
         if (switchingTabs_ || index < 0 || index >= tabPages_.size())
             return;
-        TabPage *tab = tabPages_[index];
-        if (!tab->panes.isEmpty())
-            focusPane(tab->panes.value(
-                          qBound(0, tab->focused,
-                                 int(tab->panes.size()) - 1)),
-                      true);
+        // Coalesce rapid Alt+1/2/3/4 switching (boss crash):
+        // defer attach/detach churn one event-loop turn; only
+        // the latest switch in a burst runs focusPane, earlier
+        // ones are dropped by generation. The tab strip itself
+        // already switched visually.
+        const int gen = ++tabSwitchGen_;
+        create_log::write(QStringLiteral("tabChanged tab=%1 gen=%2")
+                              .arg(index)
+                              .arg(gen));
+        QTimer::singleShot(0, this, [this, index, gen] {
+            if (gen != tabSwitchGen_ ||
+                index != tabs_->currentIndex() || index < 0 ||
+                index >= tabPages_.size())
+                return;
+            TabPage *tab = tabPages_[index];
+            if (!tab->panes.isEmpty())
+                focusPane(tab->panes.value(
+                              qBound(0, tab->focused,
+                                     int(tab->panes.size()) - 1)),
+                          true);
+        });
     }
 
     void cycleTab(int direction) {

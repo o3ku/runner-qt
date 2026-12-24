@@ -118,6 +118,12 @@ int main(int argc, char **argv) {
     CHECK(code.find("[runtime, &refreshDetected]") == std::string::npos);
     CHECK(code.find("agent toggle runtime=%1") != std::string::npos);
 
+    // Rapid tab-switch coalescing (Alt+1/2/3/4 crash): deferred
+    // focusPane guarded by generation + current index.
+    CHECK(code.find("tabSwitchGen_") != std::string::npos);
+    CHECK(code.find("gen != tabSwitchGen_") != std::string::npos);
+    CHECK(code.find("tabChanged tab=%1") != std::string::npos);
+
     // create_log capped append + rotation (QtCore only).
     {
         QTemporaryDir tmp;
