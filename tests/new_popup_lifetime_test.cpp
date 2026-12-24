@@ -124,6 +124,16 @@ int main(int argc, char **argv) {
     CHECK(code.find("gen != tabSwitchGen_") != std::string::npos);
     CHECK(code.find("tabChanged tab=%1") != std::string::npos);
 
+    // Shell bold suppression wired: paint fontKind + box weight
+    // honour suppressBold_, panes set it from isShell.
+    CHECK(code.find("setSuppressBold(pane->isShell)") !=
+          std::string::npos);
+    {
+        const std::string term =
+            readFile(std::string(RQ_SOURCE_DIR) + "/app/terminal.cpp");
+        CHECK(term.find("!suppressBold_ &&") != std::string::npos);
+    }
+
     // create_log capped append + rotation (QtCore only).
     {
         QTemporaryDir tmp;
