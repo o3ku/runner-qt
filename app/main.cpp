@@ -905,6 +905,35 @@ public:
                    ? hostPalettes_.value(host)
                    : session_actions_logic::Palette{};
     }
+    // Boss ruling (2026-12-24): theme switch writes the palette
+    // to the LOCAL daemon (terminal_palette op) so local agents
+    // (pi) answering OSC 11/996 from the daemon model flip with
+    // us. Persisted in daemon DB: affects the official app and
+    // remote viewers of this machine too; remote hosts cannot
+    // be written (companion has no palette setter). Sent on
+    // startup as well as flips; core queues it while the pipe
+    // is down and replays the latest on connect.
+    void syncDaemonPalette(bool dark) {
+        if (daemonPaletteDark_ == (dark ? 1 : 0)) return;
+        daemonPaletteDark_ = dark ? 1 : 0;
+        auto pal = dark ? session_actions_logic::oneHalfDarkPalette()
+                        : session_actions_logic::lightPalette();
+        auto rgb = [](session_actions_logic::Rgb c) {
+            return QJsonArray{c.r, c.g, c.b};
+        };
+        QJsonArray ansi;
+        for (auto c : pal.ansi) ansi.append(rgb(c));
+        sendCommand({{"cmd", "setLocalPalette"},
+                     {"host", "local"},
+                     {"palette",
+                      QJsonObject{{"background", rgb(pal.background)},
+                                  {"foreground", rgb(pal.foreground)},
+                                  {"cursor", rgb(pal.cursor)},
+                                  {"cursor_accent", rgb(pal.cursorAccent)},
+                                  {"selection", rgb(pal.selection)},
+                                  {"ansi", ansi}}}});
+    }
+    int daemonPaletteDark_ = -1; // -1 unsent, 0 light, 1 dark
     void applyTheme() {
         bool systemDark = false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
@@ -914,6 +943,7 @@ public:
         const bool dark = themeMode_ == 2 ||
                           (themeMode_ == 0 && systemDark);
         uitheme::setDark(dark);
+        syncDaemonPalette(dark);
         qApp->setStyleSheet(dark ? kDarkStyle : kLightStyle);
         QPalette pal = qApp->palette();
         if (dark) {
@@ -2983,6 +3013,12 @@ private:
                     applyTheme();
                 });
         aForm->addRow("主题", themeCombo);
+        auto *themeHint = new QLabel(
+            "切换主题会把配色写入本机 Runner（daemon）并持久化，"
+            "官方 Runner 与远程查看本机时也会受影响；远程节点的配色改不了。",
+            termContent);
+        themeHint->setWordWrap(true);
+        aForm->addRow(themeHint);
         aForm->addRow("界面字体", uiFamily);
         aForm->addRow("界面字号", uiSize);
         auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", termContent);

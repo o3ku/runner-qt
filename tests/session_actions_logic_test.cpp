@@ -1,4 +1,5 @@
 // Session-action availability + host palette validation.
+#include <cmath>
 #include <cstdio>
 
 #include "session_actions_logic.h"
@@ -98,6 +99,25 @@ int main() {
     CHECK(ohd.background == (Rgb{0x40, 0x43, 0x4b}));
     CHECK(ohd.cursor == (Rgb{0xc6, 0x78, 0xdd}));
     CHECK(ohd.ansi[2] == (Rgb{0x98, 0xc3, 0x79}));
+    // Bright black lifted for #40434B: PSReadLine parameter /
+    // prediction colour must clear ~2.6:1 (boss: typed
+    // `git remote -v`, "remote" unreadable at stock #5a6374).
+    auto lum = [](Rgb c) {
+        auto lin = [](uint8_t v) {
+            double x = v / 255.0;
+            return x <= 0.03928 ? x / 12.92
+                                : std::pow((x + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) +
+               0.0722 * lin(c.b);
+    };
+    double ratio = (lum(ohd.ansi[8]) + 0.05) /
+                   (lum(ohd.background) + 0.05);
+    CHECK(ratio > 2.6);
+    // Light palette written to daemon on flip to light.
+    Palette lp = lightPalette();
+    CHECK(lp.valid && !lp.isDark());
+    CHECK(lp.background == (Rgb{0xf5, 0xf1, 0xeb}));
 
     if (failures) {
         std::printf("%d failures\n", failures);

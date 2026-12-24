@@ -695,6 +695,9 @@ impl Session {
                         crate::emit(json!({"event":"result","host":LOCAL_HOST,
                             "tag":tag,"result":value}));
                     }
+                    "setPalette" => {
+                        diag("terminal_palette written to local daemon");
+                    }
                     _ => {
                         if !tag.is_empty() {
                             crate::emit(json!({"event":"result","host":LOCAL_HOST,
@@ -1013,6 +1016,18 @@ impl Session {
                 let _ = self.request("mark_direct_sessions_viewed",
                     json!({"session_ids":[session]}), "");
             }
+            "setLocalPalette" => {
+                // Theme sync (boss ruling): write our palette to
+                // the local daemon so local agents flip light/
+                // dark with the UI. Daemon persists it (official
+                // app + remote viewers affected). Tag empty-ish:
+                // failures surface as a toast via emit_error.
+                let palette = cmd["palette"].clone();
+                if palette.is_object() {
+                    let _ = self.request("terminal_palette",
+                        json!({"palette": palette}), "setPalette");
+                }
+            }
             "folders" => {
                 // No companion Folders equivalent needed locally;
                 // answer empty so directory UI degrades cleanly.
@@ -1054,7 +1069,8 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                  cmd_tx: &std::sync::mpsc::Sender<LocalCmd>,
                  generation: u64,
                  enabled: &mut bool,
-                 pending_attaches: &mut Vec<Value>) -> io::Result<()> {
+                 pending_attaches: &mut Vec<Value>,
+                 pending_palette: &mut Option<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
         stream.try_clone().map_err(|e| e)?));
     // Handshake first (blocking, short): HELLO -> WELCOME/MISMATCH.
@@ -1148,6 +1164,10 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     // open before the pipe connects; dropping them left panes
     // blank forever because Qt had marked them attached), then
     // commands queued during the handshake.
+    if let Some(cmd) = pending_palette.take() {
+        diag("replay queued palette on connect");
+        session.handle_cmd(&cmd);
+    }
     for cmd in pending_attaches.drain(..) {
         diag(&format!("replay queued attach session={}",
             cmd["session"].as_str().unwrap_or("")));
@@ -1281,12 +1301,19 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
     // openSession commands received while disconnected, replayed
     // on connect (latest per session wins; closeSession cancels).
     let mut pending_attaches: Vec<Value> = Vec::new();
+    // Latest theme palette received while down (startup sync
+    // usually beats the pipe); replayed on connect.
+    let mut pending_palette: Option<Value> = None;
     loop {
         if !enabled {
             match cmd_rx.recv() {
                 Ok(LocalCmd::SetEnabled(on)) => {
                     enabled = on;
                     announced_down = false;
+                }
+                Ok(LocalCmd::Cmd(cmd))
+                    if cmd["cmd"].as_str() == Some("setLocalPalette") => {
+                    pending_palette = Some(cmd);
                 }
                 Ok(LocalCmd::Cmd(_)) | Ok(LocalCmd::Input(_, _)) => {
                     emit_error("", "本地连接已关闭（设置 → 连接）");
@@ -1302,7 +1329,8 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                 generation += 1;
                 match run_connected(stream, &cmd_rx, &cmd_tx,
                                     generation, &mut enabled,
-                                    &mut pending_attaches) {
+                                    &mut pending_attaches,
+                                    &mut pending_palette) {
                     Ok(()) => {}
                     Err(_) => {
                         if enabled {
@@ -1346,6 +1374,9 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                                 .unwrap_or("");
                             pending_attaches.retain(|c|
                                 c["session"].as_str() != Some(session));
+                        }
+                        "setLocalPalette" => {
+                            pending_palette = Some(cmd);
                         }
                         _ => emit_error("",
                             "本地 Runner 未运行，请打开官方 Runner"),

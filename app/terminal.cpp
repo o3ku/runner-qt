@@ -57,22 +57,7 @@ using Palette = session_actions_logic::Palette;
 using Rgb = session_actions_logic::Rgb;
 
 static Palette defaultPalette() {
-    Palette p;
-    p.valid = true;
-    p.background = {0xf5, 0xf1, 0xeb};
-    p.foreground = {0x57, 0x52, 0x79};
-    p.cursor = {0x57, 0x52, 0x79};
-    p.cursorAccent = {0xf5, 0xf1, 0xeb};
-    p.selection = {0xdf, 0xda, 0xd9};
-    p.ansi = {Rgb{0xf2, 0xe9, 0xe1}, Rgb{0xb4, 0x63, 0x7a},
-              Rgb{0x28, 0x69, 0x83}, Rgb{0xea, 0x9d, 0x34},
-              Rgb{0x56, 0x94, 0x9f}, Rgb{0x90, 0x7a, 0xa9},
-              Rgb{0xd7, 0x82, 0x7e}, Rgb{0x57, 0x52, 0x79},
-              Rgb{0x98, 0x93, 0xa5}, Rgb{0xb4, 0x63, 0x7a},
-              Rgb{0x28, 0x69, 0x83}, Rgb{0xea, 0x9d, 0x34},
-              Rgb{0x56, 0x94, 0x9f}, Rgb{0x90, 0x7a, 0xa9},
-              Rgb{0xd7, 0x82, 0x7e}, Rgb{0x57, 0x52, 0x79}};
-    return p;
+    return session_actions_logic::lightPalette();
 }
 
 static QColor toQColor(GhosttyColorRgb c) { return QColor(c.r, c.g, c.b); }
@@ -85,12 +70,33 @@ static GhosttyColorRgb toGhostty(Rgb c) { return {c.r, c.g, c.b}; }
 // #40434B, already-grey faint text (pi 》 lines) sank into
 // the background and was unreadable (boss report).
 static QColor faintBlend(const QColor &fg, const QColor &bg) {
-    const double bgLum = 0.2126 * bg.redF() + 0.7152 * bg.greenF() +
-                         0.0722 * bg.blueF();
-    const double k = bgLum < 0.5 ? 0.65 : 0.40;
-    return QColor::fromRgbF(fg.redF() * k + bg.redF() * (1 - k),
-                            fg.greenF() * k + bg.greenF() * (1 - k),
-                            fg.blueF() * k + bg.blueF() * (1 - k));
+    auto lum = [](const QColor &c) {
+        auto lin = [](double v) {
+            return v <= 0.03928 ? v / 12.92
+                                : std::pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) +
+               0.0722 * lin(c.blueF());
+    };
+    auto contrast = [&lum](const QColor &a, const QColor &b) {
+        double la = lum(a), lb = lum(b);
+        if (la < lb) std::swap(la, lb);
+        return (la + 0.05) / (lb + 0.05);
+    };
+    const bool darkBg = lum(bg) < 0.18;
+    double k = darkBg ? 0.65 : 0.40;
+    auto blend = [&fg, &bg](double t) {
+        return QColor::fromRgbF(
+            std::clamp(bg.redF() + (fg.redF() - bg.redF()) * t, 0.0, 1.0),
+            std::clamp(bg.greenF() + (fg.greenF() - bg.greenF()) * t, 0.0, 1.0),
+            std::clamp(bg.blueF() + (fg.blueF() - bg.blueF()) * t, 0.0, 1.0));
+    };
+    // Contrast floor: faint text whose fg is already dim
+    // (PSReadLine prediction in bright black on #40434B) must
+    // stay readable -- walk toward fg, then past it away from
+    // bg, until ~2.6:1. Typed (non-faint) text never blends.
+    while (contrast(blend(k), bg) < 2.6 && k < 2.0) k += 0.05;
+    return blend(k);
 }
 
 static GhosttyMods toMods(Qt::KeyboardModifiers mods) {
