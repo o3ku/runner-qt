@@ -1762,7 +1762,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                                   fontForKind(run.fontKind));
         if (entry) {
             const QPointF origin(
-                xPx(run.x),
+                xPxF(run.x),
                 run.y * cellH_ + baseline - entry->ascent);
             for (const QGlyphRun &gr : entry->runs)
                 cachePainter.drawGlyphRun(origin, gr);
@@ -1771,8 +1771,9 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 curFontKind = run.fontKind;
                 cachePainter.setFont(fontForKind(curFontKind));
             }
-            cachePainter.drawText(xPx(run.x),
-                                  run.y * cellH_ + baseline, run.text);
+            cachePainter.drawText(
+                QPointF(xPxF(run.x), run.y * cellH_ + baseline),
+                run.text);
         }
     }
     for (const BoxDraw &bd : boxDraws) {
@@ -1870,7 +1871,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         if (!text.trimmed().isEmpty()) {
             painter.setFont(font_);
             painter.setPen(fg);
-            painter.drawText(cellRect.x(), cellRect.y() + baseline, text);
+            painter.drawText(QPointF(xPxF(fakeCursorX_),
+                                         cellRect.y() + baseline), text);
         }
     }
     if (cursor.visible && cursor.viewport_has_value &&
@@ -1910,7 +1912,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             if (!text.trimmed().isEmpty()) {
                 painter.setFont(font_);
                 painter.setPen(toQColor(pal.cursorAccent));
-                painter.drawText(cellRect.x(), cellRect.y() + baseline, text);
+                painter.drawText(QPointF(xPxF(cx), cellRect.y() + baseline),
+                                 text);
             }
             break;
         }

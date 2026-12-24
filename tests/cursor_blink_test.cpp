@@ -9,6 +9,7 @@
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
+#include <cmath>
 #include <cstdio>
 #include "terminal.h"
 
@@ -204,6 +205,53 @@ int main(int argc, char **argv) {
         mouse(QEvent::MouseButtonRelease, 20 * cw, 10 * 20,
               Qt::NoButton);
         CHECK(term.grab().toImage().pixelColor(5 * cw + cw / 2, 4) != QColor(0x47, 0x4e, 0x5d));
+    }
+
+    // Fake-cursor segmentation must not shift following glyphs
+    // (boss 2026-12-24: letters yield around the cursor in
+    // agent input). The inverse cursor cell breaks the text
+    // run; with a rounded segment origin the tail shifted by
+    // round(s*W)-s*W. Pick a font size whose advance makes
+    // that delta large, then compare tail ink plain vs with
+    // the cursor parked mid-line.
+    {
+        QFont font = term.terminalFont();
+        qreal bestDelta = 0;
+        double bestSize = 0;
+        for (double size = 9.0; size <= 18.0; size += 0.1) {
+            font.setPointSizeF(size);
+            qreal w = QFontMetricsF(font).horizontalAdvance('M');
+            qreal delta = qAbs(std::lround(3 * w) - 3 * w);
+            if (delta > bestDelta) { bestDelta = delta; bestSize = size; }
+        }
+        std::printf("segmentation test: size %.1f delta %.2f\n",
+                    bestSize, double(bestDelta));
+        if (bestDelta > 0.25) {
+            font.setPointSizeF(bestSize);
+            term.setTerminalFont(font);
+            auto settings2 = term.settings();
+            settings2.cursorBlink = false;
+            term.applySettings(settings2);
+            term.setPalette(session_actions_logic::Palette{});
+            term.feed("\x1b[?25l\x1b[2J\x1b[Habcdefghijklmnop");
+            pump(50);
+            QImage plain = term.grab().toImage();
+            // Inverse cell at col 2 (fake cursor), tail from
+            // col 3 is a separate run.
+            term.feed("\x1b[H\x1b[2Cab\x1b[7mc\x1b[27mdefghijklmnop"
+                      "\x1b[1;3H");
+            pump(50);
+            QImage withCursor = term.grab().toImage();
+            int cw = term.cellWidthPx();
+            // Compare from col 4 rightward (clear of cursor
+            // cell + its bg edge), first two rows of cells.
+            bool same = true;
+            for (int y = 0; y < 2 * 24 && y < plain.height(); ++y)
+                for (int x = 4 * cw; x < plain.width(); ++x)
+                    if (plain.pixel(x, y) != withCursor.pixel(x, y))
+                        same = false;
+            CHECK(same);
+        }
     }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);

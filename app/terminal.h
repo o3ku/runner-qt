@@ -236,6 +236,15 @@ private:
     // pane->isShell at every attach), so it gates the padding.
     int padX() const { return suppressBold_ ? 6 : 0; }
     int xPx(int col) const { return padX() + int(std::lround(col * cellWf_)); }
+    // Text runs draw at the exact fractional origin, never the
+    // rounded xPx(): run segmentation changes as the fake
+    // (inverse-cell) cursor moves through agent input, and a
+    // rounded segment origin shifts every following glyph by
+    // round(s*W)-s*W -- letters visibly yield around the cursor
+    // (boss 2026-12-24). Fractional origin makes a glyph's
+    // position depend only on its column, not on segmentation.
+    // Cell backgrounds keep rounded rects (crisp fills).
+    qreal xPxF(int col) const { return padX() + col * cellWf_; }
     QRect cellRectPx(int col, int row, int colsWide = 1) const {
         return QRect(xPx(col), row * cellH_,
                      xPx(col + colsWide) - xPx(col), cellH_);
