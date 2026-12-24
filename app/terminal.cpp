@@ -94,8 +94,9 @@ static QColor faintBlend(const QColor &fg, const QColor &bg) {
     // Contrast floor: faint text whose fg is already dim
     // (PSReadLine prediction in bright black on #40434B) must
     // stay readable -- walk toward fg, then past it away from
-    // bg, until ~2.6:1. Typed (non-faint) text never blends.
-    while (contrast(blend(k), bg) < 2.6 && k < 2.0) k += 0.05;
+    // bg, until ~2.0:1 (higher would erase the
+    // faint distinction on the light palette). Typed (non-faint) text never blends.
+    while (contrast(blend(k), bg) < 2.0 && k < 2.0) k += 0.05;
     return blend(k);
 }
 
