@@ -4111,6 +4111,9 @@ private:
             if (tab->panes.size() == 2)
                 info.title += " | " + tab->panes[1 - tab->focused]->title;
             info.node = hostDisplayName(focused->host);
+            info.nodeColor = uitheme::hostColor(
+                title_tabs_logic::hostColorIndex(
+                    focused->host.toStdString()));
             info.color = statusColor(worst->status, worst->unread,
                                      flashOn_);
             info.isShell = focused->isShell;

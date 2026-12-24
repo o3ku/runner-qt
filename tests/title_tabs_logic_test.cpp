@@ -68,6 +68,18 @@ int main() {
     check(tabWidthWithNode(400, true) == kMaxTabWidth,
           "node tab still clamps to max");
 
+    // Host colour slots: local fixed at 0, remotes stable in
+    // 1..7 (never the local slot), same id same slot.
+    check(hostColorIndex("local") == 0, "local host colour fixed");
+    check(hostColorIndex("host-a") == hostColorIndex("host-a"),
+          "host colour stable");
+    bool remoteOk = true;
+    for (const char *id : {"a", "desktop-1", "server", "x78",
+                           "0123456789abcdef", "DESKTOP-XYZ"})
+        remoteOk = remoteOk && hostColorIndex(id) >= 1 &&
+                   hostColorIndex(id) < kHostColorSlots;
+    check(remoteOk, "remote hosts avoid local colour slot");
+
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;
 }

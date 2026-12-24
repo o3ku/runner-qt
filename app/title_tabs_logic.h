@@ -3,6 +3,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace title_tabs_logic {
@@ -85,6 +87,24 @@ inline int dropIndex(const std::vector<int> &lefts,
         if (x < mid) return i;
     }
     return n > 0 ? n - 1 : -1;
+}
+
+// Host colour slot for the node-name text (design A, boss
+// picked node-name colouring over bars/dots/underlines):
+// slot 0 is reserved for the local host so "本机" always reads
+// the same; remote hosts hash (FNV-1a, stable across runs and
+// machines -- never std::hash, whose result is unspecified)
+// into slots 1..7. Keyed on host id, not display name, so a
+// rename does not recolour the host.
+inline constexpr int kHostColorSlots = 8;
+inline int hostColorIndex(std::string_view hostId) {
+    if (hostId == "local") return 0;
+    std::uint32_t h = 2166136261u;
+    for (char c : hostId) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 16777619u;
+    }
+    return 1 + int(h % (kHostColorSlots - 1));
 }
 
 } // namespace title_tabs_logic

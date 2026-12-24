@@ -48,7 +48,9 @@ inline constexpr int kTitleBarHighlightInset = 4;
 
 struct TitleTabInfo {
     QString title;   // chat name
-    QString node;    // node name, smallFont grey after the title
+    QString node;    // node name, smallFont after the title,
+                     // coloured per host (design A)
+    QColor nodeColor; // host colour for node text; invalid = muted
     QString tooltip;
     QColor color;    // status colour of the type icon
     bool isShell = false; // terminal >_ icon, else agent sparkle
@@ -436,7 +438,8 @@ private:
         p.drawText(QPointF(x, baseline(fm)), shownTitle);
         if (nodeW > 6) {
             p.setFont(smallFont);
-            p.setPen(uitheme::muted());
+            p.setPen(info.nodeColor.isValid() ? info.nodeColor
+                                              : uitheme::muted());
             int nx = x + qMin(fm.horizontalAdvance(info.title),
                               titleW) + 6;
             p.drawText(QPointF(nx, baseline(sfm)),
