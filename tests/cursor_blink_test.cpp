@@ -135,6 +135,36 @@ int main(int argc, char **argv) {
     CHECK(!term.suppressBold());
     CHECK(term.cols() == agentCols);
 
+    // Color-scheme reporting (boss: pi did not adapt to dark).
+    // OSC 11 background query and CSI ?996n must be answered
+    // from the effective palette, and a program subscribed
+    // via DECSET 2031 must get CSI ?997 on a light/dark flip.
+    {
+        QByteArray replies;
+        QObject::connect(&term, &TerminalWidget::inputBytes,
+                         [&replies](const QByteArray &d) {
+                             replies += d;
+                         });
+        term.setPalette(session_actions_logic::oneHalfDarkPalette());
+        replies.clear();
+        term.feed("\x1b]11;?\x07");
+        QApplication::processEvents();
+        CHECK(replies.contains("\x1b]11;rgb:4043/4343/4b4b"));
+        replies.clear();
+        term.feed("\x1b[?996n");
+        QApplication::processEvents();
+        CHECK(replies.contains("\x1b[?997;1n")); // dark
+        term.feed("\x1b[?2031h");
+        replies.clear();
+        term.setPalette(session_actions_logic::Palette{});
+        QApplication::processEvents();
+        CHECK(replies.contains("\x1b[?997;2n")); // flip to light
+        replies.clear();
+        term.setPalette(session_actions_logic::oneHalfDarkPalette());
+        QApplication::processEvents();
+        CHECK(replies.contains("\x1b[?997;1n")); // flip to dark
+    }
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

@@ -427,12 +427,31 @@ void TerminalWidget::setSuppressBold(bool on) {
 
 void TerminalWidget::setPalette(const Palette &palette) {
     if (palette_ == palette) return; // overview ticks: no flicker
+    const bool wasDark =
+        (palette_.valid ? palette_ : defaultPalette()).isDark();
     palette_ = palette;
     restyleFindBar();
     glyphcache::shared().invalidateTheme();
     if (term_) applyTheme();
     invalidateFrameCache(); // theme change: full paint
     update();
+    // Programs that subscribed with DECSET 2031 expect an
+    // unsolicited CSI ?997 report when the scheme flips;
+    // without it a running TUI (pi) keeps its startup variant
+    // after a theme switch. Query paths (OSC 10/11, CSI ?996n)
+    // are answered by libghostty from applyTheme/onColorScheme.
+    const bool isDark =
+        (palette_.valid ? palette_ : defaultPalette()).isDark();
+    if (term_ && wasDark != isDark && modeEnabled(2031)) {
+        uint8_t buf[32];
+        size_t written = 0;
+        if (ghostty_color_scheme_report_encode(
+                isDark ? GHOSTTY_COLOR_SCHEME_DARK
+                       : GHOSTTY_COLOR_SCHEME_LIGHT,
+                buf, sizeof(buf), &written) == GHOSTTY_SUCCESS)
+            emit inputBytes(QByteArray(
+                reinterpret_cast<const char *>(buf), int(written)));
+    }
 }
 
 void TerminalWidget::setPathContext(bool localHost, const QString &cwd,
