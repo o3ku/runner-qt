@@ -2901,7 +2901,9 @@ private:
             auto *page = new QWidget(content);
             auto *v = new QVBoxLayout(page);
             v->setContentsMargins(0, 0, 0, 0);
-            v->addWidget(sectionHeading(title, page));
+            auto *crudHead = sectionHeading(title, page);
+            crudHead->setContentsMargins(0, 14, 0, 2);
+            v->addWidget(crudHead);
             auto *table = new QTableWidget(0, headers.size(), page);
             table->setMinimumHeight(150);
             table->setHorizontalHeaderLabels(headers);
@@ -2950,6 +2952,7 @@ private:
         termLayout->setContentsMargins(20, 16, 20, 16);
         auto *aForm = new QFormLayout;
         aForm->setContentsMargins(0, 0, 0, 0);
+        aForm->setVerticalSpacing(8);
         auto *uiFamily = new QFontComboBox(termContent);
         uiFamily->setFixedWidth(240);
         uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
@@ -2994,12 +2997,17 @@ private:
         auto *termPage = termContent;
         auto *tForm = new QFormLayout;
         tForm->setContentsMargins(0, 0, 0, 0);
+        tForm->setVerticalSpacing(8);
         termLayout->addLayout(tForm);
-        auto groupHeading = [tForm, termPage](const QString &text) {
+        auto groupHeading = [tForm, termPage](const QString &text,
+                                              bool first = false) {
             auto *label = new QLabel(text, termPage);
             QFont f = label->font();
             f.setBold(true);
             label->setFont(f);
+            // Section hierarchy: clear air above each group title
+            // (boss: 配色跟随主机 -> 光标 too close).
+            label->setContentsMargins(0, first ? 2 : 18, 0, 2);
             label->setStyleSheet(uitheme::dark() ? "color: #a7adb8;" : "color: #5f616b;");
             tForm->addRow(label);
         };
@@ -3018,7 +3026,7 @@ private:
             tForm->addRow(check);
             return check;
         };
-        groupHeading("字体与配色");
+        groupHeading("字体与配色", true);
         auto *termFamily = new QFontComboBox(termPage);
         termFamily->setFixedWidth(240);
         termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
@@ -3128,7 +3136,6 @@ private:
         tForm->addRow("铃声（BEL）", bell);
         // 终端类型 lives on the 终端 page (v0.23.6, moved from
         // 智能体）: shell definitions are terminal configuration.
-        termLayout->addSpacing(10);
         makeCrudSection(termContent, termLayout, "终端类型",
                         {"名称", "路径/脚本/命令", "参数"}, &termTable);
         {
@@ -3142,9 +3149,12 @@ private:
             note->setStyleSheet(uitheme::dark() ? "color: #8b919d;" : "color: #8a8d99;");
             termLayout->addWidget(note);
         }
-        termLayout->addSpacing(10);
-        termLayout->addWidget(
-            sectionHeading("外观与启动", termContent));
+        {
+            auto *appearHead =
+                sectionHeading("外观与启动", termContent);
+            appearHead->setContentsMargins(0, 18, 0, 2);
+            termLayout->addWidget(appearHead);
+        }
         termLayout->addLayout(aForm);
         termLayout->addStretch(1);
         makeScrollPage(termContent, settings_logic::kTerminalPage);
@@ -3524,6 +3534,7 @@ private:
         QFont updateFont = updateTitle->font();
         updateFont.setBold(true);
         updateTitle->setFont(updateFont);
+        updateTitle->setContentsMargins(0, 18, 0, 2);
         aboutLayout->addWidget(updateTitle);
         auto *autoCheck = new QCheckBox(
             "启动时自动检查更新（每天最多一次）", about);
@@ -3575,6 +3586,7 @@ private:
         QFont diagFont = diagTitle->font();
         diagFont.setBold(true);
         diagTitle->setFont(diagFont);
+        diagTitle->setContentsMargins(0, 18, 0, 2);
         aboutLayout->addWidget(diagTitle);
         // Toast identity: the one piece of shell state we write.
         QString shortcutPath;

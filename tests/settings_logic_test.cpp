@@ -69,6 +69,8 @@ int main() {
         CHECK(code.find("nLayout->addStretch()") != std::string::npos);
         CHECK(code.find("scLayout->addWidget(shortcutTable, 1)") != std::string::npos);
         CHECK(code.find("aboutLayout->addStretch(1)") != std::string::npos);
+        // Section spacing hierarchy: group titles carry top air.
+        CHECK(code.find("first ? 2 : 18") != std::string::npos);
     }
 #endif
     if (failures == 0)
