@@ -419,7 +419,7 @@ void TerminalWidget::setSuppressBold(bool on) {
     if (suppressBold_ == on) return;
     suppressBold_ = on;
     forceFullPaint_ = true;
-    update();
+    repaint(); // synchronous: offscreen grab() otherwise stale
 }
 
 void TerminalWidget::setPalette(const Palette &palette) {
