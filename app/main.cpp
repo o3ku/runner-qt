@@ -86,6 +86,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QToolButton>
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <utility>
 
 #include "FramelessWin.h"
@@ -907,10 +908,8 @@ public:
     // no installed-runtime list; see agent_discovery.h).
     QVector<agent_discovery::Detected> agentsForHost(const QString &host) {
         bool local = host == "local" || host == selfId_;
-        QVector<agent_discovery::Detected> out;
-        for (const auto &d : agent_discovery::discover())
-            if (d.enabled && (!local || d.found())) out.append(d);
-        return out;
+        return agent_discovery::offered(agent_discovery::discover(),
+                                        local);
     }
 
     void showToast(const QString &text) {
@@ -3079,6 +3078,17 @@ private:
         termLayout->addSpacing(10);
         makeCrudSection(termContent, termLayout, "终端类型",
                         {"名称", "路径/脚本/命令", "参数"}, &termTable);
+        {
+            auto *note = new QLabel(
+                "说明：runnerd 的 StartShell 不能选 shell，也没有"
+                "“默认终端”设置；主机默认 shell 由 runnerd 决定"
+                "（Windows 通常 PowerShell）。cmd/自定义终端是在"
+                "默认 shell 打开后运行命令，不是原生切换 shell。",
+                termContent);
+            note->setWordWrap(true);
+            note->setStyleSheet("color: #8a8d99;");
+            termLayout->addWidget(note);
+        }
         termLayout->addSpacing(10);
         termLayout->addWidget(
             sectionHeading("外观与启动", termContent));
@@ -3295,8 +3305,14 @@ private:
             detected->verticalHeader()->setDefaultSectionSize(28);
             detected->setEditTriggers(QAbstractItemView::NoEditTriggers);
             detected->setSelectionMode(QAbstractItemView::NoSelection);
-            std::function<void()> refreshDetected =
-                [detected, &refreshDetected] {
+            // Shared ownership: the refresh std::function must
+            // outlive this block (checkbox/refresh-button slots
+            // call it long after Settings construction returns).
+            // Capturing the block-local by reference was a
+            // use-after-free on toggle (boss crash v0.23.11).
+            auto refreshDetected =
+                std::make_shared<std::function<void()>>();
+            *refreshDetected = [detected, refreshDetected] {
                 detected->setRowCount(0);
                 for (const auto &d : agent_discovery::discover(true)) {
                     int r = detected->rowCount();
@@ -3316,17 +3332,30 @@ private:
                     enable->setChecked(d.enabled);
                     QString runtime = d.spec.runtime;
                     connect(enable, &QCheckBox::toggled, detected,
-                            [runtime, &refreshDetected](bool on) {
+                            [detected, runtime, refreshDetected](bool on) {
                                 agent_discovery::setAgentEnabled(runtime,
                                                                  on);
-                                // Re-sort: 已启用 -> 已检测到 ->
-                                // 未找到, name ASCII inside group.
-                                refreshDetected();
+                                create_log::write(QStringLiteral(
+                                    "agent toggle runtime=%1 enabled=%2")
+                                                      .arg(runtime)
+                                                      .arg(on));
+                                // Deferred rebuild: rebuilding
+                                // synchronously here deletes this
+                                // checkbox (setRowCount(0)) while
+                                // its toggled() signal is still on
+                                // the stack -- the other half of
+                                // the toggle crash. Re-sort:
+                                // 已启用 -> 已检测到 -> 未找到.
+                                QTimer::singleShot(
+                                    0, detected,
+                                    [refreshDetected] {
+                                        (*refreshDetected)();
+                                    });
                             });
                     detected->setCellWidget(r, 3, enable);
                 }
             };
-            refreshDetected();
+            (*refreshDetected)();
             auto *headRow = new QHBoxLayout;
             auto *headLabel = new QLabel("已检测的智能体（本机）", page);
             QFont headFont = headLabel->font();
@@ -3336,7 +3365,7 @@ private:
             headRow->addStretch();
             auto *refreshBtn = new QPushButton("重新检测", page);
             connect(refreshBtn, &QPushButton::clicked, detected,
-                    [refreshDetected] { refreshDetected(); });
+                    [refreshDetected] { (*refreshDetected)(); });
             headRow->addWidget(refreshBtn);
             v->insertLayout(0, headRow);
             v->insertWidget(1, detected);
@@ -3354,8 +3383,8 @@ private:
         };
         agentsLayout->addStretch(1);
         makeScrollPage(agentsContent, settings_logic::kAgentsPage);
-        addBuiltinRow(termTable, {"PowerShell（内置）", "主机默认 shell", ""});
-        addBuiltinRow(termTable, {"cmd（内置）", "cmd", ""});
+        addBuiltinRow(termTable, {"主机默认 shell（内置）", "runnerd 决定，通常 PowerShell", ""});
+        addBuiltinRow(termTable, {"cmd（内置）", "在主机默认 shell 内运行 cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
             int r = termTable->rowCount();
             termTable->insertRow(r);
@@ -4605,7 +4634,7 @@ private:
             addItem(a.name + "（自定义）", "bot.svg",
                     [this, host, a] { createCustomAgent(host, a); });
         menu.addSeparator();
-        addItem("PowerShell", "terminal.svg",
+        addItem("主机默认 shell", "terminal.svg",
                 [this, host] { createTerminal(host, ""); });
         addItem("cmd", "terminal.svg",
                 [this, host] { createTerminal(host, "cmd"); });
@@ -5632,7 +5661,7 @@ private:
                         createTerminal(hostId, command);
                     });
             };
-            addTerminal("PowerShell", "");
+            addTerminal("主机默认 shell", "");
             addTerminal("cmd", "cmd");
             for (const CustomTerminal &term : loadCustomTerminals())
                 addTerminal(term.name + "（自定义）",

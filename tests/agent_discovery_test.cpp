@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <cstdio>
 
@@ -81,6 +82,52 @@ int main(int argc, char **argv) {
     CHECK(order == QStringList({"Codex", "pi", "Antigravity CLI",
                                 "Cursor", "Claude Code", "Grok",
                                 "TRAE CLI 2.0"}));
+
+    // Offered filtering (picker effectiveness): disabled codex
+    // leaves both pickers; enabled codex is offered remotely even
+    // when not detected locally, and locally only when detected.
+    {
+        auto mkd = [](const char *runtime, bool found, bool enabled) {
+            agent_discovery::Detected d;
+            d.spec.runtime = runtime;
+            d.spec.label = runtime;
+            d.path = found ? "/x" : "";
+            d.enabled = enabled;
+            return d;
+        };
+        QVector<agent_discovery::Detected> all{
+            mkd("codex", false, true), mkd("pi", true, true),
+            mkd("grok", true, false)};
+        auto runtimes = [](const QVector<agent_discovery::Detected> &v) {
+            QStringList out;
+            for (const auto &d : v) out.append(d.spec.runtime);
+            return out;
+        };
+        CHECK(runtimes(agent_discovery::offered(all, false)) ==
+              QStringList({"codex", "pi"}));
+        CHECK(runtimes(agent_discovery::offered(all, true)) ==
+              QStringList({"pi"}));
+        all[0].path = "/x/codex";
+        CHECK(runtimes(agent_discovery::offered(all, true)) ==
+              QStringList({"codex", "pi"}));
+        all[0].enabled = false;
+        CHECK(runtimes(agent_discovery::offered(all, false)) ==
+              QStringList({"pi"}));
+    }
+    // Enable/disable persists (agents/disabled) and round-trips.
+    {
+        QTemporaryDir cfg;
+        CHECK(cfg.isValid());
+        QCoreApplication::setOrganizationName("runner-qt-test");
+        QCoreApplication::setApplicationName("agent-discovery-test");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope,
+                           cfg.path());
+        agent_discovery::setAgentEnabled("codex", false);
+        CHECK(agent_discovery::disabledAgents().contains("codex"));
+        agent_discovery::setAgentEnabled("codex", true);
+        CHECK(!agent_discovery::disabledAgents().contains("codex"));
+    }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;

@@ -162,6 +162,17 @@ inline int detectedRank(const Detected &d) {
     if (!d.found()) return 2;
     return d.enabled ? 0 : 1;
 }
+// Agents offered for new sessions: enabled ones; the local node
+// additionally requires local detection (exact for this machine),
+// remote nodes keep every enabled agent (no installed list in the
+// protocol; the host rejects what it does not have). Pure, tested.
+inline QVector<Detected> offered(const QVector<Detected> &list,
+                                 bool local) {
+    QVector<Detected> out;
+    for (const auto &d : list)
+        if (d.enabled && (!local || d.found())) out.append(d);
+    return out;
+}
 inline void sortDetected(QVector<Detected> &list) {
     std::stable_sort(list.begin(), list.end(),
                      [](const Detected &a, const Detected &b) {

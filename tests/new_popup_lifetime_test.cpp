@@ -109,6 +109,15 @@ int main(int argc, char **argv) {
           "pendingOpen", "openChat", "attachPane"})
         CHECK(code.find(step) != std::string::npos);
 
+    // Agent enable toggle crash (v0.23.12): refresh function is
+    // shared-owned (not a dangling block-local reference) and the
+    // table rebuild is deferred out of the checkbox's toggled()
+    // signal (rebuilding synchronously deleted the checkbox).
+    CHECK(code.find("make_shared<std::function<void()>>()") !=
+          std::string::npos);
+    CHECK(code.find("[runtime, &refreshDetected]") == std::string::npos);
+    CHECK(code.find("agent toggle runtime=%1") != std::string::npos);
+
     // create_log capped append + rotation (QtCore only).
     {
         QTemporaryDir tmp;
