@@ -11,7 +11,7 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #mainFrame { background: #d97706; }
 #titleBar { background: #f3e7d7; border-bottom: 1px solid #e3c9a8; }
 #titleBar QLabel { color: #5f616b; }
-#titleBar QLabel#appTitle { color: #1c1d22; font-weight: 600; }
+#titleBar QLabel#appTitle { color: #1c1d22; }
 #titleBar QToolButton { background: transparent; border: none; border-radius: 0;
                         padding: 4px 8px; color: #1c1d22; }
 #titleBar QToolButton:hover { background: #efe0cb; }
@@ -27,7 +27,7 @@ QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
 #closeButton:hover, #framelessCloseButton:hover { background: #e81123; color: #ffffff; }
 #closeButton:pressed { background: #f1707a; color: #ffffff; }
 #framelessTitleBar { background: #f3e7d7; border-bottom: 1px solid #e3c9a8; }
-#framelessTitleBar QLabel { color: #1c1d22; font-weight: 600; }
+#framelessTitleBar QLabel { color: #1c1d22; }
 #framelessMaxButton { background: transparent; border: none; border-radius: 0; }
 #framelessMaxButton:hover { background: #ecedf1; }
 QSplitter::handle { background: #d9dbe1; }
@@ -35,7 +35,7 @@ QSplitter::handle:horizontal { width: 1px; }
 QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f8fa; }
 QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius: 0;
                padding: 6px 14px; }
-QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
+QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22;
                border-bottom: 2px solid #00a66a; }
 #sessionTabs::pane { border: none; background: #faf4ed; }
 /* TitleTabBar paints itself (incl. background); no QSS needed. */

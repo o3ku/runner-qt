@@ -79,6 +79,16 @@ static QColor toQColor(GhosttyColorRgb c) { return QColor(c.r, c.g, c.b); }
 static QColor toQColor(Rgb c) { return QColor(c.r, c.g, c.b); }
 static GhosttyColorRgb toGhostty(Rgb c) { return {c.r, c.g, c.b}; }
 
+// SGR 2 faint/dim: blend fg toward bg. 0.40 (not the old 0.58):
+// on the light palette 0.58 was barely distinguishable from
+// normal text (boss: pwsh PSReadLine inline prediction hint
+// looked like typed text).
+static QColor faintBlend(const QColor &fg, const QColor &bg) {
+    return QColor::fromRgbF(fg.redF() * 0.40 + bg.redF() * 0.60,
+                            fg.greenF() * 0.40 + bg.greenF() * 0.60,
+                            fg.blueF() * 0.40 + bg.blueF() * 0.60);
+}
+
 static GhosttyMods toMods(Qt::KeyboardModifiers mods) {
     GhosttyMods out = 0;
     if (mods & Qt::ShiftModifier) out |= GHOSTTY_MODS_SHIFT;
@@ -1569,10 +1579,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     boxdraw::isBoxOrBlock(graphemeBuf[0])) {
                     QColor boxFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
-                        boxFg = QColor::fromRgbF(
-                            boxFg.redF() * 0.58 + drawBg.redF() * 0.42,
-                            boxFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
-                            boxFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
+                        boxFg = faintBlend(boxFg, drawBg);
                     boxDraws.append({cellRect, graphemeBuf[0], boxFg,
                                      bool(style.flags &
                                           GHOSTTY_STYLE_FLAG_BOLD),
@@ -1585,10 +1592,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     int fontKind = bold && italic ? 3 : bold ? 1 : italic ? 2 : 0;
                     QColor textFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
-                        textFg = QColor::fromRgbF(
-                            textFg.redF() * 0.58 + drawBg.redF() * 0.42,
-                            textFg.greenF() * 0.58 + drawBg.greenF() * 0.42,
-                            textFg.blueF() * 0.58 + drawBg.blueF() * 0.42);
+                        textFg = faintBlend(textFg, drawBg);
                     // Merge into the previous run when contiguous,
                     // same style, narrow cell. A space may extend a
                     // run regardless of its own fg (nothing drawn).

@@ -348,7 +348,7 @@ struct SessionPane : QWidget {
         header->setStyleSheet(
             focused ? "#paneHeader { background: #d6d9e0; "
                       "border-bottom: 1px solid #c6c9d1; }"
-                      "#paneHeader QLabel { color: #1c1d22; font-weight: 600; }"
+                      "#paneHeader QLabel { color: #1c1d22; }"
                     : "");
     }
     // Dim note fed into the (blank) terminal while the session is
@@ -509,7 +509,6 @@ public:
         if (kind == "node") {
             bool online = idx.data(kPickerOnlineRole).toBool();
             QFont f = opt.font;
-            f.setBold(true);
             p->setFont(f);
             p->setPen(online ? QColor(0x1c, 0x1d, 0x22)
                              : QColor(0x9a, 0x9d, 0xaa));
@@ -553,7 +552,7 @@ public:
                 x += 24;
             }
             QFont f = opt.font;
-            f.setBold(mission);
+            
             if (!mission) f.setPointSizeF(f.pointSizeF() * 0.85);
             p->setFont(f);
             p->setPen(mission ? QColor(0x1c, 0x1d, 0x22)
@@ -2473,8 +2472,7 @@ private:
         brand->setPixmap(runnerIcon("brand-mark.svg").pixmap(28, 28));
         brandRow->addWidget(brand);
         auto *heading = new QLabel("欢迎使用 RunnerQt", body);
-        QFont hf = heading->font(); hf.setPointSize(14); hf.setBold(true);
-        heading->setFont(hf);
+        QFont hf = heading->font(); hf.setPointSize(15);        heading->setFont(hf);
         brandRow->addWidget(heading);
         brandRow->addStretch();
         layout->addLayout(brandRow);
@@ -2845,8 +2843,9 @@ private:
         auto sectionHeading = [](const QString &text, QWidget *parent) {
             auto *label = new QLabel(text, parent);
             QFont f = label->font();
-            f.setBold(true);
+            f.setPointSizeF(f.pointSizeF() * 1.1);
             label->setFont(f);
+            label->setStyleSheet("color: #1c1d22;");
             return label;
         };
         QTableWidget *termTable = nullptr;
@@ -2945,7 +2944,6 @@ private:
         auto groupHeading = [tForm, termPage](const QString &text) {
             auto *label = new QLabel(text, termPage);
             QFont f = label->font();
-            f.setBold(true);
             label->setFont(f);
             label->setStyleSheet("color: #5f616b;");
             tForm->addRow(label);
@@ -3359,7 +3357,6 @@ private:
             auto *headRow = new QHBoxLayout;
             auto *headLabel = new QLabel("已检测的智能体（本机）", page);
             QFont headFont = headLabel->font();
-            headFont.setBold(true);
             headLabel->setFont(headFont);
             headRow->addWidget(headLabel);
             headRow->addStretch();
@@ -3447,7 +3444,6 @@ private:
         accLayout->setContentsMargins(20, 16, 20, 16);
         auto *accTitle = new QLabel("账户与远程访问", account);
         QFont accFont = accTitle->font();
-        accFont.setBold(true);
         accTitle->setFont(accFont);
         accLayout->addWidget(accTitle);
         accLayout->addWidget(new QLabel(
@@ -3469,7 +3465,6 @@ private:
         // 更新：自动检查开关（即时保存）+ 手动检查 + 状态/下载。
         auto *updateTitle = new QLabel("更新", about);
         QFont updateFont = updateTitle->font();
-        updateFont.setBold(true);
         updateTitle->setFont(updateFont);
         aboutLayout->addWidget(updateTitle);
         auto *autoCheck = new QCheckBox(
@@ -3520,7 +3515,6 @@ private:
         refreshUpdateUi();
         auto *diagTitle = new QLabel("诊断", about);
         QFont diagFont = diagTitle->font();
-        diagFont.setBold(true);
         diagTitle->setFont(diagFont);
         aboutLayout->addWidget(diagTitle);
         // Toast identity: the one piece of shell state we write.
@@ -3563,7 +3557,6 @@ private:
         scLayout->setContentsMargins(20, 16, 20, 16);
         auto *scTitle = new QLabel("快捷键", shortcutsPage);
         QFont scFont = scTitle->font();
-        scFont.setBold(true);
         scTitle->setFont(scFont);
         scLayout->addWidget(scTitle);
         QVector<QPair<QString, QString>> shortcuts;

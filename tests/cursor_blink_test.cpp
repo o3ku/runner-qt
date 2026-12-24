@@ -99,6 +99,24 @@ int main(int argc, char **argv) {
     QColor plainB = cursorCell();
     CHECK(plainA == plainB);
 
+    // SGR 2 faint (pwsh PSReadLine inline prediction): the faint
+    // full-block cell must be clearly lighter than the normal
+    // one on the light palette (boss: hint indistinguishable).
+    term.feed("\x1b[?25h\x1b[2J\x1b[H\xe2\x96\x88\x1b[2m\xe2\x96\x88\x1b[0m");
+    pump(50);
+    {
+        QApplication::processEvents();
+        QImage img = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        QColor normal = img.pixelColor(cw / 2, 4);
+        QColor faint = img.pixelColor(cw + cw / 2, 4);
+        auto lum = [](const QColor &c) {
+            return 0.2126 * c.redF() + 0.7152 * c.greenF() +
+                   0.0722 * c.blueF();
+        };
+        CHECK(lum(faint) - lum(normal) > 0.25);
+    }
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }
