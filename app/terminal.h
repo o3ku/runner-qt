@@ -137,7 +137,9 @@ public:
     // tab switches never flicker.
     void setPalette(const session_actions_logic::Palette &palette);
     // Shell sessions render SGR bold as normal weight (boss:
-    // bold keywords in terminal pages; agent pages keep bold).
+    // bold keywords in terminal pages; agent pages keep bold)
+    // and get left/right padding (below); agent TUIs (pi) pad
+    // themselves, so agent sessions get neither.
     void setSuppressBold(bool on);
     bool suppressBold() const { return suppressBold_; }
     session_actions_logic::Palette palette() const { return palette_; }
@@ -226,11 +228,14 @@ private:
     // every run drift left inside itself and jump back at the
     // next run/CJK boundary -- irregular mixed CJK/Latin gaps.
     qreal cellWf_ = 9;
-    // Left/right breathing room so the first/last glyph never
-    // touches the window border (boss 2026-12-24). All grid
+    // Left/right breathing room for shell sessions so the
+    // first/last glyph never touches the window border (boss
+    // 2026-12-24; pwsh prints flush, pi pads itself). All grid
     // x-positions go through xPx(); cols/mouse/IME subtract it.
-    static constexpr int kPadX = 6;
-    int xPx(int col) const { return kPadX + int(std::lround(col * cellWf_)); }
+    // suppressBold_ is exactly "is shell session" (set from
+    // pane->isShell at every attach), so it gates the padding.
+    int padX() const { return suppressBold_ ? 6 : 0; }
+    int xPx(int col) const { return padX() + int(std::lround(col * cellWf_)); }
     QRect cellRectPx(int col, int row, int colsWide = 1) const {
         return QRect(xPx(col), row * cellH_,
                      xPx(col + colsWide) - xPx(col), cellH_);

@@ -123,10 +123,17 @@ int main(int argc, char **argv) {
     // toggle state here; paint uses it for fontKind/box weight
     // (source-guarded in new-popup-lifetime-test).
     CHECK(!term.suppressBold());
+    // Shell sessions also get 6px left/right padding (pwsh
+    // prints flush to the border; pi pads itself), so the
+    // same widget width yields fewer columns than an agent
+    // session, and toggling back restores them.
+    const int agentCols = term.cols();
     term.setSuppressBold(true);
     CHECK(term.suppressBold());
+    CHECK(term.cols() < agentCols);
     term.setSuppressBold(false);
     CHECK(!term.suppressBold());
+    CHECK(term.cols() == agentCols);
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;

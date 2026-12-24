@@ -418,6 +418,9 @@ void TerminalWidget::bellEffect() {
 void TerminalWidget::setSuppressBold(bool on) {
     if (suppressBold_ == on) return;
     suppressBold_ = on;
+    // Padding follows shell-ness: the column count changes
+    // with it, so re-derive the grid from the widget size.
+    if (width() > 0) syncGridToWidget(true);
     forceFullPaint_ = true;
     repaint(); // synchronous: offscreen grab() otherwise stale
 }
@@ -679,7 +682,7 @@ void TerminalWidget::applyGridFromWidget() {
     // Recompute from the widget's size NOW: the trailing
     // application must land on the exact final grid, not the
     // size captured when the drag started.
-    const int cols = qMax(20, int((width() - 2 * kPadX) / cellWf_));
+    const int cols = qMax(20, int((width() - 2 * padX()) / cellWf_));
     const int rows = qMax(8, height() / cellH_);
     if (cols != cols_ || rows != rows_) {
         setGridSize(cols, rows);
@@ -688,7 +691,7 @@ void TerminalWidget::applyGridFromWidget() {
 }
 
 void TerminalWidget::syncGridToWidget(bool immediate) {
-    const int cols = qMax(20, int((width() - 2 * kPadX) / cellWf_));
+    const int cols = qMax(20, int((width() - 2 * padX()) / cellWf_));
     const int rows = qMax(8, height() / cellH_);
     if (cols == cols_ && rows == rows_) {
         // Dragged back to the applied grid: nothing pending.
@@ -1893,7 +1896,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         for (uint cp : ime_.preedit.toUcs4())
             w += ghostty_unicode_codepoint_width(cp);
         QPoint anchor = ime_.anchorRect(cols_, rows_, cellWf_, cellH_,
-                                        width(), height(), kPadX)
+                                        width(), height(), padX())
                             .topLeft();
         QRect rect(anchor.x(), anchor.y(),
                    qMax(cellW_, int(std::lround(w * cellWf_))), cellH_);
@@ -2102,7 +2105,7 @@ void TerminalWidget::sendFocus(bool gained) {
 // drag the candidate window.
 void TerminalWidget::imeNotify(const char *why) {
     QRect r = ime_.anchorRect(cols_, rows_, cellWf_, cellH_, width(),
-                              height(), kPadX);
+                              height(), padX());
     ime_log::write(QStringLiteral(
                        "term %1 state=%2 anchor=(%3,%4) valid=%5 "
                        "rect=(%6,%7,%8x%9) focus=%10 visible=%11")
@@ -2208,7 +2211,7 @@ QVariant TerminalWidget::inputMethodQuery(
         return !ime_.suspended();
     case Qt::ImCursorRectangle:
         return ime_.anchorRect(cols_, rows_, cellWf_, cellH_,
-                               width(), height(), kPadX);
+                               width(), height(), padX());
     case Qt::ImFont:
         return font_;
     case Qt::ImCursorPosition:
@@ -2224,7 +2227,7 @@ QVariant TerminalWidget::inputMethodQuery(
 
 // --- Mouse, selection, clipboard, paste ------------------------------
 QPoint TerminalWidget::cellAt(const QPoint &pos) const {
-    return QPoint(qBound(0, int((pos.x() - kPadX) / cellWf_), cols_ - 1),
+    return QPoint(qBound(0, int((pos.x() - padX()) / cellWf_), cols_ - 1),
                   qBound(0, pos.y() / cellH_, rows_ - 1));
 }
 
@@ -2245,7 +2248,7 @@ bool TerminalWidget::encodeMouse(int action, int button,
     ghostty_mouse_encoder_set_from_terminal(mouseEnc_, term_);
     GhosttyMouseEncoderSize size{};
     size.size = sizeof(size);
-    size.screen_width = uint32_t(qMax(1, width() - 2 * kPadX));
+    size.screen_width = uint32_t(qMax(1, width() - 2 * padX()));
     size.screen_height = uint32_t(height());
     size.cell_width = uint32_t(cellW_);
     size.cell_height = uint32_t(cellH_);
@@ -2262,7 +2265,7 @@ bool TerminalWidget::encodeMouse(int action, int button,
     else
         ghostty_mouse_event_clear_button(mouseEvent_);
     ghostty_mouse_event_set_mods(mouseEvent_, toMods(mods));
-    GhosttyMousePosition mp{float(pos.x() - kPadX), float(pos.y())};
+    GhosttyMousePosition mp{float(pos.x() - padX()), float(pos.y())};
     ghostty_mouse_event_set_position(mouseEvent_, mp);
     uint8_t buf[64];
     size_t written = 0;
