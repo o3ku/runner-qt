@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
     term.setSuppressBold(true);
     pump(50);
     double plainInk = ink();
+    std::printf("boldInk=%.2f plainInk=%.2f\n", boldInk, plainInk);
     CHECK(plainInk < boldInk);
     term.setSuppressBold(false);
 
