@@ -226,7 +226,11 @@ private:
     // every run drift left inside itself and jump back at the
     // next run/CJK boundary -- irregular mixed CJK/Latin gaps.
     qreal cellWf_ = 9;
-    int xPx(int col) const { return int(std::lround(col * cellWf_)); }
+    // Left/right breathing room so the first/last glyph never
+    // touches the window border (boss 2026-12-24). All grid
+    // x-positions go through xPx(); cols/mouse/IME subtract it.
+    static constexpr int kPadX = 6;
+    int xPx(int col) const { return kPadX + int(std::lround(col * cellWf_)); }
     QRect cellRectPx(int col, int row, int colsWide = 1) const {
         return QRect(xPx(col), row * cellH_,
                      xPx(col + colsWide) - xPx(col), cellH_);
