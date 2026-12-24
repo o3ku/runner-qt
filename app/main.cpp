@@ -4747,22 +4747,29 @@ private:
         });
     }
 
+    // Pointers into map storage (findInHostMap, session_info.h);
+    // valid until the next overview sync replaces the entry.
+    // The previous `.value(host)` range-for returned addresses
+    // into a temporary QVector -- dangling on every call, the
+    // root cause of the repeated boss crashes through v0.23.12.
     const ChatInfo *findChat(const QString &host, const QString &session) {
-        for (const auto &chat : chatsByHost_.value(host))
-            if (chat.session == session) return &chat;
-        return nullptr;
+        return findInHostMap(chatsByHost_, host, [&](const ChatInfo &c) {
+            return c.session == session;
+        });
     }
     const ChatInfo *findArchived(const QString &host,
                                  const QString &session) {
-        for (const auto &chat : archivedByHost_.value(host))
-            if (chat.session == session) return &chat;
-        return nullptr;
+        return findInHostMap(archivedByHost_, host,
+                             [&](const ChatInfo &c) {
+                                 return c.session == session;
+                             });
     }
     const MissionInfo *findMission(const QString &host,
                                    const QString &missionId) {
-        for (const auto &mission : missionsByHost_.value(host))
-            if (mission.id == missionId) return &mission;
-        return nullptr;
+        return findInHostMap(missionsByHost_, host,
+                             [&](const MissionInfo &m) {
+                                 return m.id == missionId;
+                             });
     }
     // The member a mission/ask row opens: the asker for an ask,
     // else needsYou first, then lead, then roster order.
@@ -5986,6 +5993,13 @@ private:
                               .arg(pane->host, pane->session.left(8)));
         const ChatInfo *chat = findChat(pane->host, pane->session);
         if (chat) {
+            // Discriminator for the v0.23.12 dangling-findChat
+            // crash: sane lengths here mean the pointer is live.
+            create_log::write(QStringLiteral(
+                "attachPane chat titleLen=%1 cwdLen=%2 kind=%3")
+                                  .arg(chat->title.size())
+                                  .arg(chat->cwd.size())
+                                  .arg(chat->kind));
             pane->status = chat->status;
             pane->unread = unread_logic::merge(pane->unread,
                                                chat->unread,

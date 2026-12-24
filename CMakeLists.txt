@@ -167,6 +167,17 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
 endif()
 add_test(NAME new-popup-lifetime COMMAND new-popup-lifetime-test)
 
+# findChat dangling-pointer regression (v0.23.13): QMap::value()
+# temporary element addresses read as freed memory in
+# attachPane/guessShell (boss crash dumps v0.23.12). Heap-churn
+# stress + source guard.
+add_executable(find-chat-lifetime-test tests/find_chat_lifetime_test.cpp)
+target_include_directories(find-chat-lifetime-test PRIVATE app)
+target_compile_definitions(find-chat-lifetime-test PRIVATE
+    RQ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(find-chat-lifetime-test PRIVATE Qt6::Widgets Qt6::Svg)
+add_test(NAME find-chat-lifetime COMMAND find-chat-lifetime-test)
+
 # Pure-logic test for tab/split layout math (no Qt needed).
 add_executable(tabs-logic-test tests/tabs_logic_test.cpp)
 target_include_directories(tabs-logic-test PRIVATE app)

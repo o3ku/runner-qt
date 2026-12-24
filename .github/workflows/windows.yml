@@ -114,6 +114,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "settings-controls-test failed" }
           .\build\new-popup-lifetime-test.exe
           if ($LASTEXITCODE -ne 0) { throw "new-popup-lifetime-test failed" }
+          .\build\find-chat-lifetime-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "find-chat-lifetime-test failed" }
           .\build\cursor-blink-test.exe
           if ($LASTEXITCODE -ne 0) { throw "cursor-blink-test failed" }
           .\build\dirty-paint-test.exe

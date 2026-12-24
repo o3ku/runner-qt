@@ -12,6 +12,7 @@
 #include <QSvgRenderer>
 #include <QVector>
 #include <QHash>
+#include <QMap>
 
 inline QIcon runnerIcon(const char *name) {
     // Cached (v0.20.0, startup/picker): constructing a QIcon from
@@ -114,6 +115,27 @@ struct ChatInfo {
     }
     bool operator!=(const ChatInfo &o) const { return !(*this == o); }
 };
+
+// Find an element in a per-host vector map, returning a pointer
+// into the map's own storage. NEVER write this as
+// `for (const auto &x : map.value(host)) return &x;` --
+// QMap::value() returns the QVector BY VALUE, so the element
+// address points into a temporary that dies at the return:
+// every caller then reads freed memory (boss crashes through
+// v0.23.12: heap corruption 0xc0000374 on rapid tab switch, then
+// AV reading cwd[1] in guessShell via attachPane, QString data
+// pointer 0x40004 in crash-20261224-130747.dmp). The returned
+// pointer is valid until the map entry is replaced (overview
+// sync) -- callers must copy before any event-loop turn.
+template <typename T, typename Pred>
+inline const T *findInHostMap(const QMap<QString, QVector<T>> &map,
+                              const QString &host, Pred pred) {
+    auto it = map.constFind(host);
+    if (it == map.constEnd()) return nullptr;
+    for (const T &item : it.value())
+        if (pred(item)) return &item;
+    return nullptr;
+}
 
 // One pending mission question (Overview.missions[].asks).
 // Shown in the picker; answering happens in the asker's own
