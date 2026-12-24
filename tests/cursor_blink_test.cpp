@@ -254,6 +254,26 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Hyphen must be inset, not full-cell ink (boss screenshot
+    // 2026-12-24: Sarasa '-' merged into the preceding CJK
+    // horizontal stroke). Cell edges stay background, centre
+    // carries ink.
+    {
+        term.feed("\x1b[?25l\x1b[2J\x1b[Ha-b");
+        pump(50);
+        QImage img = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        QColor bg = img.pixelColor(10 * cw, 2);
+        bool edgeInk = false, centreInk = false;
+        for (int y = 0; y < 40 && y < img.height(); ++y) {
+            if (img.pixelColor(cw, y) != bg) edgeInk = true;
+            if (img.pixelColor(2 * cw - 1, y) != bg) edgeInk = true;
+            if (img.pixelColor(cw + cw / 2, y) != bg) centreInk = true;
+        }
+        CHECK(!edgeInk);
+        CHECK(centreInk);
+    }
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

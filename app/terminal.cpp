@@ -1237,6 +1237,19 @@ static void drawBoxOrBlock(QPainter &painter, const QRect &r,
                            uint32_t cp, const QColor &color, bool bold) {
     const int w = r.width(), h = r.height();
     if (w <= 0 || h <= 0) return;
+    if (cp == '-') {
+        // Sarasa/Iosevka hyphen ink spans the full cell advance,
+        // so next to a CJK horizontal stroke at the same height
+        // it merges into that glyph (boss screenshot 2026-12-24:
+        // 样- read as one long stroke) and "--" loses its count.
+        // Draw it inset like box drawing: centred segment with
+        // clear space on both sides.
+        double t = qMax(1.0, h / 11.0);
+        if (bold) t += 0.7;
+        painter.fillRect(QRectF(r.x() + w * 0.18, r.y() + h * 0.54 - t / 2,
+                                w * 0.64, t), color);
+        return;
+    }
     auto fill = [&](double fx, double fy, double fw, double fh,
                     int alpha = 255) {
         QColor c = color;
@@ -1617,7 +1630,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                         &buf);
                 }
                 if (buf.len == 1 &&
-                    boxdraw::isBoxOrBlock(graphemeBuf[0])) {
+                    (boxdraw::isBoxOrBlock(graphemeBuf[0]) ||
+                     graphemeBuf[0] == '-')) {
                     QColor boxFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
                         boxFg = faintBlend(boxFg, drawBg);
@@ -1868,7 +1882,9 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QString text;
         for (int i = 0; i < colOfChar.size(); ++i)
             if (colOfChar[i] == fakeCursorX_) { text = row.mid(i, 1); break; }
-        if (!text.trimmed().isEmpty()) {
+        if (text == QLatin1String("-")) {
+            drawBoxOrBlock(painter, cellRect, '-', fg, false);
+        } else if (!text.trimmed().isEmpty()) {
             painter.setFont(font_);
             painter.setPen(fg);
             painter.drawText(QPointF(xPxF(fakeCursorX_),
@@ -1909,7 +1925,10 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             QString text;
             for (int i = 0; i < colOfChar.size(); ++i)
                 if (colOfChar[i] == cx) { text = row.mid(i, 1); break; }
-            if (!text.trimmed().isEmpty()) {
+            if (text == QLatin1String("-")) {
+                drawBoxOrBlock(painter, cellRect, '-',
+                               toQColor(pal.cursorAccent), false);
+            } else if (!text.trimmed().isEmpty()) {
                 painter.setFont(font_);
                 painter.setPen(toQColor(pal.cursorAccent));
                 painter.drawText(QPointF(xPxF(cx), cellRect.y() + baseline),
