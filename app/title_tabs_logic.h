@@ -37,6 +37,17 @@ inline bool showNode(int tabWidthPx) {
     return tabWidthPx >= kNodeHideBelowWidth;
 }
 
+// Measured width for a tab that carries a node name: never
+// below the node-hide threshold, so a freshly created session
+// with a short/empty title still shows its host identifier
+// instead of the hide rule swallowing it (boss report:
+// new remote term tab had no host label).
+inline int tabWidthWithNode(int contentWidth, bool hasNode) {
+    int w = tabWidth(contentWidth);
+    if (hasNode) w = std::max(w, kNodeHideBelowWidth);
+    return w;
+}
+
 // Node slot width (6px gap + elided text) within `avail` px
 // shared with the title. The node gets whatever the title does
 // not need, at least kNodeBaseReserve; once the tab expanded

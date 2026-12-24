@@ -282,7 +282,8 @@ private:
                            : QFontMetrics(smallFont).horizontalAdvance(
                                      info.node) + 6) +
                       28;
-        return title_tabs_logic::tabWidth(content);
+        return title_tabs_logic::tabWidthWithNode(
+            content, !info.node.isEmpty());
     }
     int totalWidth() const {
         int total = 0;

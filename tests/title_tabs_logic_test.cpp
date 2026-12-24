@@ -59,6 +59,15 @@ int main() {
     check(nodeSlotWidth(50, 400, 90, 160) == 0,
           "node dropped when title unreadable");
 
+    // Fresh tab, short title, node present: width expands to
+    // the node-hide threshold so the host label shows.
+    check(tabWidthWithNode(120, true) == kNodeHideBelowWidth,
+          "node tab expands to show host");
+    check(tabWidthWithNode(120, false) == kMinTabWidth,
+          "no-node tab keeps min width");
+    check(tabWidthWithNode(400, true) == kMaxTabWidth,
+          "node tab still clamps to max");
+
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;
 }

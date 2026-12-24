@@ -4072,6 +4072,24 @@ private:
         if (picker_) refreshPicker();
     }
 
+    // Host label for tabs/tooltips. hostNames_ is filled by the
+    // nodes event; a tab created before that (or for a host the
+    // last nodes tick did not carry) must still show an
+    // identifier, so fall back to the raw hosts list, then a
+    // short id -- never empty for a remote host.
+    QString hostDisplayName(const QString &host) const {
+        QString name = hostNames_.value(host);
+        if (!name.isEmpty()) return name;
+        if (host == "local") return QStringLiteral("本机");
+        for (const auto &value : hosts_) {
+            QJsonObject h = value.toObject();
+            if (h["id"].toString() == host &&
+                !h["name"].toString().isEmpty())
+                return h["name"].toString();
+        }
+        return host.left(8);
+    }
+
     void refreshTitleTabs() {
         if (!titleTabBar_) return;
         QVector<TitleTabInfo> infos;
@@ -4092,7 +4110,7 @@ private:
             info.title = focused->title;
             if (tab->panes.size() == 2)
                 info.title += " | " + tab->panes[1 - tab->focused]->title;
-            info.node = hostNames_.value(focused->host);
+            info.node = hostDisplayName(focused->host);
             info.color = statusColor(worst->status, worst->unread,
                                      flashOn_);
             info.isShell = focused->isShell;
@@ -4107,7 +4125,7 @@ private:
                 // elide: full title, type, node, status.
                 QString tip = pane->title + "\n" +
                               (pane->isShell ? "终端" : "Agent") +
-                              " · " + hostNames_.value(pane->host) +
+                              " · " + hostDisplayName(pane->host) +
                               " · " +
                               statusLabel(pane->status, pane->unread);
                 if (const ChatInfo *chat =
