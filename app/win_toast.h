@@ -10,8 +10,10 @@
 // "RunnerQt" and clicking one while the app runs fires the WinRT
 // Activated event, which foregrounds the window and opens the
 // session. If the app has exited, an Action Center click launches
-// the exe through the shortcut (no session argument survives that
-// path without a registered COM activator -- documented limit).
+// the exe through the shortcut with the launch string as a
+// command-line argument; main() parses it (and forwards it
+// through the single-instance pipe when already running), so
+// the session opens either way.
 //
 // Implementation: raw WinRT COM (RoActivateInstance /
 // RoGetActivationFactory + vtable slots) against combase, so the

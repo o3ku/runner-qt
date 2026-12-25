@@ -79,6 +79,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QToolButton>
 #include <algorithm>
 #include <functional>
+#include <thread>
 #include <memory>
 #include <utility>
 
@@ -210,8 +211,21 @@ struct PendingNotification {
     QString host, session, title;
 };
 
-// Custom agent/terminal definitions (Settings, persisted QSettings).
-struct CustomAgent { QString name, runtime, command, args, workingDir, model; };
+// QSettings save with visible failure: sync() + status check.
+// Callers surface false to the user (toast/message) instead of
+// silently losing settings (audit v0.23.30).
+static bool syncSettings(QSettings &settings) {
+    settings.sync();
+    return settings.status() == QSettings::NoError;
+}
+
+// Custom agent presets / terminal definitions (Settings,
+// persisted QSettings). A preset is only name+runtime+cwd+model
+// and starts through the native createChat runtime path.
+// Custom command/args were removed (boss ruling: no CreateRole
+// workaround; runnerd has no native custom-command agent), and
+// any command/args saved by older versions are ignored on load.
+struct CustomAgent { QString name, runtime, workingDir, model; };
 struct CustomTerminal { QString name, command, args; };
 static QVector<CustomAgent> loadCustomAgents() {
     QVector<CustomAgent> out;
@@ -220,21 +234,19 @@ static QVector<CustomAgent> loadCustomAgents() {
     for (const auto &v : arr) {
         QJsonObject o = v.toObject();
         out.append({o["name"].toString(), o["runtime"].toString("pi"),
-                    o["command"].toString(), o["args"].toString(),
                     o["workingDir"].toString(), o["model"].toString()});
     }
     return out;
 }
-static void saveCustomAgents(const QVector<CustomAgent> &list) {
+static bool saveCustomAgents(const QVector<CustomAgent> &list) {
     QJsonArray arr;
     for (const auto &a : list)
         arr.append(QJsonObject{{"name", a.name}, {"runtime", a.runtime},
-            {"command", a.command}, {"args", a.args},
             {"workingDir", a.workingDir}, {"model", a.model}});
     QSettings settings;
     settings.setValue("custom/agents",
         QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
-    settings.sync();
+    return syncSettings(settings);
 }
 static QVector<CustomTerminal> loadCustomTerminals() {
     QVector<CustomTerminal> out;
@@ -246,24 +258,14 @@ static QVector<CustomTerminal> loadCustomTerminals() {
     }
     return out;
 }
-static void saveCustomTerminals(const QVector<CustomTerminal> &list) {
+static bool saveCustomTerminals(const QVector<CustomTerminal> &list) {
     QJsonArray arr;
     for (const auto &t : list)
         arr.append(QJsonObject{{"name", t.name}, {"command", t.command}, {"args", t.args}});
     QSettings settings;
     settings.setValue("custom/terminals",
         QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
-    settings.sync();
-}
-static QString slugify(const QString &name) {
-    QString out;
-    for (QChar c : name.toLower())
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
-            out += c;
-        else if (!out.isEmpty() && !out.endsWith('-')) out += '-';
-    while (out.endsWith('-')) out.chop(1);
-    if (out.isEmpty() || out[0].isDigit()) out = "qt-" + out;
-    return out.left(32);
+    return syncSettings(settings);
 }
 
 // One open session in the center area: a terminal plus, when its
@@ -760,6 +762,10 @@ public:
         // right surface on its own.
     }
 
+    void handleLaunchPayload(const QString &payload) {
+        handleLaunchPayloadImpl(payload);
+    }
+
     MainWindow() {
         setWindowTitle("Runner");
         // Window icon comes from QApplication::setWindowIcon in
@@ -985,6 +991,25 @@ public:
         toast_->show();
         toast_->raise();
         toastTimer_->start(4000);
+    }
+    // Error surface that stays visible over a modal dialog
+    // (Settings/PIN): a toast on the main window sits behind the
+    // modal and pairing/save failures looked like nothing
+    // happened (audit v0.23.30).
+    void showError(const QString &text) {
+        if (QWidget *modal = QApplication::activeModalWidget();
+            modal && modal != this) {
+            framelessMessage(modal, "RunnerQt", text, {"确定"});
+            return;
+        }
+        showToast(text);
+    }
+    bool saveSettingChecked(const QString &key, const QVariant &value) {
+        QSettings s;
+        s.setValue(key, value);
+        if (syncSettings(s)) return true;
+        showError("设置保存失败（" + key + "），重启后可能丢失。");
+        return false;
     }
 
     void onEvent(const QJsonObject &ev) {
@@ -1294,25 +1319,9 @@ public:
                 showToast("已恢复归档会话，正在打开…");
                 // pendingOpen was set when the restore was asked;
                 // the next overview carries the session again.
-            } else if (tag == "createRole") {
-                if (host == pendingRoleHost_ && !pendingRoleHandle_.isEmpty()) {
-                    sendCommand({{"cmd", "createChat"}, {"host", host},
-                                 {"role", pendingRoleHandle_},
-                                 {"cols", newSessionCols()}, {"rows", newSessionRows()}});
-                    pendingRoleHost_.clear(); pendingRoleHandle_.clear();
-                }
             }
         } else if (type == "error") {
             QString tag = ev["tag"].toString();
-            // Role may already exist on host: fall back to starting it.
-            if (tag == "createRole" && host == pendingRoleHost_ &&
-                !pendingRoleHandle_.isEmpty()) {
-                sendCommand({{"cmd", "createChat"}, {"host", host},
-                             {"role", pendingRoleHandle_},
-                             {"cols", newSessionCols()}, {"rows", newSessionRows()}});
-                pendingRoleHost_.clear(); pendingRoleHandle_.clear();
-                return;
-            }
             if (tag == "restart") {
                 pendingRestartHost_.clear();
                 pendingRestartSession_.clear();
@@ -1357,7 +1366,7 @@ public:
                 return;
             }
             if (isVisible())
-                showToast("错误：" + ev["message"].toString());
+                showError("错误：" + ev["message"].toString());
         }
     }
 
@@ -1514,7 +1523,8 @@ private:
     // they survive tab close and restart (v0.22.0).
     QJsonObject tabPrefs_;
     QFont termFont_;
-    bool layoutRestored_ = false; // saveLayout guard during startup
+    bool layoutRestored_ = false;
+    bool layoutSaveErrorShown_ = false; // saveLayout guard during startup
     bool switchingTabs_ = false;  // reentrancy guard
     int tabSwitchGen_ = 0; // rapid-switch coalescing generation
     // Perf instrumentation state (perf_log.h): summary timer runs
@@ -1577,7 +1587,6 @@ private:
     // recent) for switcher ordering; in-memory only.
     QStringList recentSessions_;
     QString pendingOpenHost_, pendingOpenSession_;
-    QString pendingRoleHost_, pendingRoleHandle_;
     QString pendingShellCommand_, pendingShellSession_, pendingShellHost_;
     qint64 pendingShellExpiry_ = 0;
     bool flashOn_ = true;
@@ -1640,6 +1649,7 @@ private:
     QString overlayKind_; // palette|session|host|palette-* submenu
     QWidget *overlayReturnFocus_ = nullptr;
     bool overlayComposing_ = false; // IME preedit in overlay input
+    QElapsedTimer overlayRefreshTimer_;
     // + session picker popover (rebuilt per open, deleted on
     // close; model rows are node headers + sessions).
     QFrame *picker_ = nullptr;
@@ -1678,11 +1688,31 @@ private:
     }
 
     void openNotifiedSession(const QString &host, const QString &session) {
-        if (const ChatInfo *found = findChat(host, session)) {
-            ChatInfo chat = *found;
-            openChat(chat);
+        if (!host.isEmpty() && !session.isEmpty()) {
+            if (const ChatInfo *found = findChat(host, session)) {
+                ChatInfo chat = *found;
+                openChat(chat);
+            } else {
+                // Cold start from an Action Center click: the
+                // overview has not arrived yet; pendingOpen
+                // opens it when it does.
+                pendingOpenHost_ = host;
+                pendingOpenSession_ = session;
+            }
         }
         focusWindow();
+    }
+    // Toast launch payload ("host<US>session", percent-encoded
+    // in the XML; Windows passes it as a command-line argument
+    // when the app was not running, and our second launch
+    // forwards it through the single-instance pipe).
+    void handleLaunchPayloadImpl(const QString &payload) {
+        QString decoded = QUrl::fromPercentEncoding(payload.toUtf8());
+        QStringList parts = decoded.split(QChar(0x1f));
+        if (parts.size() == 2)
+            openNotifiedSession(parts[0], parts[1]);
+        else
+            wakeExisting();
     }
 
     // One notification through WinRT toast; false = caller falls
@@ -2401,10 +2431,12 @@ private:
             !update_logic::sha256Matches(update_.sha256.toStdString(),
                                          actual.toStdString())) {
             QFile::remove(downloadZipPath_);
-            if (attempt == 0 && !update_.sha256.isEmpty()) {
-                // Mirror served wrong bytes; try direct once.
-                setDownloadStatus("镜像文件校验不符，切换直连重试…");
-                startDownloadAttempt(1);
+            if (!update_.sha256.isEmpty() &&
+                attempt + 1 < update_logic::downloadAttemptCount()) {
+                // This source served wrong bytes; try the next
+                // mirror/direct source in the chain.
+                setDownloadStatus("文件校验不符，切换下载源重试…");
+                startDownloadAttempt(attempt + 1);
                 return;
             }
             downloading_ = false;
@@ -2782,9 +2814,8 @@ private:
         auto *bannerDismiss = new QPushButton("忽略此版本", updateBanner_);
         bannerDismiss->setFocusPolicy(Qt::NoFocus);
         connect(bannerDismiss, &QPushButton::clicked, this, [this] {
-            QSettings s;
-            s.setValue("update/dismissedVersion", update_.version);
-            s.sync();
+            saveSettingChecked("update/dismissedVersion",
+                               update_.version);
             updateBanner_->hide();
         });
         bannerRow->addWidget(bannerDismiss);
@@ -2812,6 +2843,10 @@ private:
         QSettings settings;
         settings.setValue("tabs/layout", tabsLayoutJson());
         settings.setValue("window/geometry", saveGeometry());
+        if (!syncSettings(settings) && !layoutSaveErrorShown_) {
+            layoutSaveErrorShown_ = true;
+            showError("窗口/标签布局保存失败，重启后可能丢失。");
+        }
     }
 
     // Refresh the Settings 账户 node table (current route +
@@ -2925,10 +2960,9 @@ private:
         QSettings settings;
         // All settings apply + persist instantly (official Runner
         // behaviour); the dialog only has a Close button.
-        auto saveSetting = [](const QString &key, const QVariant &value) {
-            QSettings s;
-            s.setValue(key, value);
-            s.sync();
+        auto saveSetting = [this](const QString &key,
+                                  const QVariant &value) {
+            saveSettingChecked(key, value);
         };
         // Merged pages can outgrow the dialog: wrap content in a
         // flat scroll area (square corners, no frame).
@@ -3329,6 +3363,17 @@ private:
         // (orderedHosts: 本机 -> 在线已配对 -> 在线未配对 ->
         // 离线), rebuilt live on nodes events while open.
         auto rebuildRows = [this, directTable] {
+            // Nodes tick (60 s) must not wipe a manual-address
+            // edit in progress: defer until editing ends.
+            QWidget *focus = QApplication::focusWidget();
+            bool editing = focus && focus != directTable &&
+                           directTable->isAncestorOf(focus);
+            if (editing) {
+                QTimer::singleShot(2000, this, [this] {
+                    if (rebuildDirectTable_) rebuildDirectTable_();
+                });
+                return;
+            }
             QString selected = directTableHosts_.value(
                 directTable->currentRow());
             QSignalBlocker blocker(directTable);
@@ -3426,9 +3471,18 @@ private:
         auto *agentsLayout = new QVBoxLayout(agentsContent);
         agentsLayout->setContentsMargins(20, 16, 20, 16);
         QTableWidget *agentTable = nullptr;
-        makeCrudSection(agentsContent, agentsLayout, "自定义智能体",
-                        {"名称", "Runtime", "命令", "参数", "工作目录", "模型"},
+        makeCrudSection(agentsContent, agentsLayout, "自定义智能体预设",
+                        {"名称", "Runtime", "工作目录", "模型"},
                         &agentTable);
+        {
+            auto *note = new QLabel(
+                "预设只保存 Runtime / 工作目录 / 模型，走 runnerd "
+                "原生新建路径；runnerd 不支持自定义命令，未提供命令/参数。",
+                agentsContent);
+            note->setWordWrap(true);
+            note->setForegroundRole(QPalette::Mid);
+            agentsLayout->addWidget(note);
+        }
         // Detected agents (official catalog, this machine's PATH +
         // known install dirs), refreshed on every Settings open.
         // Enable toggles use official disabled_agents semantics.
@@ -3458,9 +3512,13 @@ private:
             // use-after-free on toggle (boss crash v0.23.11).
             auto refreshDetected =
                 std::make_shared<std::function<void()>>();
-            *refreshDetected = [detected, refreshDetected] {
+            auto populateDetected = std::make_shared<
+                std::function<void(QVector<agent_discovery::Detected>)>>();
+            *populateDetected =
+                [detected, refreshDetected](
+                    QVector<agent_discovery::Detected> list) {
                 detected->setRowCount(0);
-                for (const auto &d : agent_discovery::discover(true)) {
+                for (const auto &d : list) {
                     int r = detected->rowCount();
                     detected->insertRow(r);
                     detected->setItem(r, 0,
@@ -3501,6 +3559,27 @@ private:
                     detected->setCellWidget(r, 3, enable);
                 }
             };
+            // Async: a full discovery pass is thousands of stats
+            // and used to block the Settings dialog (audit
+            // v0.23.30). Old rows stay until the scan lands; a
+            // generation counter drops stale results.
+            auto detectGen = std::make_shared<int>(0);
+            *refreshDetected = [detected, populateDetected, detectGen] {
+                int gen = ++(*detectGen);
+                QPointer<QTableWidget> guard(detected);
+                std::thread([guard, populateDetected, detectGen, gen] {
+                    auto list = agent_discovery::discover(true);
+                    // Deliver via qApp: QPointer may only be
+                    // touched on the UI thread.
+                    QMetaObject::invokeMethod(
+                        qApp,
+                        [guard, populateDetected, detectGen, gen, list] {
+                            if (guard && gen == *detectGen)
+                                (*populateDetected)(list);
+                        },
+                        Qt::QueuedConnection);
+                }).detach();
+            };
             (*refreshDetected)();
             auto *headRow = new QHBoxLayout;
             auto *headLabel = new QLabel("已检测的智能体（本机）", page);
@@ -3532,8 +3611,7 @@ private:
         for (const auto &a : loadCustomAgents()) {
             int r = agentTable->rowCount();
             agentTable->insertRow(r);
-            QStringList cells{a.name, a.runtime, a.command, a.args,
-                              a.workingDir, a.model};
+            QStringList cells{a.name, a.runtime, a.workingDir, a.model};
             for (int c = 0; c < cells.size(); ++c)
                 agentTable->setItem(r, c, new QTableWidgetItem(cells[c]));
         }
@@ -3550,7 +3628,7 @@ private:
         // (Runner-style), not only on OK — closing the dialog with
         // X must not silently drop a definition the popup then
         // cannot show. Built-in rows are skipped.
-        auto saveCustomTables = [agentTable, termTable] {
+        auto saveCustomTables = [this, agentTable, termTable] {
             auto cell = [](QTableWidget *t, int r, int c) {
                 auto *item = t->item(r, c);
                 return item ? item->text().trimmed() : QString();
@@ -3565,10 +3643,9 @@ private:
                     continue;
                 agents.append({cell(agentTable, r, 0),
                                cell(agentTable, r, 1).isEmpty() ? "pi" : cell(agentTable, r, 1),
-                               cell(agentTable, r, 2), cell(agentTable, r, 3),
-                               cell(agentTable, r, 4), cell(agentTable, r, 5)});
+                               cell(agentTable, r, 2), cell(agentTable, r, 3)});
             }
-            saveCustomAgents(agents);
+            bool okAgents = saveCustomAgents(agents);
             QVector<CustomTerminal> terminals;
             for (int r = 0; r < termTable->rowCount(); ++r) {
                 if (isBuiltin(termTable, r) || cell(termTable, r, 0).isEmpty())
@@ -3576,7 +3653,9 @@ private:
                 terminals.append({cell(termTable, r, 0), cell(termTable, r, 1),
                                   cell(termTable, r, 2)});
             }
-            saveCustomTerminals(terminals);
+            bool okTerminals = saveCustomTerminals(terminals);
+            if (!okAgents || !okTerminals)
+                showError("自定义定义保存失败，重启后可能丢失。");
         };
         connect(agentTable, &QTableWidget::itemChanged, &dialog,
                 [saveCustomTables](QTableWidgetItem *) { saveCustomTables(); });
@@ -3631,10 +3710,8 @@ private:
             "启动时自动检查更新（每天最多一次）", about);
         autoCheck->setChecked(
             settings.value("update/autoCheck", true).toBool());
-        connect(autoCheck, &QCheckBox::toggled, this, [](bool on) {
-            QSettings s;
-            s.setValue("update/autoCheck", on);
-            s.sync();
+        connect(autoCheck, &QCheckBox::toggled, this, [this](bool on) {
+            saveSettingChecked("update/autoCheck", on);
         });
         aboutLayout->addWidget(autoCheck);
         auto *updateRow = new QHBoxLayout;
@@ -3704,9 +3781,7 @@ private:
             "RUNNER_QT_PERF=1/0 可覆盖）");
         connect(perfCheck, &QCheckBox::toggled, this,
                 [this](bool on) {
-                    QSettings s;
-                    s.setValue("perf/enabled", on);
-                    s.sync();
+                    saveSettingChecked("perf/enabled", on);
                     perf_log::setEnabled(perf_log::resolveEnabled(
                         perf_log::envOverride(), on));
                     applyPerfEnabled();
@@ -3790,10 +3865,9 @@ private:
             if (cell(agentTable, r, 0).isEmpty()) continue;
             agents.append({cell(agentTable, r, 0),
                            cell(agentTable, r, 1).isEmpty() ? "pi" : cell(agentTable, r, 1),
-                           cell(agentTable, r, 2), cell(agentTable, r, 3),
-                           cell(agentTable, r, 4), cell(agentTable, r, 5)});
+                           cell(agentTable, r, 2), cell(agentTable, r, 3)});
         }
-        saveCustomAgents(agents);
+        bool okAgents = saveCustomAgents(agents);
         QVector<CustomTerminal> terminals;
         for (int r = 0; r < termTable->rowCount(); ++r) {
             auto *first = termTable->item(r, 0);
@@ -3802,7 +3876,9 @@ private:
             terminals.append({cell(termTable, r, 0), cell(termTable, r, 1),
                               cell(termTable, r, 2)});
         }
-        saveCustomTerminals(terminals);
+        bool okTerminals = saveCustomTerminals(terminals);
+        if (!okAgents || !okTerminals)
+            showError("自定义定义保存失败，重启后可能丢失。");
         if (SessionPane *pane = focusedPane()) pane->term->setFocus();
         if (settingsDownloadRequested_) {
             settingsDownloadRequested_ = false;
@@ -4125,6 +4201,34 @@ private:
     void refreshSessionUi() {
         refreshTitleTabs();
         if (picker_) refreshPicker();
+        // Open palette must not show a stale snapshot: rebuild
+        // items on overview/status ticks, throttled, keeping
+        // the query and (by title) the selection.
+        if (overlay_ && !overlayKind_.isEmpty() &&
+            overlayRefreshTimer_.elapsed() > 1000) {
+            overlayRefreshTimer_.restart();
+            QString query = overlayEdit_ ? overlayEdit_->text()
+                                         : QString();
+            QString selectedTitle;
+            if (overlayList_ && overlayModel_) {
+                int row = overlayList_->currentIndex().row();
+                if (row >= 0 && row < overlayModel_->rowCount())
+                    selectedTitle =
+                        overlayModel_->item(row)->text();
+            }
+            overlayItems_ = buildOverlayItems(overlayKind_);
+            refreshOverlay(query);
+            if (!selectedTitle.isEmpty() && overlayModel_ &&
+                overlayList_) {
+                for (int r = 0; r < overlayModel_->rowCount(); ++r)
+                    if (overlayModel_->item(r)->text() ==
+                        selectedTitle) {
+                        overlayList_->setCurrentIndex(
+                            overlayModel_->index(r, 0));
+                        break;
+                    }
+            }
+        }
     }
 
     // Host label for tabs/tooltips. hostNames_ is filled by the
@@ -4903,28 +5007,10 @@ private:
     void createCustomAgent(const QString &host, const CustomAgent &agent) {
         create_log::write(QStringLiteral(
             "createCustomAgent host=%1 name=%2").arg(host, agent.name));
-        if (!ensureConnected(host)) return;
-        if (agent.command.isEmpty() && agent.args.isEmpty()) {
-            QJsonObject extra;
-            if (!agent.workingDir.isEmpty()) extra["cwd"] = agent.workingDir;
-            if (!agent.model.isEmpty()) extra["model"] = agent.model;
-            createAgent(host, agent.runtime, extra);
-            return;
-        }
-        // Command/args need a host role: create it, then start it.
-        QString handle = slugify(agent.name);
-        pendingRoleHost_ = host;
-        pendingRoleHandle_ = handle;
-        QJsonArray args;
-        for (const QString &part : agent.args.split(' ', Qt::SkipEmptyParts))
-            args.append(part);
-        QJsonObject cmd{{"cmd", "createRole"}, {"host", host},
-                        {"handle", handle}, {"name", agent.name},
-                        {"runtime", agent.runtime}, {"args", args}};
-        if (!agent.command.isEmpty()) cmd["command"] = agent.command;
-        if (!agent.workingDir.isEmpty()) cmd["workingDir"] = agent.workingDir;
-        if (!agent.model.isEmpty()) cmd["model"] = agent.model;
-        sendCommand(cmd);
+        QJsonObject extra;
+        if (!agent.workingDir.isEmpty()) extra["cwd"] = agent.workingDir;
+        if (!agent.model.isEmpty()) extra["model"] = agent.model;
+        createAgent(host, agent.runtime, extra);
     }
 
     void createTerminal(const QString &host, const QString &command) {
@@ -5266,6 +5352,7 @@ private:
                                         : QApplication::focusWidget();
         if (overlay_) closeOverlay(false);
         overlayKind_ = kind;
+        overlayRefreshTimer_.restart();
         overlayReturnFocus_ = returnFocus;
         overlayComposing_ = false;
         overlayItems_.clear(); // populated after show (instant)
@@ -6537,7 +6624,8 @@ private:
             "tabs/prefs",
             QString::fromUtf8(QJsonDocument(tabPrefs_).toJson(
                 QJsonDocument::Compact)));
-        settings.sync();
+        if (!syncSettings(settings))
+            showError("标签偏好保存失败，重启后可能丢失。");
     }
     void updatePref(const QString &host, const QString &session,
                     const std::function<void(QJsonObject &)> &fn) {
@@ -6949,7 +7037,10 @@ private:
 
     void onTabContextMenu(int index, const QPoint &global) {
         if (index < 0 || index >= tabPages_.size()) return;
-        tabs_->setCurrentIndex(index);
+        // No setCurrentIndex: right-clicking a background tab
+        // must not switch to it (that cleared its unread).
+        // Split actions act on the current tab, so only offer
+        // them when the menu tab IS current (below).
         QMenu menu(this);
         TabPage *tab = tabPages_[index];
         SessionPane *pane = tab->panes.value(
@@ -6960,10 +7051,12 @@ private:
             addSessionActions(menu, *found, false);
             menu.addSeparator();
         }
-        addDeferredAction(menu, "向右分屏…",
-                       [this] { splitCurrentWithChooser(Qt::Horizontal); });
-        addDeferredAction(menu, "向下分屏…",
-                       [this] { splitCurrentWithChooser(Qt::Vertical); });
+        if (index == tabs_->currentIndex()) {
+            addDeferredAction(menu, "向右分屏…",
+                           [this] { splitCurrentWithChooser(Qt::Horizontal); });
+            addDeferredAction(menu, "向下分屏…",
+                           [this] { splitCurrentWithChooser(Qt::Vertical); });
+        }
         if (tab->panes.size() == 2)
             addDeferredAction(menu, "取消分屏（保留聚焦分屏）",
                            [this, index] { unsplitTab(index); });
@@ -7438,6 +7531,11 @@ int main(int argc, char *argv[]) {
     SingleInstance singleInstance(SingleInstance::defaultName());
     const bool restarted =
         app.arguments().contains(QStringLiteral("--rq-restarted"));
+    // Toast activation argument (percent-encoded host<US>session).
+    QString launchPayload;
+    for (const QString &arg : app.arguments().mid(1))
+        if (arg.contains(QStringLiteral("%1F"), Qt::CaseInsensitive))
+            launchPayload = arg;
     if (restarted) {
         for (int i = 0; i < 50 && !singleInstance.isPrimary(); ++i) {
             if (singleInstance.listen() ==
@@ -7445,7 +7543,7 @@ int main(int argc, char *argv[]) {
                 break;
             QThread::msleep(100);
         }
-    } else if (singleInstance.tryWakeExisting()) {
+    } else if (singleInstance.tryWakeExisting(400, false, launchPayload)) {
         return 0;
     } else {
         const auto result = singleInstance.listen();
@@ -7454,11 +7552,11 @@ int main(int argc, char *argv[]) {
             // not answer (still starting, or transport hiccup):
             // retry the wake, then exit either way -- a second
             // window/enrollment is worse than a missed focus.
-            singleInstance.tryWakeExisting(2000, true);
+            singleInstance.tryWakeExisting(2000, true, launchPayload);
             return 0;
         }
         if (result == SingleInstance::ListenResult::Failed &&
-            singleInstance.tryWakeExisting()) {
+            singleInstance.tryWakeExisting(400, false, launchPayload)) {
             // Lost the listen race against a simultaneous
             // launch: wake the winner instead of duplicating it.
             return 0;
@@ -7495,7 +7593,13 @@ int main(int argc, char *argv[]) {
     app.setFont(uiFont);
     MainWindow window;
     QObject::connect(&singleInstance, &SingleInstance::wakeRequested,
-                     &window, [&window] { window.wakeExisting(); });
+                     &window, [&window](const QString &payload) {
+                         window.handleLaunchPayload(payload);
+                     });
+    if (!launchPayload.isEmpty())
+        QTimer::singleShot(0, &window, [&window, launchPayload] {
+            window.handleLaunchPayload(launchPayload);
+        });
     if (perf_log::enabled())
         perf_log::write(QStringLiteral(
             "startup windowCtorMs=%1 primary=%2 restarted=%3 pid=%4")

@@ -81,6 +81,13 @@ int main() {
         CHECK(code.find("pendingShellSession_ = chat.session") == std::string::npos);
         // Test notification respects the master switch.
         CHECK(code.find("通知总开关已关闭") != std::string::npos);
+        // Boss ruling v0.23.30: no CreateRole workaround --
+        // custom agents are runtime/cwd/model presets only.
+        CHECK(code.find("createRole") == std::string::npos);
+        CHECK(code.find("pendingRole") == std::string::npos);
+        // Save failures are visible, not silent.
+        CHECK(code.find("设置保存失败") != std::string::npos);
+        CHECK(code.find("syncSettings") != std::string::npos);
     }
 #endif
     if (failures == 0)

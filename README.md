@@ -404,7 +404,7 @@ Working (pending device verification on Windows):
   (search, nodes grouped local -> online paired -> online
   unpaired -> offline with 直连/中继/离线 labels, sessions
   status-sorted with iOS status colors, already-open marked,
-  node-row + creates pi/Codex/Claude Code/custom agent or
+  node-row + creates pi/Codex/Claude Code/custom agent preset or
   PowerShell/cmd/custom terminal). No Files/Changes panel
   (companion protocol has no file-list/diff request; upstream
   desktop shows "files aren't available here" for remote nodes
@@ -469,7 +469,7 @@ Working (pending device verification on Windows):
 - Command palette + host switcher + shortcut parity:
   `Ctrl+Shift+P` opens a frameless fuzzy palette over every
   session on every node (title/project/cwd, status hint) and
-  actions (switch node, new pi/Codex/Claude Code/custom agent
+  actions (switch node, new pi/Codex/Claude Code/custom agent preset
   or PowerShell/cmd/custom terminal per online node, split,
   close tab/pane, unsplit, close other tabs, tab/pane cycling,
   terminal find, session picker, settings, shortcut list, test
@@ -562,7 +562,7 @@ Light theme after upstream Runner Light. Shortcuts:
 `Ctrl+Shift+P` command palette, `Ctrl+Shift+H` host switcher,
 `Alt+1`..`Alt+9` / `Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
 settings (UI/terminal font, notifications, direct routes,
-custom agents/terminals, persisted); `Ctrl+Tab` /
+custom agent presets/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+Tab` cycle session tabs, `Alt+F` closes the tab,
 `Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
@@ -627,7 +627,7 @@ tarball).
   （直连/中继/离线 labels), sessions status-sorted
   (needsYou/unread, working/starting, idle, error, stopped
   last), already-open marked 已打开； node-row + opens the
-  new-session menu (pi / Codex / Claude Code + custom agents,
+  new-session menu (pi / Codex / Claude Code + custom agent presets,
   PowerShell / cmd + custom terminals) flying out to the left.
 - Empty state: centered "+ 打开会话" with shortcut hints.
   Split, command palette, host switcher and notifications are

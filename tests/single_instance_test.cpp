@@ -3,6 +3,7 @@
 // can take over; a stale socket from a crashed instance is
 // cleared only via listen(removeStale).
 #include <QCoreApplication>
+#include <QThread>
 #include <QLocalServer>
 #include <cstdio>
 #include "single_instance.h"
@@ -29,18 +30,26 @@ int main(int argc, char **argv) {
         CHECK(!probe.tryWakeExisting(100));
     }
     int wakes = 0;
+    QString lastPayload = "unset";
     {
         SingleInstance primary(name);
         QObject::connect(&primary, &SingleInstance::wakeRequested,
-                         [&wakes] { ++wakes; });
+                         [&wakes, &lastPayload](const QString &payload) {
+                             ++wakes;
+                             lastPayload = payload;
+                         });
         CHECK(primary.listen() == SingleInstance::ListenResult::Primary);
         CHECK(primary.isPrimary());
 
         // Second launch: wakes the primary instead of duplicating.
         SingleInstance second(name);
-        CHECK(second.tryWakeExisting());
-        QCoreApplication::processEvents();
+        CHECK(second.tryWakeExisting(400, false, "host%1Fsession"));
+        for (int i = 0; i < 50 && wakes < 1; ++i) {
+            QCoreApplication::processEvents();
+            QThread::msleep(10);
+        }
         CHECK(wakes == 1);
+        CHECK(lastPayload == "host%1Fsession");
 
         // A second primary cannot also listen on the name, and
         // listen() without removeStale must not unlink the live
@@ -57,8 +66,12 @@ int main(int argc, char **argv) {
         CHECK(!rival.isPrimary());
         SingleInstance third(name);
         CHECK(third.tryWakeExisting());
-        QCoreApplication::processEvents();
+        for (int i = 0; i < 50 && wakes < 2; ++i) {
+            QCoreApplication::processEvents();
+            QThread::msleep(10);
+        }
         CHECK(wakes == 2);
+        CHECK(lastPayload.isEmpty());
     }
     // Primary gone: takeover works (stale-socket cleanup path).
     {

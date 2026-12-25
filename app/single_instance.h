@@ -66,14 +66,18 @@ public:
     // not be listening yet. The first-launch probe must NOT
     // retry: no primary is the common case and retrying added
     // a measured 440 ms to every cold start (CI perf log).
-    bool tryWakeExisting(int timeoutMs = 400, bool retry = false) {
+    // payload: optional one-line message for the primary
+    // (toast activation "host<US>session", percent-encoded so
+    // it stays one line); empty = plain wake.
+    bool tryWakeExisting(int timeoutMs = 400, bool retry = false,
+                         const QString &payload = QString()) {
         QElapsedTimer deadline;
         deadline.start();
         for (;;) {
             QLocalSocket socket;
             socket.connectToServer(name_);
             if (socket.waitForConnected(100)) {
-                socket.write("wake\n");
+                socket.write(("wake " + payload + "\n").toUtf8());
                 socket.flush();
                 socket.waitForBytesWritten(timeoutMs);
                 socket.disconnectFromServer();
@@ -139,7 +143,7 @@ public:
     bool isPrimary() const { return server_ != nullptr; }
 
 signals:
-    void wakeRequested();
+    void wakeRequested(const QString &payload);
 
 private:
     void onConnection() {
@@ -148,12 +152,19 @@ private:
             // arrived so the client never blocks, then wake.
             // A connection with no data yet still counts: the
             // only client is our own second launch.
-            socket->readAll();
+            auto *buffer = new QByteArray(socket->readAll());
             connect(socket, &QLocalSocket::readyRead, socket,
-                    [socket] { socket->readAll(); });
-            connect(socket, &QLocalSocket::disconnected, socket,
-                    &QObject::deleteLater);
-            emit wakeRequested();
+                    [socket, buffer] { buffer->append(socket->readAll()); });
+            connect(socket, &QLocalSocket::disconnected, this,
+                    [this, socket, buffer] {
+                        QString line = QString::fromUtf8(*buffer).trimmed();
+                        delete buffer;
+                        socket->deleteLater();
+                        emit wakeRequested(
+                            line.startsWith("wake ")
+                                ? line.mid(5).trimmed()
+                                : QString());
+                    });
         }
     }
 

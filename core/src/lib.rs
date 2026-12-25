@@ -372,10 +372,10 @@ pub extern "C" fn rq_init(
 /// Command entry point. `json` is {"cmd": "...", ...}:
 /// enroll | refreshNodes | connect{host,name} | pair{host,name,pin} |
 /// openSession{host,session,cols,rows} | input{host,session,data(base64)} |
-/// resize{host,session,cols,rows} | takeControl{...} | closeSession{host,session} |
-/// createChat{host,project?,cols,rows} | createShell{host,project?,cwd?,cols,rows} |
-/// folders{host,path?} | deleteChat{host,tab?,session?} |
-/// renameChat{host,tab?,session?,name} | resumeSession{host,session,cols,rows} |
+/// resize{host,session,cols,rows} | closeSession{host,session} |
+/// createChat{host,project?,runtime?,cwd?,model?,cols,rows} |
+/// createShell{host,project?,cwd?,cols,rows} |
+/// deleteChat{host,tab?,session?} | resumeSession{host,session,cols,rows} |
 /// forkSession{host,session,title?,cols,rows} |
 /// restartSession{host,session,cols,rows} | stopSession{host,session} |
 /// unarchiveSession{host,session} (local only: companion has no
@@ -436,34 +436,19 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
         }
         "resize" => send_to_host(host, json!({"type":"viewport","session":session,
             "cols":cols,"rows":rows}), ""),
-        "takeControl" => send_to_host(host, json!({"type":"takeControl","session":session,
-            "cols":cols,"rows":rows}), ""),
         "closeSession" => send_to_host(host, json!({"type":"detach","session":session}), ""),
         "createChat" => {
-            // StartChat requires role or runtime (host rejects neither).
+            // StartChat requires a runtime.
             let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
-            for key in ["project","cwd","runtime","role","model","effort","speed"] {
+            for key in ["project","cwd","runtime","model","effort","speed"] {
                 if let Some(v) = cmd[key].as_str() {
                     if !v.is_empty() { msg[key] = json!(v); }
                 }
             }
-            if msg.get("role").is_none() && msg.get("runtime").is_none() {
+            if msg.get("runtime").is_none() {
                 msg["runtime"] = json!("pi");
             }
             send_to_host(host, msg, "startChat");
-        }
-        "createRole" => {
-            // Custom agent definition on the host (CreateRole carries
-            // command/args; StartChat itself cannot).
-            let mut msg = json!({"type":"createRole",
-                "handle":cmd["handle"],"name":cmd["name"],
-                "runtime":cmd["runtime"],"args":cmd["args"]});
-            for key in ["command","workingDir","model"] {
-                if let Some(v) = cmd[key].as_str() {
-                    if !v.is_empty() { msg[key] = json!(v); }
-                }
-            }
-            send_to_host(host, msg, "createRole");
         }
         "unpair" => {
             // Disconnect the live channel now, not at next
@@ -529,13 +514,6 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             if let Some(c) = cmd["cwd"].as_str() { msg["cwd"] = json!(c); }
             send_to_host(host, msg, "startShell");
         }
-        "folders" => {
-            // Companion Folders action: subfolder names of a path
-            // (directory picker primitive; no file listing exists).
-            let mut msg = json!({"type":"folders"});
-            if let Some(path) = cmd["path"].as_str() { msg["path"] = json!(path); }
-            send_to_host(host, msg, "folders");
-        }
         "deleteChat" => {
             // Direct tab chats archive by tab; a session-only
             // target archives that direct session (host rejects
@@ -546,14 +524,6 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             };
             send_to_host(host, json!({"type":"archive","target":target}),
                          "archive")
-        }
-        "renameChat" => {
-            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
-                Some(tab) => json!({"kind":"tab","id":tab}),
-                None => json!({"kind":"session","id":session}),
-            };
-            send_to_host(host, json!({"type":"rename","target":target,
-                "name":cmd["name"]}), "rename")
         }
         "resumeSession" => send_to_host(host, json!({"type":"resume","session":session,
             "cols":cols,"rows":rows}), "resume"),
@@ -578,7 +548,13 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                         "message":"远程节点协议不支持恢复归档会话"}));
         }
         "markViewed" => send_to_host(host, json!({"type":"markViewed","session":session}), ""),
-        _ => {}
+        other => {
+            // Unknown commands used to vanish silently; surface
+            // them so UI/core drift is visible immediately.
+            emit(json!({"event":"error","host":host,"tag":"command",
+                        "code":"unknownCommand",
+                        "message":format!("未知命令：{other}")}));
+        }
     }
 }
 

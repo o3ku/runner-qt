@@ -454,7 +454,6 @@ struct Session {
     pending_missions: usize, // mission_status replies still owed
     last_overview: Instant,
     app_version: String,
-    pending_role_start: Option<(String, u64, u64, Option<String>, Option<String>)>,
 }
 
 impl Session {
@@ -691,10 +690,6 @@ impl Session {
                             "tag":tag,"result":{"session":session}}));
                         self.request_overview();
                     }
-                    "createRole" => {
-                        crate::emit(json!({"event":"result","host":LOCAL_HOST,
-                            "tag":tag,"result":value}));
-                    }
                     "setPalette" => {
                         diag("terminal_palette written to local daemon");
                     }
@@ -899,7 +894,7 @@ impl Session {
                     self.send_input(session, &data);
                 }
             }
-            "resize" | "takeControl" => {
+            "resize" => {
                 if let Some(id) = self.attach_by_session.get(session).copied() {
                     let subscriber = match self.attaches.get_mut(&id) {
                         Some(a) => {
@@ -915,19 +910,6 @@ impl Session {
                 }
             }
             "createChat" => {
-                // Role handle -> role_id via role_list is async;
-                // session_start_chat accepts runtime directly, and
-                // custom roles created through us carry the handle
-                // in pendingRole flow (createRole result). For a
-                // role start we resolve handle->id first.
-                if let Some(role) = cmd["role"].as_str().filter(|r| !r.is_empty()) {
-                    let role = role.to_string();
-                    self.pending_role_start = Some((role, cols, rows,
-                        cmd["cwd"].as_str().map(String::from),
-                        cmd["model"].as_str().map(String::from)));
-                    let _ = self.request("role_list", json!({}), "roleListForStart");
-                    return;
-                }
                 let mut args = json!({
                     "runtime": cmd["runtime"].as_str().unwrap_or("pi"),
                     "cols": cols, "rows": rows,
@@ -951,18 +933,6 @@ impl Session {
                 if cmd["cwd"].is_null() { args["cwd"] = Value::Null; }
                 let _ = self.request("session_start_shell_in", args, "startShell");
             }
-            "createRole" => {
-                let input = json!({
-                    "handle": cmd["handle"],
-                    "display_name": cmd["name"],
-                    "runtime": cmd["runtime"].as_str().unwrap_or("pi"),
-                    "command": cmd["command"].as_str().unwrap_or(""),
-                    "args": cmd["args"],
-                    "working_dir": cmd["workingDir"],
-                    "model": cmd["model"],
-                });
-                let _ = self.request("role_create", json!({"input": input}), "createRole");
-            }
             "deleteChat" => {
                 // Our synthesized tab id is the session id.
                 // Shells close (row deleted); chats archive —
@@ -977,12 +947,6 @@ impl Session {
                     let _ = self.request("session_archive_direct",
                         json!({"session_id": tab}), "archive");
                 }
-            }
-            "renameChat" => {
-                let tab = cmd["tab"].as_str().filter(|t| !t.is_empty())
-                    .unwrap_or(session);
-                let _ = self.request("session_rename",
-                    json!({"session_id": tab, "title": cmd["name"]}), "rename");
             }
             "resumeSession" => {
                 let _ = self.request("session_resume", json!({
@@ -1028,42 +992,15 @@ impl Session {
                         json!({"palette": palette}), "setPalette");
                 }
             }
-            "folders" => {
-                // No companion Folders equivalent needed locally;
-                // answer empty so directory UI degrades cleanly.
-                crate::emit(json!({"event":"result","host":LOCAL_HOST,
-                    "tag":"folders","result":{"folders":[]}}));
+            other => {
+                crate::emit(json!({"event":"error","host":LOCAL_HOST,
+                    "tag":"command","code":"unknownCommand",
+                    "message":format!("未知命令：{other}")}));
             }
-            _ => {}
         }
     }
 }
 
-// pending role-start resolution (role handle -> id)
-impl Session {
-    fn resolve_role_start(&mut self, roles: &Value) {
-        let Some((handle, cols, rows, cwd, model)) =
-            self.pending_role_start.take() else { return };
-        let role_id = roles.as_array()
-            .and_then(|list| list.iter()
-                .find(|r| r["handle"].as_str() == Some(handle.as_str())))
-            .and_then(|r| r["id"].as_str())
-            .map(String::from);
-        match role_id {
-            Some(role_id) => {
-                let mut args = json!({
-                    "role_id": role_id, "cols": cols, "rows": rows,
-                });
-                if let Some(cwd) = cwd { args["cwd"] = json!(cwd); }
-                if let Some(model) = model { args["model"] = json!(model); }
-                let _ = self.request("session_start_chat",
-                    json!({"args": args}), "startChat");
-            }
-            None => emit_error("startChat",
-                &format!("本地 Runner 中找不到角色 {handle}")),
-        }
-    }
-}
 
 fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                  cmd_tx: &std::sync::mpsc::Sender<LocalCmd>,
@@ -1156,7 +1093,6 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         pending_missions: 0,
         last_overview: Instant::now() - Duration::from_secs(10),
         app_version: String::new(),
-        pending_role_start: None,
     };
     let _ = session.request("app_version", json!({}), "appVersion");
     session.request_overview();
@@ -1211,29 +1147,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                         session.send_input(&s, &d);
                     }
                     let frame = frame?;
-                    // roleListForStart is handled here because it
-                    // chains into another request.
-                    let mut handled = false;
-                    if frame.kind == RESPONSE {
-                        if let Some(reply) = frame.decode_json() {
-                            let id = reply["id"].as_u64().unwrap_or(0);
-                            if session.pending.get(&id)
-                                .map(|t| t.as_str())
-                                == Some("roleListForStart") {
-                                session.pending.remove(&id);
-                                let roles = reply["response"]
-                                    .as_object()
-                                    .and_then(|o| o.values().next())
-                                    .and_then(|r| r.get("Ok"))
-                                    .cloned().unwrap_or(json!([]));
-                                session.resolve_role_start(&roles);
-                                handled = true;
-                            }
-                        }
-                    }
-                    if !handled {
-                        session.handle_frame(frame)?;
-                    }
+                    session.handle_frame(frame)?;
                 }
                 LocalCmd::Frame(_, _) => {} // stale generation
                 cmd => {

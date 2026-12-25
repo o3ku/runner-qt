@@ -23,6 +23,8 @@
 #include <QStringList>
 #include <QVector>
 #include <QElapsedTimer>
+#include <QMutex>
+#include <QMutexLocker>
 #include <algorithm>
 
 namespace agent_discovery {
@@ -194,15 +196,27 @@ inline QElapsedTimer &discoveryCacheTimer() {
     static QElapsedTimer timer;
     return timer;
 }
+inline QMutex &discoveryMutex() {
+    static QMutex mutex;
+    return mutex;
+}
 inline void invalidateDiscoveryCache() {
+    QMutexLocker lock(&discoveryMutex());
     discoveryCache().clear();
     discoveryCacheTimer().invalidate();
 }
+// Thread-safe: Settings re-detection runs this off the UI
+// thread (a full pass is thousands of stats; it used to block
+// the dialog). The scan itself runs unlocked; only cache
+// read/write is locked.
 inline QVector<Detected> discover(bool force = false) {
-    if (!force && !discoveryCache().isEmpty() &&
-        discoveryCacheTimer().isValid() &&
-        discoveryCacheTimer().elapsed() < 60000)
-        return discoveryCache();
+    {
+        QMutexLocker lock(&discoveryMutex());
+        if (!force && !discoveryCache().isEmpty() &&
+            discoveryCacheTimer().isValid() &&
+            discoveryCacheTimer().elapsed() < 60000)
+            return discoveryCache();
+    }
     const QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     const QStringList dirs = searchDirs(env);
     const QStringList exts = pathExt(env);
@@ -216,8 +230,11 @@ inline QVector<Detected> discover(bool force = false) {
         out.append(d);
     }
     sortDetected(out);
-    discoveryCache() = out;
-    discoveryCacheTimer().restart();
+    {
+        QMutexLocker lock(&discoveryMutex());
+        discoveryCache() = out;
+        discoveryCacheTimer().restart();
+    }
     return out;
 }
 
