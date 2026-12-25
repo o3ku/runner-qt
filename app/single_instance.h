@@ -153,17 +153,31 @@ private:
             // A connection with no data yet still counts: the
             // only client is our own second launch.
             auto *buffer = new QByteArray(socket->readAll());
+            auto *emitted = new bool(false);
+            auto finish = [this, socket, buffer, emitted] {
+                if (*emitted) return;
+                *emitted = true;
+                QString line = QString::fromUtf8(*buffer).trimmed();
+                delete buffer;
+                delete emitted;
+                socket->deleteLater();
+                emit wakeRequested(line.startsWith("wake ")
+                                       ? line.mid(5).trimmed()
+                                       : QString());
+            };
+            // Emit as soon as the line lands: on Windows the
+            // disconnect can race ahead of readyRead delivery
+            // and the payload was lost (CI v0.23.30).
+            if (buffer->contains('\n')) { finish(); return; }
             connect(socket, &QLocalSocket::readyRead, socket,
-                    [socket, buffer] { buffer->append(socket->readAll()); });
+                    [socket, buffer, finish] {
+                        buffer->append(socket->readAll());
+                        if (buffer->contains('\n')) finish();
+                    });
             connect(socket, &QLocalSocket::disconnected, this,
-                    [this, socket, buffer] {
-                        QString line = QString::fromUtf8(*buffer).trimmed();
-                        delete buffer;
-                        socket->deleteLater();
-                        emit wakeRequested(
-                            line.startsWith("wake ")
-                                ? line.mid(5).trimmed()
-                                : QString());
+                    [socket, buffer, finish] {
+                        buffer->append(socket->readAll());
+                        finish();
                     });
         }
     }
