@@ -184,17 +184,18 @@ fn refresh_nodes() {
     std::thread::spawn(move || match api::list_hosts(&credential) {
         Ok(v) => {
             let hosts = v["hosts"].clone();
-            let (self_id, paired, direct_enabled, local_enabled, endpoints) =
+            let (self_id, paired, direct_enabled, local_enabled, endpoints, username) =
                 with_state(|s| (
                     s.host_id.clone(),
                     s.pairings.keys().cloned().collect::<Vec<_>>(),
                     s.direct_enabled,
                     s.local_enabled,
                     endpoints_json(s),
+                    s.account_username.clone(),
                 ));
             emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired,
                         "directEnabled":direct_enabled,"localEnabled":local_enabled,
-                        "endpoints":endpoints}));
+                        "endpoints":endpoints,"username":username}));
         }
         Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
     });
@@ -465,6 +466,12 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             send_to_host(host, msg, "createRole");
         }
         "unpair" => {
+            // Disconnect the live channel now, not at next
+            // reconnect: drop the sender and tell the host
+            // thread to exit (audit v0.23.28).
+            if let Some(tx) = core().lock().unwrap().hosts.remove(host) {
+                let _ = tx.send(conn::HostCmd::Shutdown);
+            }
             with_state(|s| {
                 s.pairings.remove(host);
                 s.routes.remove(host);

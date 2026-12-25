@@ -30,7 +30,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
-#include <QHostAddress>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -40,12 +39,10 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QLineEdit>
 #include <QListView>
 #include <QStandardItemModel>
-#include <QStringListModel>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QNetworkAccessManager>
-#include <QNetworkInterface>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
@@ -57,7 +54,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QDoubleSpinBox>
 #include <QPlainTextEdit>
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
@@ -70,10 +66,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
-#include <QSysInfo>
-#include <QTabBar>
 #include <QTabWidget>
-#include <QTextCursor>
 #include <QTextEdit>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -675,8 +668,8 @@ public:
         p->restore();
     }
     bool editorEvent(QEvent *event, QAbstractItemModel *,
-                     const QStyleOptionViewItem &option,
-                     const QModelIndex &idx) override {
+                     const QStyleOptionViewItem &,
+                     const QModelIndex &) override {
         if (event->type() == QEvent::MouseMove) {
             hoverPos_ = static_cast<QMouseEvent *>(event)->pos();
         }
@@ -1022,6 +1015,8 @@ public:
             directEnabled_ = ev["directEnabled"].toBool(true);
             localEnabled_ = ev["localEnabled"].toBool(true);
             endpoints_ = ev["endpoints"].toObject();
+            if (!ev["username"].toString().isEmpty())
+                accountUser_ = ev["username"].toString();
             if (!isVisible() && !enrollDialog_) show();
             onNodes(ev);
         } else if (type == "endpoints") {
@@ -1218,6 +1213,9 @@ public:
                     "result %1 host=%2 session=%3")
                                       .arg(tag, host, session.left(8)));
                 if (!session.isEmpty()) {
+                    if (tag == "startShell" &&
+                        host == pendingShellHost_)
+                        pendingShellSession_ = session;
                     if (tag == "fork")
                         showToast("已派生新会话，正在打开…");
                     if (const ChatInfo *chat = findChat(host, session)) {
@@ -1577,7 +1575,8 @@ private:
     QStringList recentSessions_;
     QString pendingOpenHost_, pendingOpenSession_;
     QString pendingRoleHost_, pendingRoleHandle_;
-    QString pendingShellCommand_, pendingShellSession_;
+    QString pendingShellCommand_, pendingShellSession_, pendingShellHost_;
+    qint64 pendingShellExpiry_ = 0;
     bool flashOn_ = true;
     bool notificationsEnabled_ = true;
     bool notifyCompleted_ = true, notifyNeedsYou_ = true,
@@ -1718,9 +1717,13 @@ private:
     }
 
     void sendTestNotification() {
+        if (!notificationsEnabled_) {
+            showToast("通知总开关已关闭，先开启「发送 Windows 通知」");
+            return;
+        }
         notifyHost_.clear();
         notifySession_.clear();
-        if (showWinToast("Runner 测试通知", "通知可用。点击通知可打开对应会话。",
+        if (showWinToast("Runner 测试通知", "通知可用。点击通知将打开 RunnerQt。",
                          QString(), QString()))
             return;
         // Discriminator: stage + HRESULT in one short line the
@@ -2128,7 +2131,10 @@ private:
             settingsDownloadBtn_->setEnabled(!downloading_);
         }
         if (settingsNotesBtn_)
-            settingsNotesBtn_->setVisible(updateAvailable_);
+            settingsNotesBtn_->setVisible(updateAvailable_ &&
+                                          !update_.notesUrl.isEmpty());
+        if (settingsCheckBtn_)
+            settingsCheckBtn_->setEnabled(!updateCheckInFlight_);
     }
 
     void downloadUpdate() {
@@ -2967,10 +2973,20 @@ private:
             del->setEnabled(false);
             connect(table, &QTableWidget::itemSelectionChanged, del,
                     [table, del] {
-                        del->setEnabled(!table->selectedItems().isEmpty());
+                        bool deletable = false;
+                        for (auto *item : table->selectedItems()) {
+                            auto *first = table->item(item->row(), 0);
+                            if (first && first->data(Qt::UserRole).toString() != "builtin")
+                                deletable = true;
+                        }
+                        del->setEnabled(deletable);
                     });
             connect(add, &QPushButton::clicked, table, [table] {
-                table->insertRow(table->rowCount());
+                int r = table->rowCount();
+                table->insertRow(r);
+                table->setCurrentCell(r, 0);
+                if (auto *item = table->item(r, 0)) table->editItem(item);
+                else { table->setItem(r, 0, new QTableWidgetItem); table->editItem(table->item(r, 0)); }
             });
             connect(del, &QPushButton::clicked, table, [table] {
                 QList<int> rows;
@@ -3168,7 +3184,7 @@ private:
         groupHeading("其他");
         auto *scrollback = new QSpinBox(termPage);
         scrollback->setFixedWidth(240);
-        scrollback->setRange(1000, 50000);
+        scrollback->setRange(100, 200000);
         scrollback->setSingleStep(1000);
         scrollback->setValue(termSettings_.scrollbackLines);
         connect(scrollback, &QSpinBox::valueChanged, this,
@@ -3379,6 +3395,10 @@ private:
                     QString name = directTable->item(r, 0)
                                        ? directTable->item(r, 0)->text()
                                        : host;
+                    if (framelessMessage(directTable, "解除配对",
+                            "解除与「" + name + "」的配对？之后连接需要重新输入 PIN。",
+                            {"解除配对", "取消"}) != 0)
+                        return;
                     sendCommand({{"cmd", "unpair"}, {"host", host}});
                     pairedIds_.remove(host);
                     // Node stays listed (now 未配对), in sync
@@ -3501,6 +3521,14 @@ private:
         };
         agentsLayout->addStretch(1);
         makeScrollPage(agentsContent, settings_logic::kAgentsPage);
+        for (const auto &a : loadCustomAgents()) {
+            int r = agentTable->rowCount();
+            agentTable->insertRow(r);
+            QStringList cells{a.name, a.runtime, a.command, a.args,
+                              a.workingDir, a.model};
+            for (int c = 0; c < cells.size(); ++c)
+                agentTable->setItem(r, c, new QTableWidgetItem(cells[c]));
+        }
         addBuiltinRow(termTable, {"主机默认 shell（内置）", "runnerd 决定，通常 PowerShell", ""});
         addBuiltinRow(termTable, {"cmd（内置）", "在主机默认 shell 内运行 cmd", ""});
         for (const auto &t : loadCustomTerminals()) {
@@ -4907,6 +4935,8 @@ private:
         // default shell once it opens (cmd/custom script path).
         pendingShellCommand_ = command;
         pendingShellSession_.clear();
+        pendingShellHost_ = host;
+        pendingShellExpiry_ = QDateTime::currentMSecsSinceEpoch() + 30000;
         create_log::write(QStringLiteral("send createShell host=%1").arg(host));
         sendCommand({{"cmd", "createShell"}, {"host", host},
                      {"cols", newSessionCols()}, {"rows", newSessionRows()}});
@@ -4914,11 +4944,21 @@ private:
 
     void maybeSendPendingShellCommand(SessionPane *pane) {
         if (pendingShellCommand_.isEmpty() || !pane) return;
-        if (!pendingShellSession_.isEmpty() &&
-            pendingShellSession_ != pane->session) return;
+        if (pendingShellSession_.isEmpty() ||
+            pendingShellSession_ != pane->session ||
+            pendingShellHost_ != pane->host ||
+            QDateTime::currentMSecsSinceEpoch() > pendingShellExpiry_) {
+            if (QDateTime::currentMSecsSinceEpoch() > pendingShellExpiry_) {
+                pendingShellCommand_.clear();
+                pendingShellSession_.clear();
+                pendingShellHost_.clear();
+            }
+            return;
+        }
         QString command = pendingShellCommand_;
         pendingShellCommand_.clear();
         pendingShellSession_.clear();
+        pendingShellHost_.clear();
         QString host = pane->host, session = pane->session;
         QTimer::singleShot(300, this, [host, session, command] {
             sendInput(host, session, (command + "\r").toUtf8());
@@ -6021,13 +6061,16 @@ private:
         // Pane FocusIn tracking: application event filter.
         connect(pane->closeButton, &QToolButton::clicked, this,
                 [this, pane] { closePane(pane); });
-        // Host/session UTF-8 cached once: the key path itself
-        // allocates nothing Qt-side (core copies the bytes).
-        QByteArray hostUtf8 = pane->host.toUtf8();
-        QByteArray sessionUtf8 = pane->session.toUtf8();
+        // Read host/session from the pane at send time: restart
+        // retargets pane->session in place, and a cached copy
+        // kept sending keystrokes to the dead session (audit
+        // v0.23.28). QPointer guards pane teardown.
+        QPointer<SessionPane> guard(pane);
         connect(pane->term, &TerminalWidget::inputBytes, this,
-                [hostUtf8, sessionUtf8](const QByteArray &data) {
-                    if (data.isEmpty()) return;
+                [guard](const QByteArray &data) {
+                    if (data.isEmpty() || !guard) return;
+                    QByteArray hostUtf8 = guard->host.toUtf8();
+                    QByteArray sessionUtf8 = guard->session.toUtf8();
                     rq_input(hostUtf8.constData(),
                              sessionUtf8.constData(),
                              reinterpret_cast<const unsigned char *>(
@@ -6688,8 +6731,6 @@ private:
             "openChat host=%1 session=%2 status=%3")
                               .arg(chat.host, chat.session.left(8),
                                    chat.status));
-        if (!pendingShellCommand_.isEmpty())
-            pendingShellSession_ = chat.session;
         if (SessionPane *pane = paneFor(chat.host, chat.session)) {
             pane->agentTitle = chat.title;
             pane->title =

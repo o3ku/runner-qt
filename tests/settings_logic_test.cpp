@@ -71,6 +71,16 @@ int main() {
         CHECK(code.find("aboutLayout->addStretch(1)") != std::string::npos);
         // Section spacing hierarchy: group titles carry top air.
         CHECK(code.find("first ? 2 : 18") != std::string::npos);
+        // Audit v0.23.28: custom agents table must be refilled
+        // from storage before save wiring, else opening+closing
+        // Settings wiped every custom agent.
+        CHECK(code.find("for (const auto &a : loadCustomAgents())") != std::string::npos);
+        CHECK(code.find("for (const auto &t : loadCustomTerminals())") != std::string::npos);
+        // Pending shell command binds host+new session only.
+        CHECK(code.find("pendingShellHost_ = host") != std::string::npos);
+        CHECK(code.find("pendingShellSession_ = chat.session") == std::string::npos);
+        // Test notification respects the master switch.
+        CHECK(code.find("通知总开关已关闭") != std::string::npos);
     }
 #endif
     if (failures == 0)
