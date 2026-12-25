@@ -5,13 +5,53 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 
+namespace {
+QString g_lastError;
+void setError(const char *stage, long hr) {
+    g_lastError = QStringLiteral("%1 0x%2")
+                      .arg(QLatin1String(stage))
+                      .arg(QString::number(quint32(hr), 16)
+                               .rightJustified(8, QLatin1Char('0'))
+                               .toUpper());
+}
+} // namespace
+
+QString win_toast::lastError() { return g_lastError; }
+
 QString win_toast::toastXml(const QString &title, const QString &body,
                             const QString &launch, bool sound) {
-    auto esc = [](QString s) {
+    // XML 1.0 forbids most C0 controls outright -- one raw
+    // U+001F (our host/session separator) in the launch
+    // attribute made LoadXml reject every toast, test and
+    // real alike (boss device, v0.23.23). Strip illegal
+    // controls from text, percent-encode the launch payload.
+    auto esc = [](const QString &in) {
+        QString s;
+        s.reserve(in.size());
+        for (QChar c : in) {
+            ushort u = c.unicode();
+            if (u < 0x20 && u != '\t' && u != '\n' && u != '\r')
+                continue;
+            s += c;
+        }
         return s.replace('&', "&amp;").replace('<', "&lt;")
             .replace('>', "&gt;").replace('"', "&quot;");
     };
-    QString xml = "<toast launch=\"" + esc(launch) +
+    QString encLaunch;
+    for (unsigned char b : launch.toUtf8()) {
+        bool unreserved = (b >= 'A' && b <= 'Z') ||
+                          (b >= 'a' && b <= 'z') ||
+                          (b >= '0' && b <= '9') || b == '-' ||
+                          b == '_' || b == '.' || b == '~';
+        if (unreserved)
+            encLaunch += QChar(b);
+        else
+            encLaunch += QLatin1Char('%') +
+                         QString::number(b, 16)
+                             .rightJustified(2, QLatin1Char('0'))
+                             .toUpper();
+    }
+    QString xml = "<toast launch=\"" + encLaunch +
                   "\"><visual><binding template=\"ToastGeneric\">"
                   "<text>" + esc(title) + "</text>"
                   "<text>" + esc(body) + "</text>"
@@ -22,11 +62,15 @@ QString win_toast::toastXml(const QString &title, const QString &body,
 }
 
 #ifndef Q_OS_WIN
-bool win_toast::ensureIdentity(QString *) { return false; }
+bool win_toast::ensureIdentity(QString *) {
+    setError("ensureIdentity(not-windows)", 0x80004001L);
+    return false;
+}
 void win_toast::setProcessAumid() {}
 bool win_toast::identityInstalled(QString *) { return false; }
 bool win_toast::show(const QString &, const QString &, const QString &,
                      bool, std::function<void()>) {
+    setError("show(not-windows)", 0x80004001L);
     return false;
 }
 #else
@@ -168,12 +212,53 @@ QString shortcutPath() {
     return QDir(programs).filePath("RunnerQt.lnk");
 }
 
+// True when the existing shortcut targets this exe AND carries
+// our AUMID. Existence alone proved nothing: a shortcut without
+// System.AppUserModel.ID (user-made, or property lost) made
+// ensureIdentity skip the rewrite while WinRT rejected the
+// notifier -- identity looked installed, toasts never showed.
+bool shortcutIdentityOk(const QString &path, const QString &exe) {
+    if (path.isEmpty() || !QFileInfo::exists(path)) return false;
+    ComPtr link;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                link.put())))
+        return false;
+    ComPtr persist;
+    if (FAILED(queryInterface(link.get(), IID_IPersistFile,
+                              persist.put())))
+        return false;
+    if (FAILED(static_cast<IPersistFile *>(persist.get())
+                   ->Load(path.toStdWString().c_str(), STGM_READ)))
+        return false;
+    WCHAR target[MAX_PATH] = {};
+    if (FAILED(static_cast<IShellLinkW *>(link.get())
+                   ->GetPath(target, MAX_PATH, nullptr, 0)) ||
+        QString::fromWCharArray(target).compare(
+            QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0)
+        return false;
+    ComPtr store;
+    if (FAILED(queryInterface(link.get(), IID_IPropertyStore,
+                              store.put())))
+        return false;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    HRESULT hr = static_cast<IPropertyStore *>(store.get())
+                     ->GetValue(PKEY_AppUserModel_ID, &pv);
+    bool ok = SUCCEEDED(hr) && pv.vt == VT_LPWSTR && pv.pwszVal &&
+              QString::fromWCharArray(pv.pwszVal) ==
+                  QLatin1String(win_toast::appUserModelId());
+    PropVariantClear(&pv);
+    return ok;
+}
+
 } // namespace
 
 bool win_toast::identityInstalled(QString *pathOut) {
     QString path = shortcutPath();
     if (pathOut) *pathOut = path;
-    return !path.isEmpty() && QFileInfo::exists(path);
+    return shortcutIdentityOk(
+        path, QCoreApplication::applicationFilePath());
 }
 
 void win_toast::setProcessAumid() {
@@ -185,43 +270,25 @@ bool win_toast::ensureIdentity(QString *pathOut) {
     const QString path = shortcutPath();
     if (pathOut) *pathOut = path;
     std::wstring aumid = QString::fromLatin1(appUserModelId()).toStdWString();
-    SetCurrentProcessExplicitAppUserModelID(aumid.c_str());
-    if (path.isEmpty()) return false;
-    const QString exe = QCoreApplication::applicationFilePath();
-
-    // Skip the rewrite when the shortcut already targets this exe
-    // (the common startup path: no file churn, no shell refresh).
-    bool needsWrite = true;
-    if (QFileInfo::exists(path)) {
-        ComPtr link;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr,
-                                       CLSCTX_INPROC_SERVER,
-                                       IID_IShellLinkW, link.put()))) {
-            ComPtr persist;
-            if (SUCCEEDED(queryInterface(link.get(), IID_IPersistFile,
-                                         persist.put()))) {
-                auto *pf = static_cast<IPersistFile *>(persist.get());
-                if (SUCCEEDED(pf->Load(path.toStdWString().c_str(),
-                                       STGM_READ))) {
-                    WCHAR target[MAX_PATH] = {};
-                    auto *sl = static_cast<IShellLinkW *>(link.get());
-                    if (SUCCEEDED(sl->GetPath(target, MAX_PATH, nullptr, 0)) &&
-                        QString::fromWCharArray(target).compare(
-                            QDir::toNativeSeparators(exe),
-                            Qt::CaseInsensitive) == 0)
-                        needsWrite = false;
-                }
-            }
-        }
+    HRESULT hr = SetCurrentProcessExplicitAppUserModelID(aumid.c_str());
+    if (FAILED(hr)) {
+        setError("SetCurrentProcessExplicitAppUserModelID", hr);
+        return false;
     }
-    if (!needsWrite) return true;
+    if (path.isEmpty()) {
+        setError("shortcutPath(empty)", 0x80070057L);
+        return false;
+    }
+    const QString exe = QCoreApplication::applicationFilePath();
+    // Skip the rewrite only when target AND AUMID both check
+    // out (see shortcutIdentityOk).
+    if (shortcutIdentityOk(path, exe)) return true;
 
     QDir().mkpath(QFileInfo(path).absolutePath());
     ComPtr link;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr,
-                                CLSCTX_INPROC_SERVER, IID_IShellLinkW,
-                                link.put())))
-        return false;
+    hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_IShellLinkW, link.put());
+    if (FAILED(hr)) { setError("CoCreateInstance(ShellLink)", hr); return false; }
     auto *sl = static_cast<IShellLinkW *>(link.get());
     sl->SetPath(QDir::toNativeSeparators(exe).toStdWString().c_str());
     sl->SetWorkingDirectory(
@@ -232,25 +299,32 @@ bool win_toast::ensureIdentity(QString *pathOut) {
         QDir::toNativeSeparators(exe).toStdWString().c_str(), 0);
 
     ComPtr store;
-    if (FAILED(queryInterface(link.get(), IID_IPropertyStore,
-                              store.put())))
-        return false;
+    hr = queryInterface(link.get(), IID_IPropertyStore, store.put());
+    if (FAILED(hr)) { setError("QI(IPropertyStore)", hr); return false; }
     PROPVARIANT pv;
     PropVariantInit(&pv);
     pv.vt = VT_LPWSTR;
     pv.pwszVal = const_cast<WCHAR *>(aumid.c_str());
-    HRESULT hr = static_cast<IPropertyStore *>(store.get())
-                     ->SetValue(PKEY_AppUserModel_ID, pv);
+    hr = static_cast<IPropertyStore *>(store.get())
+             ->SetValue(PKEY_AppUserModel_ID, pv);
     // pv borrows aumid's buffer; do not PropVariantClear it.
-    if (FAILED(hr)) return false;
-    if (FAILED(static_cast<IPropertyStore *>(store.get())->Commit()))
-        return false;
+    if (FAILED(hr)) { setError("SetValue(AppUserModel.ID)", hr); return false; }
+    hr = static_cast<IPropertyStore *>(store.get())->Commit();
+    if (FAILED(hr)) { setError("PropertyStore.Commit", hr); return false; }
 
     ComPtr persist;
-    if (FAILED(queryInterface(link.get(), IID_IPersistFile, persist.put())))
+    hr = queryInterface(link.get(), IID_IPersistFile, persist.put());
+    if (FAILED(hr)) { setError("QI(IPersistFile)", hr); return false; }
+    hr = static_cast<IPersistFile *>(persist.get())
+             ->Save(path.toStdWString().c_str(), TRUE);
+    if (FAILED(hr)) { setError("Shortcut.Save", hr); return false; }
+    // Verify what landed on disk; a save that drops the AUMID
+    // property must not report success.
+    if (!shortcutIdentityOk(path, exe)) {
+        setError("shortcutVerify(AUMID missing after save)", 0x80070490L);
         return false;
-    return SUCCEEDED(static_cast<IPersistFile *>(persist.get())
-                         ->Save(path.toStdWString().c_str(), TRUE));
+    }
+    return true;
 }
 
 bool win_toast::show(const QString &title, const QString &body,
@@ -259,7 +333,10 @@ bool win_toast::show(const QString &title, const QString &body,
     // GUI thread is STA (Qt/OleInitialize); S_FALSE = already
     // initialized in this apartment, which is fine.
     HRESULT initHr = RoInitialize(0 /* RO_INIT_SINGLETHREADED */);
-    if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) return false;
+    if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) {
+        setError("RoInitialize", initHr);
+        return false;
+    }
     const bool ownApartment = initHr == S_OK;
     auto finish = [ownApartment](bool ok) {
         if (ownApartment) RoUninitialize();
@@ -270,35 +347,40 @@ bool win_toast::show(const QString &title, const QString &body,
     ComPtr xmlDoc;
     {
         HString cls("Windows.Data.Xml.Dom.XmlDocument");
-        if (!cls.h || FAILED(RoActivateInstance(cls.h, xmlDoc.put())))
-            return finish(false);
+        HRESULT hr = cls.h ? RoActivateInstance(cls.h, xmlDoc.put())
+                           : E_OUTOFMEMORY;
+        if (FAILED(hr)) { setError("RoActivateInstance(XmlDocument)", hr); return finish(false); }
     }
     ComPtr xmlIO;
-    if (FAILED(queryInterface(xmlDoc.get(), IID_IXmlDocumentIO,
-                              xmlIO.put())))
-        return finish(false);
+    {
+        HRESULT hr = queryInterface(xmlDoc.get(), IID_IXmlDocumentIO,
+                                    xmlIO.put());
+        if (FAILED(hr)) { setError("QI(IXmlDocumentIO)", hr); return finish(false); }
+    }
     {
         HString xml(toastXml(title, body, launch, sound));
         using Fn = HRESULT(WINAPI *)(void *, void *);
-        if (!xml.h || FAILED(reinterpret_cast<Fn>(vtable(xmlIO.get())[6])(
-                          xmlIO.get(), xml.h)))
-            return finish(false);
+        HRESULT hr = xml.h ? reinterpret_cast<Fn>(vtable(xmlIO.get())[6])(
+                                 xmlIO.get(), xml.h)
+                           : E_OUTOFMEMORY;
+        if (FAILED(hr)) { setError("LoadXml", hr); return finish(false); }
     }
 
     // ToastNotification via its factory (takes the XmlDocument)
     ComPtr toastFactory, toast;
     {
         HString cls("Windows.UI.Notifications.ToastNotification");
-        if (!cls.h || FAILED(RoGetActivationFactory(
-                          cls.h, IID_IToastNotificationFactory,
-                          toastFactory.put())))
-            return finish(false);
+        HRESULT hr = cls.h ? RoGetActivationFactory(
+                                 cls.h, IID_IToastNotificationFactory,
+                                 toastFactory.put())
+                           : E_OUTOFMEMORY;
+        if (FAILED(hr)) { setError("RoGetActivationFactory(ToastNotification)", hr); return finish(false); }
     }
     {
         using Fn = HRESULT(WINAPI *)(void *, void *, void **);
-        if (FAILED(reinterpret_cast<Fn>(vtable(toastFactory.get())[6])(
-                toastFactory.get(), xmlDoc.get(), toast.put())))
-            return finish(false);
+        HRESULT hr = reinterpret_cast<Fn>(vtable(toastFactory.get())[6])(
+            toastFactory.get(), xmlDoc.get(), toast.put());
+        if (FAILED(hr)) { setError("CreateToastNotification", hr); return finish(false); }
     }
 
     // Click activation (in-process). Best effort: a toast without
@@ -327,26 +409,29 @@ bool win_toast::show(const QString &title, const QString &body,
     ComPtr mgrFactory, notifier;
     {
         HString cls("Windows.UI.Notifications.ToastNotificationManager");
-        if (!cls.h || FAILED(RoGetActivationFactory(
-                          cls.h, IID_IToastNotificationManagerStatics,
-                          mgrFactory.put())))
-            return finish(false);
+        HRESULT hr = cls.h ? RoGetActivationFactory(
+                                 cls.h,
+                                 IID_IToastNotificationManagerStatics,
+                                 mgrFactory.put())
+                           : E_OUTOFMEMORY;
+        if (FAILED(hr)) { setError("RoGetActivationFactory(ToastNotificationManager)", hr); return finish(false); }
     }
     {
         HString aumid(QString::fromLatin1(appUserModelId()));
         using Fn = HRESULT(WINAPI *)(void *, void *, void **);
         // Slot 7 = CreateToastNotifierWithId (slot 6 is the
         // parameterless packaged-only overload).
-        if (!aumid.h ||
-            FAILED(reinterpret_cast<Fn>(vtable(mgrFactory.get())[7])(
-                mgrFactory.get(), aumid.h, notifier.put())))
-            return finish(false);
+        HRESULT hr = aumid.h
+            ? reinterpret_cast<Fn>(vtable(mgrFactory.get())[7])(
+                  mgrFactory.get(), aumid.h, notifier.put())
+            : E_OUTOFMEMORY;
+        if (FAILED(hr)) { setError("CreateToastNotifierWithId", hr); return finish(false); }
     }
     {
         using Fn = HRESULT(WINAPI *)(void *, void *);
-        if (FAILED(reinterpret_cast<Fn>(vtable(notifier.get())[6])(
-                notifier.get(), toast.get())))
-            return finish(false);
+        HRESULT hr = reinterpret_cast<Fn>(vtable(notifier.get())[6])(
+            notifier.get(), toast.get());
+        if (FAILED(hr)) { setError("ToastNotifier.Show", hr); return finish(false); }
     }
 
     // Keep notification + handler alive for a later click.
@@ -359,6 +444,7 @@ bool win_toast::show(const QString &title, const QString &body,
             g_live.erase(g_live.begin(),
                          g_live.begin() + (g_live.size() - 32));
     }
+    g_lastError.clear();
     return finish(true);
 }
 #endif // Q_OS_WIN

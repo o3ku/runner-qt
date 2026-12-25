@@ -40,6 +40,12 @@ void setProcessAumid();
 // True when the shortcut currently exists (Settings status line).
 bool identityInstalled(QString *shortcutPath = nullptr);
 
+// Last failure as "<stage> 0x<HR>" (empty after a success).
+// The test-notification button surfaces this verbatim so one
+// short report from the device names the failing layer
+// (shortcut identity vs XML vs notifier vs Show).
+QString lastError();
+
 // Show one toast. `launch` is carried in the toast XML launch
 // attribute ("host<US>session") for diagnostics; the click itself
 // is delivered through onActivated (in-process Activated event).

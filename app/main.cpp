@@ -1669,7 +1669,8 @@ private:
         // re-ensures as a fallback. Failure = in-app fallback.
         win_toast::setProcessAumid();
         QTimer::singleShot(0, this, [this] {
-            win_toast::ensureIdentity();
+            if (!win_toast::ensureIdentity())
+                toastIdentityError_ = win_toast::lastError();
             toastIdentityEnsured_ = true;
         });
     }
@@ -1685,13 +1686,16 @@ private:
     // One notification through WinRT toast; false = caller falls
     // back to an in-app toast.
     bool toastIdentityEnsured_ = false;
+    QString toastIdentityError_;
+    QString lastToastError_;
     bool showWinToast(const QString &title, const QString &body,
                       const QString &host, const QString &session) {
         if (!toastIdentityEnsured_) {
             toastIdentityEnsured_ = true;
-            win_toast::ensureIdentity();
+            if (!win_toast::ensureIdentity())
+                toastIdentityError_ = win_toast::lastError();
         }
-        return win_toast::show(
+        bool ok = win_toast::show(
             title, body, host + QChar(0x1f) + session, notifySound_,
             [this, host, session] {
                 // Activated fires on a WinRT thread.
@@ -1701,6 +1705,16 @@ private:
                     },
                     Qt::QueuedConnection);
             });
+        if (!ok) {
+            lastToastError_ = win_toast::lastError();
+            if (!toastIdentityError_.isEmpty())
+                lastToastError_ +=
+                    QStringLiteral("；身份：") + toastIdentityError_;
+            create_log::write(
+                QStringLiteral("winrt toast failed: %1")
+                    .arg(lastToastError_));
+        }
+        return ok;
     }
 
     void sendTestNotification() {
@@ -1709,7 +1723,12 @@ private:
         if (showWinToast("Runner 测试通知", "通知可用。点击通知可打开对应会话。",
                          QString(), QString()))
             return;
-        showToast("WinRT 通知不可用");
+        // Discriminator: stage + HRESULT in one short line the
+        // boss can report verbatim (also in create.log).
+        showToast(lastToastError_.isEmpty()
+                      ? QStringLiteral("WinRT 通知不可用")
+                      : QStringLiteral("WinRT 通知不可用：") +
+                            lastToastError_);
     }
 
     // Bring `w` to the foreground and give it keyboard focus.
