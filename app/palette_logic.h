@@ -132,9 +132,12 @@ inline int fuzzyScore(const std::string &query, const std::string &text) {
 }
 
 // Node order shared by the picker and the host switcher:
-// 本机 -> online paired -> online unpaired -> offline.
-inline int nodeRank(bool isSelf, bool online, bool paired) {
-    if (isSelf) return 0;
+// 本机 (pinned first even when the local daemon is not
+// running yet, boss 2026-12-25) -> online paired ->
+// online unpaired -> offline.
+inline int nodeRank(bool isLocal, bool isSelf, bool online,
+                    bool paired) {
+    if (isLocal || isSelf) return 0;
     if (!online) return 3;
     return paired ? 1 : 2;
 }
@@ -178,3 +181,12 @@ inline int pickSessionIndex(const std::vector<SessionState> &sessions) {
 }
 
 }  // namespace palette_logic
+
+namespace picker_logic {
+// Archived sessions are collapsed by default in the picker
+// (boss 2026-12-25); a non-empty search always shows matching
+// archived rows so they stay findable without expanding first.
+inline bool archivedRowsVisible(bool expanded, bool searching) {
+    return expanded || searching;
+}
+}  // namespace picker_logic

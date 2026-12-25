@@ -980,6 +980,9 @@ private:
     // of the active tab; node + creates then splits (boss
     // 2026-12-25: split menu consistent with + picker).
     bool pickerSplit_ = false;
+    // Hosts whose 已归档 section is expanded in the picker;
+    // collapsed by default, search always shows matches.
+    QSet<QString> pickerArchivedExpanded_;
     Qt::Orientation pickerSplitOrientation_ = Qt::Horizontal;
     // Submitted create/restore requests awaiting results
     // (#4): split intent is bound to the actual request

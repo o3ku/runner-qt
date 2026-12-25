@@ -2213,7 +2213,9 @@ QVector<QJsonObject> MainWindow::orderedHosts(bool includeHidden) {
         ordered.prepend(local);
     }
     auto rank = [this](const QJsonObject &h) {
-        return palette_logic::nodeRank(hostIsSelf(h),
+        return palette_logic::nodeRank(
+                                       h["id"].toString() == "local",
+                                       hostIsSelf(h),
                                        h["online"].toBool(),
                                        pairedIds_.contains(
                                            h["id"].toString()));

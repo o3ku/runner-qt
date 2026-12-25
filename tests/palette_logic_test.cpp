@@ -45,11 +45,15 @@ int main() {
     CHECK(fuzzyScore("ｐｉ", "pi") > 0);
 
     // Node order: local, online paired, online unpaired, offline.
-    CHECK(nodeRank(true, false, false) == 0);
-    CHECK(nodeRank(false, true, true) == 1);
-    CHECK(nodeRank(false, true, false) == 2);
-    CHECK(nodeRank(false, false, true) == 3);
-    CHECK(nodeRank(false, false, false) == 3);
+    CHECK(nodeRank(true, false, false, false) == 0);
+    CHECK(nodeRank(false, false, true, true) == 1);
+    CHECK(nodeRank(false, false, true, false) == 2);
+    CHECK(nodeRank(false, false, false, true) == 3);
+    CHECK(nodeRank(false, false, false, false) == 3);
+    CHECK(nodeRank(false, true, false, false) == 0); // self pinned
+    CHECK(!picker_logic::archivedRowsVisible(false, false));
+    CHECK(picker_logic::archivedRowsVisible(true, false));
+    CHECK(picker_logic::archivedRowsVisible(false, true)); // search shows archived
 
     // Ctrl+1..9 is a 1-based tab index, not "last tab" for 9.
     CHECK(jumpTabIndex(1, 3) == 0);

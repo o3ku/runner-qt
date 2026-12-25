@@ -343,16 +343,32 @@ void MainWindow::refreshPicker() {
                 addChatRow(chat);
         }
         if (!shownArchived.isEmpty()) {
-            auto *section =
-                new QStandardItem(QStringLiteral("已归档"));
+            // Collapsed by default (boss 2026-12-25); searching
+            // always shows matching archived rows.
+            bool searching = !query.isEmpty();
+            bool expanded = picker_logic::archivedRowsVisible(
+                pickerArchivedExpanded_.contains(id), searching);
+            auto *section = new QStandardItem(
+                QStringLiteral("%1 已归档（%2）")
+                    .arg(expanded ? QStringLiteral("▾")
+                                  : QStringLiteral("▸"))
+                    .arg(shownArchived.size()));
             section->setData("section", kPickerKindRole);
             section->setData(id, kPickerHostRole);
+            section->setData(searching
+                                 ? QStringLiteral("搜索结果")
+                                 : expanded
+                                       ? QStringLiteral("点击折叠")
+                                       : QStringLiteral("点击展开"),
+                             kPickerHintRole);
             section->setToolTip(
+                "已归档默认折叠，搜索可直接找到；"
                 "点击已归档会话可恢复并打开（仅本机）");
             section->setEditable(false);
             pickerModel_->appendRow(section);
-            for (const ChatInfo &chat : shownArchived)
-                addChatRow(chat);
+            if (expanded)
+                for (const ChatInfo &chat : shownArchived)
+                    addChatRow(chat);
         }
     }
     if (pickerModel_->rowCount() == 0) {
@@ -480,6 +496,15 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
             else
                 openChat(copy);
         });
+    } else if (kind == "section") {
+        // Toggle this host's archived section; during search
+        // rows are already visible, so toggling only records
+        // the state for when the query clears.
+        if (pickerArchivedExpanded_.contains(host))
+            pickerArchivedExpanded_.remove(host);
+        else
+            pickerArchivedExpanded_.insert(host);
+        refreshPicker();
     } else if (kind == "node") {
         if (plusClicked && idx.data(kPickerPlusRole).toBool()) {
             QRect row = pickerList_->visualRect(idx);
