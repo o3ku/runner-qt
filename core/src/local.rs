@@ -342,8 +342,181 @@ pub fn synthesize_overview(
 
 // ---- transport ----
 
+/// Windows named-pipe client with overlapped I/O (#6). A
+/// synchronous pipe handle serializes concurrent read/write
+/// in the kernel: the reader thread blocked waiting for the
+/// next frame prevented the writer from ever issuing the
+/// first REQUEST, so the local node connected but overview/
+/// input hung. FILE_FLAG_OVERLAPPED + a per-operation event
+/// makes reads and writes genuinely concurrent on cloned
+/// handles. Raw FFI, no extra crate (same approach as the
+/// WinRT toast code on the Qt side).
 #[cfg(windows)]
-type Stream = std::fs::File;
+mod win_pipe {
+    use std::ffi::OsStr;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    type Handle = *mut core::ffi::c_void;
+    const INVALID_HANDLE: isize = -1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_IO_PENDING: u32 = 997;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: Handle,
+    }
+
+    extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, share: u32,
+                       security: *mut core::ffi::c_void,
+                       disposition: u32, flags: u32,
+                       template: Handle) -> Handle;
+        fn ReadFile(handle: Handle, buffer: *mut u8, len: u32,
+                    read: *mut u32,
+                    overlapped: *mut Overlapped) -> i32;
+        fn WriteFile(handle: Handle, buffer: *const u8, len: u32,
+                     written: *mut u32,
+                     overlapped: *mut Overlapped) -> i32;
+        fn CreateEventW(security: *mut core::ffi::c_void,
+                        manual_reset: i32, initial: i32,
+                        name: *const u16) -> Handle;
+        fn GetOverlappedResult(handle: Handle,
+                               overlapped: *mut Overlapped,
+                               transferred: *mut u32,
+                               wait: i32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn DuplicateHandle(source_process: Handle, source: Handle,
+                           target_process: Handle,
+                           target: *mut Handle, access: u32,
+                           inherit: i32, options: u32) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn GetLastError() -> u32;
+    }
+
+    pub struct WinPipe {
+        handle: Handle,
+    }
+    // Handles are process-wide; each operation carries its
+    // own OVERLAPPED + event, so concurrent read/write from
+    // the reader and writer threads is safe.
+    unsafe impl Send for WinPipe {}
+
+    impl WinPipe {
+        pub fn open(path: &str) -> io::Result<Self> {
+            let wide: Vec<u16> = OsStr::new(path)
+                .encode_wide().chain(Some(0)).collect();
+            let handle = unsafe {
+                CreateFileW(wide.as_ptr(),
+                            GENERIC_READ | GENERIC_WRITE, 0,
+                            ptr::null_mut(), OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED, ptr::null_mut())
+            };
+            if handle as isize == INVALID_HANDLE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+
+        pub fn try_clone(&self) -> io::Result<Self> {
+            let mut target: Handle = ptr::null_mut();
+            let ok = unsafe {
+                DuplicateHandle(GetCurrentProcess(), self.handle,
+                                GetCurrentProcess(), &mut target,
+                                0, 0, DUPLICATE_SAME_ACCESS)
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle: target })
+        }
+
+        fn overlapped_io(&self, write: bool,
+                         buffer: &mut [u8]) -> io::Result<usize> {
+            let event = unsafe {
+                CreateEventW(ptr::null_mut(), 1, 0, ptr::null())
+            };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut overlapped = Overlapped {
+                internal: 0, internal_high: 0,
+                offset: 0, offset_high: 0, event,
+            };
+            let mut transferred: u32 = 0;
+            let started = unsafe {
+                if write {
+                    WriteFile(self.handle, buffer.as_ptr(),
+                              buffer.len() as u32,
+                              &mut transferred, &mut overlapped)
+                } else {
+                    ReadFile(self.handle, buffer.as_mut_ptr(),
+                             buffer.len() as u32,
+                             &mut transferred, &mut overlapped)
+                }
+            };
+            let result = if started != 0 {
+                Ok(transferred as usize)
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_IO_PENDING {
+                    // Block this thread only; the peer thread's
+                    // operation on its cloned handle proceeds.
+                    let done = unsafe {
+                        GetOverlappedResult(
+                            self.handle, &mut overlapped,
+                            &mut transferred, 1)
+                    };
+                    if done != 0 {
+                        Ok(transferred as usize)
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                } else {
+                    Err(io::Error::from_raw_os_error(err as i32))
+                }
+            };
+            unsafe { CloseHandle(event) };
+            result
+        }
+    }
+
+    impl Read for WinPipe {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() { return Ok(0); }
+            self.overlapped_io(false, buffer)
+        }
+    }
+
+    impl Write for WinPipe {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if buffer.is_empty() { return Ok(0); }
+            // overlapped_io takes &mut for the read path; the
+            // write path never mutates through the pointer.
+            let mut copy = buffer.to_vec();
+            self.overlapped_io(true, &mut copy)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl Drop for WinPipe {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+#[cfg(windows)]
+type Stream = win_pipe::WinPipe;
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;
 
@@ -372,7 +545,7 @@ fn connect_stream() -> io::Result<Stream> {
         // means all instances busy: brief retry like upstream.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            match Stream::open(&path) {
                 Ok(file) => return Ok(file),
                 Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -1331,6 +1504,76 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6 regression: a silent fake daemon (welcome, then
+    /// waits for the client request) must not block the
+    /// client's first write while its reader thread waits
+    /// for the next frame. Synchronous pipe handles hung
+    /// here for the whole observation window.
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_write_not_blocked_by_pending_read() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        type Handle = *mut core::ffi::c_void;
+        extern "system" {
+            fn CreateNamedPipeW(name: *const u16, open_mode: u32,
+                                pipe_mode: u32, max_instances: u32,
+                                out_buffer: u32, in_buffer: u32,
+                                timeout: u32,
+                                security: *mut core::ffi::c_void)
+                                -> Handle;
+            fn ConnectNamedPipe(handle: Handle,
+                                overlapped: *mut core::ffi::c_void)
+                                -> i32;
+            fn CloseHandle(handle: Handle) -> i32;
+        }
+        const PIPE_ACCESS_DUPLEX: u32 = 0x3;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let name = format!(r"\\.\pipe\runner-qt-test-{}",
+                           std::process::id());
+        let wide: Vec<u16> = OsStr::new(&name)
+            .encode_wide().chain(Some(0)).collect();
+        let server = unsafe {
+            CreateNamedPipeW(wide.as_ptr(),
+                             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                             0, 1, 65536, 65536, 0,
+                             std::ptr::null_mut())
+        };
+        assert!(server as isize != -1, "CreateNamedPipeW failed");
+        let server_addr = server as usize;
+        let daemon = std::thread::spawn(move || {
+            let server = server_addr as Handle;
+            // Synchronous connect on an overlapped handle
+            // still completes when the client opens.
+            unsafe { ConnectNamedPipe(server, std::ptr::null_mut()) };
+            // Stay silent: read the client request with a
+            // plain overlapped read via WinPipe-shaped FFI is
+            // overkill; just wait, then close. The client
+            // write must complete into the pipe buffer while
+            // its own reader is pending.
+            std::thread::sleep(Duration::from_millis(800));
+            unsafe { CloseHandle(server) };
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut client = Stream::open(&name).unwrap();
+        let mut writer = client.try_clone().unwrap();
+        // Reader thread blocks waiting for a frame that the
+        // silent daemon never sends (until it closes).
+        let reader = std::thread::spawn(move || {
+            let _ = Frame::read(&mut client);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        writer.write_all(b"first-request").unwrap();
+        writer.flush().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500),
+                "write blocked behind pending read: {:?}",
+                started.elapsed());
+        drop(writer);
+        daemon.join().unwrap();
+        reader.join().unwrap();
+    }
 
     #[test]
     fn frame_round_trip() {

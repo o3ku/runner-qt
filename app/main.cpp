@@ -284,6 +284,13 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             promptPin(host, ev["message"].toString());
         }
     } else if (type == "overview") {
+        // An overview only arrives over a live channel: if
+        // the connected hostState was ever lost, this
+        // corrects a stale 未运行 instead of leaving it (#5).
+        if (hostStates_.value(host) != "connected") {
+            hostStates_[host] = "connected";
+            if (host == "local") hostOnline_[host] = true;
+        }
         onOverview(host, ev["overview"].toObject());
     } else if (type == "status") {
         QVector<PendingNotification> pending;
@@ -2760,7 +2767,8 @@ bool MainWindow::attachPane(SessionPane *pane) {
     sendCommand({{"cmd", "openSession"}, {"host", pane->host},
                  {"session", pane->session},
                  {"cols", pane->term->cols()},
-                 {"rows", pane->term->rows()}});
+                 {"rows", pane->term->rows()},
+                 {"history", termSettings_.scrollbackLines}});
     pane->attached = true;
     pane->snapshotSeen = false;
     pane->attachSentAt = QDateTime::currentMSecsSinceEpoch();

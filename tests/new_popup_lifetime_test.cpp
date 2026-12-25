@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     // singleShot-deferred create inside the action handler.
     const auto fn = code.find("void MainWindow::showNewPopup");
     CHECK(fn != std::string::npos);
-    const std::string popup = code.substr(fn, 3000);
+    const std::string popup = code.substr(fn, 4500);
     CHECK(popup.find("QMenu menu(this);") != std::string::npos);
     CHECK(popup.find("addDeferredAction(") != std::string::npos);
     CHECK(popup.find("execMenu(menu,") != std::string::npos);

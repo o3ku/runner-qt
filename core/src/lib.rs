@@ -108,6 +108,14 @@ pub fn device_name() -> String {
 struct Core {
     state: state::State,
     callback: Option<(usize, usize)>, // fn ptr, ctx as usize (Send)
+    // Events emitted before rq_init registers the callback
+    // (#5: applyTheme/restoreLayout can start the local
+    // connection during MainWindow construction, and the
+    // welcome/connected events raced ahead of rq_init and
+    // were dropped, leaving 本机 stuck at 未运行). Queued
+    // in order and flushed by rq_init; bounded, oldest
+    // dropped past the cap.
+    pending_events: std::collections::VecDeque<Value>,
     hosts: HashMap<String, std::sync::mpsc::Sender<conn::HostCmd>>,
     local_tx: Option<std::sync::mpsc::Sender<local::LocalCmd>>,
     presence_started: bool,
@@ -119,6 +127,7 @@ fn core() -> &'static Mutex<Core> {
     CORE.get_or_init(|| Mutex::new(Core {
         state: state::State::load(),
         callback: None,
+        pending_events: std::collections::VecDeque::new(),
         hosts: HashMap::new(),
         local_tx: None,
         presence_started: false,
@@ -131,7 +140,19 @@ pub fn with_state<R>(f: impl FnOnce(&mut state::State) -> R) -> R {
 }
 
 pub fn emit(event: Value) {
-    let cb = { core().lock().unwrap().callback };
+    let cb = {
+        let mut guard = core().lock().unwrap();
+        match guard.callback {
+            Some(cb) => Some(cb),
+            None => {
+                if guard.pending_events.len() >= 512 {
+                    guard.pending_events.pop_front();
+                }
+                guard.pending_events.push_back(event);
+                return;
+            }
+        }
+    };
     if let Some((func, ctx)) = cb {
         let text = std::ffi::CString::new(event.to_string()).unwrap();
         let f: extern "C" fn(*const c_char, *mut c_void) =
@@ -349,10 +370,14 @@ pub extern "C" fn rq_init(
     callback: extern "C" fn(*const c_char, *mut c_void),
     ctx: *mut c_void,
 ) {
-    {
+    let queued: Vec<Value> = {
         let mut guard = core().lock().unwrap();
         guard.callback = Some((callback as usize, ctx as usize));
-    }
+        guard.pending_events.drain(..).collect()
+    };
+    // Replay pre-init events in order (#5) before anything
+    // new is emitted, so connected/overview land first.
+    for event in queued { emit(event); }
     ensure_local();
     // State load failure (#1): original file preserved, saves
     // blocked this run; surface it once the callback exists.
@@ -437,8 +462,15 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             // startup/reconnect. markViewed is sent by the UI only
             // when the tab is actually focused/viewed, so unread
             // (orange/bold) survives until then.
+            // Attach history follows the user's scrollback
+            // setting (Qt passes it in openSession); the old
+            // fixed 1000 capped visible history regardless
+            // of the 回溯行数 setting.
+            let history = cmd["history"].as_u64()
+                .unwrap_or(1000).clamp(100, 200_000);
             send_to_host(host, json!({"type":"attach","session":session,
-                "cols":cols,"rows":rows,"control":"take","history":1000}), "attach");
+                "cols":cols,"rows":rows,"control":"take",
+                "history":history}), "attach");
         }
         "resize" => send_to_host(host, json!({"type":"viewport","session":session,
             "cols":cols,"rows":rows}), ""),
