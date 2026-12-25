@@ -14,7 +14,7 @@
 //! local node is a first-class node with no UI fork.
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -609,11 +609,45 @@ struct Attach {
     output_buf: Vec<u8>,
 }
 
+/// Overview refresh gate (#7): at most one round in flight;
+/// triggers during a round coalesce into one pending round.
+/// Without this, timer/EVENT/result triggers stacked rounds
+/// (5 requests + up to 50 mission_status each) until runnerd
+/// rejected requests with "too many pending requests" --
+/// including foreground session_resume sharing the connection.
+#[derive(Default)]
+struct RefreshGate {
+    in_flight: bool,
+    pending: bool,
+}
+impl RefreshGate {
+    /// True = start a round now; false = coalesced.
+    fn request(&mut self) -> bool {
+        if self.in_flight {
+            self.pending = true;
+            false
+        } else {
+            self.in_flight = true;
+            true
+        }
+    }
+    /// Round finished/abandoned. True = run the coalesced round.
+    fn finish(&mut self) -> bool {
+        self.in_flight = false;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// mission_status fan-out cap: daemon concurrency is 8 with a
+/// 64-deep queue; leave headroom for foreground ops (resume).
+const MISSION_STATUS_CONCURRENCY: usize = 2;
+const OVERVIEW_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct Session {
     writer: Arc<Mutex<Stream>>,
     next_id: u64,
-    /// request id -> tag ("overview:projects" etc. or Qt tag)
-    pending: HashMap<u64, String>,
+    /// request id -> (tag, sent-at) for queue diagnostics (#7)
+    pending: HashMap<u64, (String, Instant)>,
     attaches: HashMap<u64, Attach>,
     attach_by_session: HashMap<String, u64>,
     latest_projects: Value,
@@ -624,7 +658,10 @@ struct Session {
     session_kinds: HashMap<String, String>,
     overview_parts: u8, // bitmask of parts received this round
     overview_round: u64,
-    pending_missions: usize, // mission_status replies still owed
+    mission_queue: VecDeque<String>, // mission_status not yet sent
+    mission_in_flight: usize,
+    overview_gate: RefreshGate,
+    overview_started: Instant,
     last_overview: Instant,
     app_version: String,
 }
@@ -644,7 +681,7 @@ impl Session {
         let mut request = serde_json::Map::new();
         request.insert(name.to_string(), args);
         let call = json!({"id": id, "request": Value::Object(request)});
-        self.pending.insert(id, tag.to_string());
+        self.pending.insert(id, (tag.to_string(), Instant::now()));
         self.send(&Frame::json(REQUEST, &call))
     }
 
@@ -654,10 +691,15 @@ impl Session {
     // tags carry the round so a slow reply from a superseded
     // round can never corrupt the current one.
     fn request_overview(&mut self) {
+        if !self.overview_gate.request() {
+            return; // coalesced into one pending round (#7)
+        }
+        self.overview_started = Instant::now();
         self.overview_round += 1;
         let round = self.overview_round;
         self.overview_parts = 0;
-        self.pending_missions = 0;
+        self.mission_queue.clear();
+        self.mission_in_flight = 0;
         self.latest_mission_snapshots.clear();
         let tag = |part: &str| format!("overview:{round}:{part}");
         let _ = self.request("project_list", json!({}), &tag("projects"));
@@ -670,13 +712,66 @@ impl Session {
     }
 
     fn maybe_emit_overview(&mut self) {
-        if self.overview_parts == 0b11111 && self.pending_missions == 0 {
+        if self.overview_parts == 0b11111
+            && self.mission_queue.is_empty()
+            && self.mission_in_flight == 0 {
             self.overview_parts = 0;
             let overview = synthesize_overview(
                 &self.latest_projects, &self.latest_entries,
                 &self.latest_statuses, &self.latest_mission_snapshots,
                 &self.latest_archived);
             crate::emit(json!({"event":"overview","host":LOCAL_HOST,"overview":overview}));
+            if self.overview_gate.finish() {
+                self.request_overview();
+            }
+        }
+    }
+
+    /// Send queued mission_status up to the concurrency cap.
+    fn pump_missions(&mut self) {
+        while self.mission_in_flight < MISSION_STATUS_CONCURRENCY {
+            let Some(id) = self.mission_queue.pop_front() else { break };
+            self.mission_in_flight += 1;
+            let round = self.overview_round;
+            let _ = self.request(
+                "mission_status",
+                json!({"id": id}),
+                &format!("overview:{round}:mission:{id}"));
+        }
+    }
+
+    fn mission_done(&mut self) {
+        self.mission_in_flight =
+            self.mission_in_flight.saturating_sub(1);
+        self.pump_missions();
+        self.maybe_emit_overview();
+    }
+
+    /// A round whose replies never arrive (daemon queue stuck)
+    /// must not wedge refresh forever: abandon it after the
+    /// timeout, drop its pending tags, and run the coalesced
+    /// round if any. Foreground requests are untouched and
+    /// never auto-retried (#7).
+    fn check_overview_timeout(&mut self) {
+        if !self.overview_gate.in_flight
+            || self.overview_started.elapsed() <= OVERVIEW_TIMEOUT {
+            return;
+        }
+        let round = self.overview_round;
+        let dropped = self.pending.values()
+            .filter(|(tag, _)| tag.starts_with("overview:"))
+            .count();
+        diag(&format!(
+            "overview round {round} timed out after {:?}:              dropping {dropped} pending, {} total in flight",
+            self.overview_started.elapsed(), self.pending.len()));
+        self.pending.retain(|_, (tag, _)| {
+            !tag.starts_with("overview:")
+        });
+        self.overview_parts = 0;
+        self.mission_queue.clear();
+        self.mission_in_flight = 0;
+        if self.overview_gate.finish() {
+            self.request_overview();
         }
     }
 
@@ -770,7 +865,7 @@ impl Session {
             RESPONSE => {
                 let Some(reply) = frame.decode_json() else { return Ok(()) };
                 let id = reply["id"].as_u64().unwrap_or(0);
-                let Some(tag) = self.pending.remove(&id) else { return Ok(()) };
+                let Some((tag, _sent_at)) = self.pending.remove(&id) else { return Ok(()) };
                 // Response enum externally tagged, value is
                 // Result<T, ClientError>: {"Ok": ...} | {"Err": ...}
                 let Some((name, result)) = reply["response"].as_object()
@@ -788,9 +883,7 @@ impl Session {
                         // (older daemon without mission/archived ops
                         // still yields a direct-session overview).
                         if part.starts_with("mission:") {
-                            self.pending_missions =
-                                self.pending_missions.saturating_sub(1);
-                            self.maybe_emit_overview();
+                            self.mission_done();
                         } else {
                             self.overview_part_done(&part);
                         }
@@ -827,19 +920,13 @@ impl Session {
                                     .take(50)
                                     .collect())
                                 .unwrap_or_default();
-                            self.pending_missions = ids.len();
-                            for id in ids {
-                                let _ = self.request(
-                                    "mission_status",
-                                    json!({"id": id}),
-                                    &format!("overview:{round}:mission:{id}"));
-                            }
+                            let _ = round;
+                            self.mission_queue = ids.into();
+                            self.pump_missions();
                         }
                         _ if part.starts_with("mission:") => {
                             self.latest_mission_snapshots.push(value);
-                            self.pending_missions =
-                                self.pending_missions.saturating_sub(1);
-                            self.maybe_emit_overview();
+                            self.mission_done();
                             return Ok(());
                         }
                         _ => {}
@@ -877,17 +964,26 @@ impl Session {
             }
             REQUEST_ERROR => {
                 let Some(err) = frame.decode_json() else { return Ok(()) };
+                // Queue-rejection diagnostics (#7): which tag,
+                // how long it waited, how much is still in
+                // flight. No session content.
+                diag(&format!(
+                    "request_error id={} message={} pending={}",
+                    err["id"].as_u64().unwrap_or(0),
+                    err["message"].as_str().unwrap_or("?"),
+                    self.pending.len()));
                 let id = err["id"].as_u64().unwrap_or(0);
-                if let Some(tag) = self.pending.remove(&id) {
+                if let Some((tag, sent_at)) = self.pending.remove(&id) {
+                    diag(&format!(
+                        "request_error tag={tag} waited={:?}",
+                        sent_at.elapsed()));
                     if let Some(part) =
                         self.overview_part(&tag).map(String::from) {
                         // Same degrade as a response error: an old
                         // daemon rejecting mission/archived ops must
                         // not stall the overview round.
                         if part.starts_with("mission:") {
-                            self.pending_missions =
-                                self.pending_missions.saturating_sub(1);
-                            self.maybe_emit_overview();
+                            self.mission_done();
                         } else {
                             self.overview_part_done(&part);
                         }
@@ -1284,7 +1380,10 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         session_kinds: HashMap::new(),
         overview_parts: 0,
         overview_round: 0,
-        pending_missions: 0,
+        mission_queue: VecDeque::new(),
+        mission_in_flight: 0,
+        overview_gate: RefreshGate::default(),
+        overview_started: Instant::now(),
         last_overview: Instant::now() - Duration::from_secs(10),
         app_version: String::new(),
     };
@@ -1356,6 +1455,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         if let Some((s, d)) = coalescer.flush() {
             session.send_input(&s, &d);
         }
+        session.check_overview_timeout();
         if session.last_overview.elapsed() > Duration::from_secs(3) {
             session.request_overview();
         }
@@ -1573,6 +1673,20 @@ mod tests {
         drop(writer);
         daemon.join().unwrap();
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_gate_coalesces() {
+        // #7: triggers during a round collapse to one pending
+        // round; finish runs it exactly once.
+        let mut gate = RefreshGate::default();
+        assert!(gate.request());
+        assert!(!gate.request());
+        assert!(!gate.request());
+        assert!(gate.finish());
+        assert!(gate.request());
+        assert!(!gate.finish());
+        assert!(gate.request());
     }
 
     #[test]
