@@ -49,6 +49,7 @@ int main(int argc, char **argv) {
             QThread::msleep(10);
         }
         CHECK(wakes == 1);
+        std::printf("payload=[%s]\n", qPrintable(lastPayload));
         CHECK(lastPayload == "host%1Fsession");
 
         // A second primary cannot also listen on the name, and
