@@ -4109,6 +4109,42 @@ private:
         return host.left(8);
     }
 
+    // Sequential host colours (boss 2026-12-25: hash slots
+    // collided, nodes read as the same colour). Remote hosts
+    // take slots in first-seen order -- seeded from the nodes
+    // list order so all known nodes are distinct immediately,
+    // persisted so a host keeps its colour across restarts and
+    // list reorderings. Local is fixed slot 0.
+    std::vector<std::string> hostColorOrder_;
+    bool hostColorOrderLoaded_ = false;
+    QColor hostColorFor(const QString &host) {
+        if (!hostColorOrderLoaded_) {
+            hostColorOrderLoaded_ = true;
+            QSettings s;
+            for (const QString &id :
+                 s.value("hosts/colorOrder").toStringList())
+                if (!id.isEmpty() && id != "local")
+                    hostColorOrder_.push_back(id.toStdString());
+        }
+        size_t before = hostColorOrder_.size();
+        for (const auto &value : hosts_) {
+            QString id = value.toObject()["id"].toString();
+            if (!id.isEmpty())
+                title_tabs_logic::assignHostColorIndex(
+                    hostColorOrder_, id.toStdString());
+        }
+        int index = title_tabs_logic::assignHostColorIndex(
+            hostColorOrder_, host.toStdString());
+        if (hostColorOrder_.size() != before) {
+            QStringList ids;
+            for (const std::string &id : hostColorOrder_)
+                ids << QString::fromStdString(id);
+            QSettings s;
+            s.setValue("hosts/colorOrder", ids);
+        }
+        return uitheme::hostColor(index);
+    }
+
     void refreshTitleTabs() {
         if (!titleTabBar_) return;
         QVector<TitleTabInfo> infos;
@@ -4130,9 +4166,7 @@ private:
             if (tab->panes.size() == 2)
                 info.title += " | " + tab->panes[1 - tab->focused]->title;
             info.node = hostDisplayName(focused->host);
-            info.nodeColor = uitheme::hostColor(
-                title_tabs_logic::hostColorIndex(
-                    focused->host.toStdString()));
+            info.nodeColor = hostColorFor(focused->host);
             info.color = statusColor(worst->status, worst->unread,
                                      flashOn_);
             info.isShell = focused->isShell;

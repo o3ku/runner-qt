@@ -206,6 +206,7 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     font_ = QFont("Cascadia Mono", 11);
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
+    font_.setHintingPreference(QFont::PreferNoHinting);
     settings_ = loadSettings();
     effectiveScrollbackLines_ = settings_.scrollbackLines;
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
@@ -761,10 +762,14 @@ void TerminalWidget::resizeEvent(QResizeEvent *) {
 }
 
 void TerminalWidget::setTerminalFont(const QFont &font) {
-    glyphcache::shared().noteFont(font);
     font_ = font;
     font_.setStyleHint(QFont::Monospace);
     font_.setFixedPitch(true);
+    // No hinting (see ctor): hinted glyph x-snapping depends on
+    // the run origin fraction, so cursor-driven re-segmentation
+    // made letters jitter, worst around CJK/Latin boundaries.
+    font_.setHintingPreference(QFont::PreferNoHinting);
+    glyphcache::shared().noteFont(font_);
     updateCellSize();
     // Cell pixel size changed even if the grid did not.
     ghostty_terminal_resize(term_, uint16_t(cols_), uint16_t(rows_),
@@ -783,22 +788,6 @@ void TerminalWidget::feed(const QByteArray &data, bool countPerf) {
         perfTimer.start();
         ++perf_.feedCalls;
         perf_.feedBytes += data.size();
-    }
-    // Track program cursor-style requests (DECSCUSR CSI Ps SP q):
-    // while one is in force it wins over the user's cursor style
-    // (not blink — that setting is authoritative, see paint);
-    // CSI 0 q (or RIS) hands style control back.
-    for (int i = 0; i + 2 < data.size(); ++i) {
-        if (data[i] != '\x1b') continue;
-        if (data[i + 1] == 'c') { programCursor_ = false; continue; }
-        if (data[i + 1] != '[') continue;
-        int j = i + 2, param = -1;
-        while (j < data.size() && data[j] >= '0' && data[j] <= '9') {
-            param = (param < 0 ? 0 : param * 10) + (data[j] - '0');
-            ++j;
-        }
-        if (j + 1 < data.size() && data[j] == ' ' && data[j + 1] == 'q')
-            programCursor_ = param > 0;
     }
     // OSC 1337;File=...;inline=1 is intercepted (the library has no
     // iTerm2 image support); every other byte, Kitty graphics APC
@@ -1535,6 +1524,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         int fontKind = 0; // 0 normal, 1 bold, 2 italic, 3 both
         QColor fg;
         QString text;
+        bool wide = false; // wide glyph: never merge narrow after it
     };
     struct LineSeg { QRect rect; QColor color; int kind = 0; int row = 0; }; // 1 ul, 2 ul2, 3 strike
     struct BoxDraw { QRect rect; uint32_t cp; QColor fg; bool bold; int row = 0; };
@@ -1654,13 +1644,15 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     // same style, narrow cell. A space may extend a
                     // run regardless of its own fg (nothing drawn).
                     bool merge = !runs.isEmpty() && cellCols == 1 &&
+                                 !runs.last().wide &&
                                  runs.last().y == viewportY &&
                                  runs.last().endCol == x &&
                                  runs.last().fontKind == fontKind &&
                                  (isSpace || runs.last().fg == textFg);
                     if (!merge && !isSpace)
                         runs.append(TextRun{x, viewportY, x, fontKind,
-                                            textFg, QString()});
+                                            textFg, QString(),
+                                            cellCols == 2});
                     if (merge || !isSpace) {
                         QString &runText = runs.last().text;
                         for (size_t i = 0;
@@ -1857,85 +1849,73 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                          xPx(hoverLink_.endCol) - 1, y);
     }
 
-    // Cursor (block/bar/underline/hollow per DECSCUSR), only when the
-    // viewport is pinned to the active area and we have focus.
-    // Blink is governed by the user's setting alone: pi/pwsh set a
-    // steady DECSCUSR (CSI 2/6 q) at startup, so letting the
-    // program win made the Settings toggle appear dead. Style
-    // still follows the program; blink does not.
+    // Cursor style AND blink are governed by the user's
+    // settings alone (boss 2026-12-25: style setting appeared
+    // dead -- pi/pwsh send DECSCUSR block at startup and the
+    // program won; same ruling as blink before it).
     const bool effectiveBlink = settings_.cursorBlink;
-    // Fake cursor blink-off phase: erase the app-drawn cell
-    // back to background + plain glyph, so agent TUIs blink
-    // under the same user setting as the hardware cursor.
-    // Official Runner/Ghostty leave it steady (program wins);
-    // boss's setting is authoritative here, as with DECSCUSR.
-    if (!cursor.visible && fakeCursor_ && effectiveBlink &&
-        !blinkPhase_ && (hasFocus() || isActiveWindow()) &&
+    const int userStyle = settings_.cursorStyle; // 0/1/2
+    QColor cursorColor = colors.cursor_has_value
+                             ? toQColor(colors.cursor)
+                             : toQColor(pal.cursor);
+    auto drawPlainGlyph = [&](int cx, int cy, QRect cellRect,
+                              QColor pen) {
+        QVector<int> colOfChar;
+        QString row = rowText(cy, &colOfChar);
+        QString text;
+        for (int i = 0; i < colOfChar.size(); ++i)
+            if (colOfChar[i] == cx) { text = row.mid(i, 1); break; }
+        if (text == QLatin1String("-")) {
+            drawBoxOrBlock(painter, cellRect, '-', pen, false);
+        } else if (!text.trimmed().isEmpty()) {
+            painter.setFont(font_);
+            painter.setPen(pen);
+            painter.drawText(QPointF(xPxF(cx),
+                                     cellRect.y() + baseline),
+                             text);
+        }
+    };
+    auto drawStyleCursor = [&](QRect cellRect) {
+        if (userStyle == 2) // bar
+            painter.fillRect(
+                QRect(cellRect.x(), cellRect.y(), 2, cellH_),
+                cursorColor);
+        else if (userStyle == 1) // underline
+            painter.fillRect(QRect(cellRect.x(),
+                                   cellRect.bottom() - 1,
+                                   cellRect.width(), 2),
+                             cursorColor);
+    };
+    // Fake cursor (agent TUI inverse cell, hardware hidden):
+    // pi draws a block regardless of settings, so for bar /
+    // underline erase the inverse cell back to bg + plain
+    // glyph and draw the user's style instead; for block keep
+    // it, erasing only in the blink-off phase.
+    if (!cursor.visible && fakeCursor_ &&
+        (hasFocus() || isActiveWindow()) &&
         cursor.viewport_has_value &&
         fakeCursorX_ == int(cursor.viewport_x) &&
-        fakeCursorY_ == int(cursor.viewport_y)) {
+        fakeCursorY_ == int(cursor.viewport_y) &&
+        (userStyle != 0 || (effectiveBlink && !blinkPhase_))) {
         QRect cellRect = cellRectPx(fakeCursorX_, fakeCursorY_,
                                     fakeCursorCols_);
         painter.fillRect(cellRect, bg);
-        QVector<int> colOfChar;
-        QString row = rowText(fakeCursorY_, &colOfChar);
-        QString text;
-        for (int i = 0; i < colOfChar.size(); ++i)
-            if (colOfChar[i] == fakeCursorX_) { text = row.mid(i, 1); break; }
-        if (text == QLatin1String("-")) {
-            drawBoxOrBlock(painter, cellRect, '-', fg, false);
-        } else if (!text.trimmed().isEmpty()) {
-            painter.setFont(font_);
-            painter.setPen(fg);
-            painter.drawText(QPointF(xPxF(fakeCursorX_),
-                                         cellRect.y() + baseline), text);
-        }
+        drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect, fg);
+        if (userStyle != 0 &&
+            !(effectiveBlink && !blinkPhase_))
+            drawStyleCursor(cellRect);
     }
     if (cursor.visible && cursor.viewport_has_value &&
         (hasFocus() || isActiveWindow()) &&
         !(effectiveBlink && !blinkPhase_)) {
         int cx = cursor.viewport_x, cy = cursor.viewport_y;
         QRect cellRect = cellRectPx(cx, cy);
-        QColor cursorColor = colors.cursor_has_value
-                                 ? toQColor(colors.cursor)
-                                 : toQColor(pal.cursor);
-        const int style = programCursor_
-            ? int(cursor.visual_style)
-            : settings_.cursorStyle == 1 ? GHOSTTY_CURSOR_STYLE_UNDERLINE
-            : settings_.cursorStyle == 2 ? GHOSTTY_CURSOR_STYLE_BAR
-                                         : GHOSTTY_CURSOR_STYLE_BLOCK;
-        switch (style) {
-        case GHOSTTY_CURSOR_STYLE_BAR:
-            painter.fillRect(QRect(cellRect.x(), cellRect.y(), 2, cellH_),
-                             cursorColor);
-            break;
-        case GHOSTTY_CURSOR_STYLE_UNDERLINE:
-            painter.fillRect(
-                QRect(cellRect.x(), cellRect.bottom() - 1, cellRect.width(), 2),
-                cursorColor);
-            break;
-        case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW:
-            painter.setPen(cursorColor);
-            painter.drawRect(cellRect.adjusted(0, 0, -1, -1));
-            break;
-        default: { // block: redraw glyph in cursor-accent colour
+        if (userStyle != 0) {
+            drawStyleCursor(cellRect);
+        } else { // block: redraw glyph in cursor-accent colour
             painter.fillRect(cellRect, cursorColor);
-            QVector<int> colOfChar;
-            QString row = rowText(cy, &colOfChar);
-            QString text;
-            for (int i = 0; i < colOfChar.size(); ++i)
-                if (colOfChar[i] == cx) { text = row.mid(i, 1); break; }
-            if (text == QLatin1String("-")) {
-                drawBoxOrBlock(painter, cellRect, '-',
-                               toQColor(pal.cursorAccent), false);
-            } else if (!text.trimmed().isEmpty()) {
-                painter.setFont(font_);
-                painter.setPen(toQColor(pal.cursorAccent));
-                painter.drawText(QPointF(xPxF(cx), cellRect.y() + baseline),
-                                 text);
-            }
-            break;
-        }
+            drawPlainGlyph(cx, cy, cellRect,
+                           toQColor(pal.cursorAccent));
         }
     }
 

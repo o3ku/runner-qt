@@ -70,15 +70,33 @@ int main() {
 
     // Host colour slots: local fixed at 0, remotes stable in
     // 1..7 (never the local slot), same id same slot.
-    check(hostColorIndex("local") == 0, "local host colour fixed");
-    check(hostColorIndex("host-a") == hostColorIndex("host-a"),
-          "host colour stable");
-    bool remoteOk = true;
-    for (const char *id : {"a", "desktop-1", "server", "x78",
-                           "0123456789abcdef", "DESKTOP-XYZ"})
-        remoteOk = remoteOk && hostColorIndex(id) >= 1 &&
-                   hostColorIndex(id) < kHostColorSlots;
-    check(remoteOk, "remote hosts avoid local colour slot");
+    // Sequential host colours: local fixed, remote distinct in
+    // first-seen order, stable on re-ask, no local slot reuse.
+    {
+        std::vector<std::string> order;
+        check(assignHostColorIndex(order, "local") == 0,
+              "local host colour fixed");
+        check(order.empty(), "local not in colour order");
+        int a = assignHostColorIndex(order, "host-a");
+        int b = assignHostColorIndex(order, "host-b");
+        int c = assignHostColorIndex(order, "host-c");
+        check(a == 1 && b == 2 && c == 3,
+              "remote hosts sequential distinct");
+        check(assignHostColorIndex(order, "host-b") == b,
+              "host colour stable on re-ask");
+        check(order.size() == 3, "order persisted size");
+        bool distinct = true;
+        std::vector<std::string> many;
+        bool seen[12] = {};
+        for (int i = 0; i < kHostColorSlots - 1; ++i) {
+            int idx = assignHostColorIndex(
+                many, "h" + std::to_string(i));
+            if (idx < 1 || idx >= kHostColorSlots || seen[idx])
+                distinct = false;
+            seen[idx] = true;
+        }
+        check(distinct, "first 11 remote hosts all distinct");
+    }
 
     if (failures == 0) std::printf("title_tabs_logic_test: all ok\n");
     return failures ? 1 : 0;

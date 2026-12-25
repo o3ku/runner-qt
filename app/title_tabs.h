@@ -440,8 +440,10 @@ private:
             p.setFont(smallFont);
             p.setPen(info.nodeColor.isValid() ? info.nodeColor
                                               : uitheme::muted());
-            int nx = x + qMin(fm.horizontalAdvance(info.title),
-                              titleW) + 6;
+            // Right-aligned against the close button (boss:
+            // host label stays right, near the x, instead of
+            // trailing the title wherever it ends).
+            int nx = x + avail - (nodeW - 6);
             p.drawText(QPointF(nx, baseline(sfm)),
                        sfm.elidedText(info.node, Qt::ElideRight,
                                       nodeW - 6));

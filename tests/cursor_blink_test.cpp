@@ -274,6 +274,72 @@ int main(int argc, char **argv) {
         CHECK(centreInk);
     }
 
+    // Cursor STYLE setting authoritative (boss 2026-12-25:
+    // always block). Hardware: DECSCUSR block from program +
+    // user bar => bar (cell centre stays bg, left edge cursor
+    // colour). Fake (pi inverse cell, hidden hardware): user
+    // bar erases the inverse block and draws the bar.
+    {
+        auto st = term.settings();
+        st.cursorBlink = false;
+        st.cursorStyle = 2; // bar
+        term.applySettings(st);
+        term.feed("\x1b[?25h\x1b[2J\x1b[Hhi\x1b[2 q");
+        pump(50);
+        QImage img = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        QColor centre = img.pixelColor(2 * cw + cw / 2, 4);
+        QColor bgc = img.pixelColor(10 * cw, 2);
+        CHECK(centre == bgc); // no block fill
+        // Fake cursor with bar style.
+        term.feed("\x1b[2J\x1b[Hhi\x1b[7m \x1b[27m\x1b[?25l\x1b[1;3H");
+        pump(50);
+        img = term.grab().toImage();
+        centre = img.pixelColor(2 * cw + cw / 2, 4);
+        CHECK(centre == bgc); // inverse block erased
+        QColor bar = img.pixelColor(2 * cw, 4);
+        CHECK(bar != bgc); // bar drawn at cell left edge
+        // Underline style on fake cursor: centre bg, bottom ink.
+        st.cursorStyle = 1;
+        term.applySettings(st);
+        pump(50);
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        bool bottomInk = false;
+        for (int y = 0; y < 48 && y < img.height(); ++y)
+            if (img.pixelColor(2 * cw + cw / 2, y) != bgc)
+                bottomInk = true;
+        CHECK(bottomInk);
+        st.cursorStyle = 0;
+        term.applySettings(st);
+    }
+
+    // CJK/Latin mixed segmentation: tail after a fake cursor
+    // parked after CJK must pixel-match the plain line (wide
+    // glyph runs must not carry following Latin at the font's
+    // CJK advance).
+    {
+        auto st = term.settings();
+        st.cursorBlink = false;
+        st.cursorStyle = 0;
+        term.applySettings(st);
+        term.feed("\x1b[?25l\x1b[2J\x1b[H"
+                  "\xe4\xb8\xad\xe6\x96\x87" "abcdefghij");
+        pump(50);
+        QImage plain = term.grab().toImage();
+        term.feed("\x1b[H\xe4\xb8\xad\xe6\x96\x87"
+                  "\x1b[7ma\x1b[27m" "bcdefghij\x1b[1;5H");
+        pump(50);
+        QImage withCursor = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        bool same = true;
+        for (int y = 0; y < 48 && y < plain.height(); ++y)
+            for (int x = 7 * cw; x < plain.width(); ++x)
+                if (plain.pixel(x, y) != withCursor.pixel(x, y))
+                    same = false;
+        CHECK(same);
+    }
+
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

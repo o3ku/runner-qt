@@ -261,7 +261,6 @@ private:
     Settings settings_;
     int effectiveScrollbackLines_ = 10000; // see setScrollbackBudget
     QVector<uint32_t> wordBoundary_; // cached delimiter scalars
-    bool programCursor_ = false; // DECSCUSR seen since last reset
     bool blinkPhase_ = true;
     QTimer *blinkTimer_ = nullptr;
     // App-drawn ("fake") cursor: agent TUIs (pi) hide the
