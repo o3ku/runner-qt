@@ -53,6 +53,19 @@ int main(int argc, char **argv) {
     CHECK(urlAt(row, 0).start < 0);
     CHECK(urlAt(row, row.size() - 1).start < 0);
 
+    // Markdown links: whole [text](url) span, url extracted;
+    // plain URL inside not double-reported.
+    m = findUrls("see [docs](https://example.com/a_(b)) end");
+    CHECK(m.size() == 1);
+    CHECK(m[0].url == "https://example.com/a_(b)");
+    CHECK(m[0].start == 4 && m[0].end == 37);
+    CHECK(urlAt("see [docs](https://example.com) end", 6).url ==
+          "https://example.com");
+    m = findUrls("[x](<https://e.com/p> \"title\") and www.a.com");
+    CHECK(m.size() == 2 && m[0].url == "https://e.com/p");
+    CHECK(findUrls("[x](relative/path.md)").isEmpty());
+    CHECK(findUrls("not [a link] here").isEmpty());
+
     if (failures == 0) std::printf("url_detect_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }
