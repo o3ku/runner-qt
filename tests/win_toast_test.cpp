@@ -31,6 +31,13 @@ int main(int argc, char **argv) {
     QString quiet = win_toast::toastXml("t", "b", "", false);
     CHECK(quiet.contains("<audio silent=\"true\"/>"));
     CHECK(QString::fromLatin1(win_toast::appUserModelId()) == "syrr.RunnerQt");
+    // appLogoOverride: explicit amber logo beats the cached
+    // shortcut icon; absent URI keeps the plain binding.
+    QString logo = win_toast::toastXml(
+        "t", "b", "", true, "file:///C:/x/toast-logo-amber-v1.png");
+    CHECK(logo.contains("placement=\"appLogoOverride\""));
+    CHECK(logo.contains("src=\"file:///C:/x/toast-logo-amber-v1.png\""));
+    CHECK(!quiet.contains("appLogoOverride"));
 #ifndef Q_OS_WIN
     CHECK(!win_toast::ensureIdentity());
     CHECK(!win_toast::show("t", "b", "", true, nullptr));

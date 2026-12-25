@@ -3,7 +3,9 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QStandardPaths>
+#include <QUrl>
 
 namespace {
 QString g_lastError;
@@ -19,7 +21,8 @@ void setError(const char *stage, long hr) {
 QString win_toast::lastError() { return g_lastError; }
 
 QString win_toast::toastXml(const QString &title, const QString &body,
-                            const QString &launch, bool sound) {
+                            const QString &launch, bool sound,
+                            const QString &logoUri) {
     // XML 1.0 forbids most C0 controls outright -- one raw
     // U+001F (our host/session separator) in the launch
     // attribute made LoadXml reject every toast, test and
@@ -52,10 +55,13 @@ QString win_toast::toastXml(const QString &title, const QString &body,
                              .toUpper();
     }
     QString xml = "<toast launch=\"" + encLaunch +
-                  "\"><visual><binding template=\"ToastGeneric\">"
-                  "<text>" + esc(title) + "</text>"
-                  "<text>" + esc(body) + "</text>"
-                  "</binding></visual>";
+                  "\"><visual><binding template=\"ToastGeneric\">";
+    if (!logoUri.isEmpty())
+        xml += "<image placement=\"appLogoOverride\" "
+               "hint-crop=\"none\" src=\"" + esc(logoUri) + "\"/>";
+    xml += "<text>" + esc(title) + "</text>"
+           "<text>" + esc(body) + "</text>"
+           "</binding></visual>";
     if (!sound) xml += "<audio silent=\"true\"/>";
     xml += "</toast>";
     return xml;
@@ -237,6 +243,17 @@ bool shortcutIdentityOk(const QString &path, const QString &exe) {
         QString::fromWCharArray(target).compare(
             QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0)
         return false;
+    // Icon location must point at this exe too: a shortcut
+    // left pointing at an old copy keeps serving its icon.
+    WCHAR iconPath[MAX_PATH] = {};
+    int iconIndex = -1;
+    if (FAILED(static_cast<IShellLinkW *>(link.get())
+                   ->GetIconLocation(iconPath, MAX_PATH,
+                                     &iconIndex)) ||
+        iconIndex != 0 ||
+        QString::fromWCharArray(iconPath).compare(
+            QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0)
+        return false;
     ComPtr store;
     if (FAILED(queryInterface(link.get(), IID_IPropertyStore,
                               store.put())))
@@ -324,8 +341,36 @@ bool win_toast::ensureIdentity(QString *pathOut) {
         setError("shortcutVerify(AUMID missing after save)", 0x80070490L);
         return false;
     }
+    // Tell Explorer the shortcut changed so its icon cache
+    // re-reads instead of serving the pre-rebrand tile.
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW,
+                   path.toStdWString().c_str(), nullptr);
     return true;
 }
+
+namespace {
+// Extract the amber brand logo next to our other state and
+// return its file URI for appLogoOverride. The versioned name
+// busts any toast-image cache keyed by path. Best effort:
+// empty URI falls back to the shortcut icon.
+QString toastLogoUri() {
+    QString dir = QStandardPaths::writableLocation(
+        QStandardPaths::AppDataLocation);
+    if (dir.isEmpty()) return QString();
+    QString path = QDir(dir).filePath("toast-logo-amber-v1.png");
+    QFile src(":/icons/app-icon.png");
+    if (!src.open(QIODevice::ReadOnly)) return QString();
+    QByteArray bytes = src.readAll();
+    if (QFileInfo(path).size() != bytes.size()) {
+        QDir().mkpath(dir);
+        QFile dst(path);
+        if (!dst.open(QIODevice::WriteOnly) ||
+            dst.write(bytes) != bytes.size())
+            return QString();
+    }
+    return QUrl::fromLocalFile(path).toString();
+}
+} // namespace
 
 bool win_toast::show(const QString &title, const QString &body,
                      const QString &launch, bool sound,
@@ -358,7 +403,8 @@ bool win_toast::show(const QString &title, const QString &body,
         if (FAILED(hr)) { setError("QI(IXmlDocumentIO)", hr); return finish(false); }
     }
     {
-        HString xml(toastXml(title, body, launch, sound));
+        HString xml(toastXml(title, body, launch, sound,
+                             toastLogoUri()));
         using Fn = HRESULT(WINAPI *)(void *, void *);
         HRESULT hr = xml.h ? reinterpret_cast<Fn>(vtable(xmlIO.get())[6])(
                                  xmlIO.get(), xml.h)

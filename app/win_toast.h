@@ -55,7 +55,12 @@ bool show(const QString &title, const QString &body, const QString &launch,
           bool sound, std::function<void()> onActivated);
 
 // XML for one toast (pure; unit-tested on every platform).
+// logoUri, when given, becomes an appLogoOverride image: the
+// toast then shows that file instead of the shortcut/exe icon,
+// whose cached copy can lag a rebrand by months (boss device:
+// green tile long after the amber icon shipped, v0.23.25).
 QString toastXml(const QString &title, const QString &body,
-                 const QString &launch, bool sound);
+                 const QString &launch, bool sound,
+                 const QString &logoUri = QString());
 
 } // namespace win_toast
