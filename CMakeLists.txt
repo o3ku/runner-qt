@@ -120,7 +120,7 @@ if(WIN32)
     # ntdll/kernel32: libghostty-vt (Zig) runtime; the rest: Rust core.
     target_link_libraries(runner-qt PRIVATE ws2_32 userenv bcrypt ntdll
                           kernel32 dwmapi comctl32 shell32 ole32 uuid
-                          propsys runtimeobject dbghelp)
+                          propsys runtimeobject dbghelp psapi)
     # (compiler_rt.obj is stripped from ghostty-vt-static.lib by
     # scripts/build-ghostty-vt.ps1: its weak helpers conflict with
     # Rust's compiler_builtins at MSVC link time, LNK1227.)
@@ -442,6 +442,9 @@ target_include_directories(unread-logic-test PRIVATE app)
 add_test(NAME unread-logic COMMAND unread-logic-test)
 
 # Lazy attach decision logic (no Qt needed).
+add_executable(memory-guard-logic-test tests/memory_guard_logic_test.cpp)
+add_test(NAME memory-guard-logic COMMAND memory-guard-logic-test)
+
 add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
 target_include_directories(lazy-attach-logic-test PRIVATE app)
 add_test(NAME lazy-attach-logic COMMAND lazy-attach-logic-test)

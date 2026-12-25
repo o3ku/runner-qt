@@ -2,6 +2,12 @@
 // Settings/picker/palette/tabs definitions live in their own
 // translation units (v0.23.31 split; zero behaviour change).
 #include "main_window.h"
+static std::atomic<int> g_pendingGuiEvents{0};
+static std::atomic<qint64> g_droppedGuiEvents{0};
+
+#ifdef Q_OS_WIN
+#include <psapi.h>
+#endif
 #ifdef Q_OS_WIN
 // Undocumented but stable user32 export (the Alt-Tab activation
 // path); used only as a last resort in tryBringToFrontWin.
@@ -147,6 +153,40 @@ MainWindow::MainWindow() {
     // Auto-update check: delayed so startup/enrollment settles
     // first; throttled to once a day inside maybeAutoCheckUpdate.
     QTimer::singleShot(8000, this, [this] { maybeAutoCheckUpdate(); });
+    // Memory watchdog (60G incident): sample RSS + GUI event
+    // backlog every 10s; log to create.log only when abnormal
+    // so the next growth leaves a trail with pane estimates.
+    auto *memWatch = new QTimer(this);
+    connect(memWatch, &QTimer::timeout, this, [this] {
+        qint64 rss = -1;
+#ifdef Q_OS_WIN
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc,
+                                 sizeof(pmc)))
+            rss = qint64(pmc.WorkingSetSize);
+#else
+        QFile statm(QStringLiteral("/proc/self/statm"));
+        if (statm.open(QIODevice::ReadOnly)) {
+            const auto parts = statm.readAll().split(' ');
+            if (parts.size() > 1)
+                rss = parts[1].toLongLong() * 4096;
+        }
+#endif
+        const int pending = g_pendingGuiEvents.load();
+        const qint64 dropped = g_droppedGuiEvents.load();
+        if (rss > 1024LL * 1024 * 1024 || pending > 64 ||
+            dropped > 0) {
+            create_log::write(QStringLiteral(
+                "memory-watch rssBytes=%1 paneEstBytes=%2 "
+                "pendingGuiEvents=%3 droppedGuiEvents=%4 "
+                "glyphEstBytes=%5")
+                .arg(rss).arg(totalPaneMemoryBytes())
+                .arg(pending).arg(dropped)
+                .arg(glyphcache::shared().stats().estBytes));
+            if (dropped > 0) g_droppedGuiEvents.store(0);
+        }
+    });
+    memWatch->start(10000);
     qApp->installEventFilter(this);
 }
 
@@ -379,10 +419,28 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 // Mark unattached; overview sync retries.
                 pane->attached = false;
                 pane->snapshotSeen = false;
-                pane->attachSentAt =
-                    QDateTime::currentMSecsSinceEpoch() - 4000;
+                // Memory guard: capped exponential backoff.
+                // The old attachSentAt-4000 made overview
+                // re-request a full snapshot ~every second
+                // forever when restore kept failing.
+                ++pane->attachErrorRetries;
+                const qint64 delay = memory_guard::
+                    attachRetryDelayMs(pane->attachErrorRetries);
+                const qint64 nowMs =
+                    QDateTime::currentMSecsSinceEpoch();
+                pane->attachRetryAfterMs =
+                    delay < 0 ? nowMs + 60000 : nowMs + delay;
+                pane->attachSentAt = nowMs;
+                create_log::write(QStringLiteral(
+                    "snapshot-restore-failed host=%1 session=%2 "
+                    "retry=%3 delayMs=%4")
+                    .arg(host, pane->session.left(8))
+                    .arg(pane->attachErrorRetries).arg(delay));
                 pane->showPlaceholder(
-                    "会话内容加载失败，正在重试…");
+                    delay < 0
+                        ? "会话内容加载失败（已停止重试，"
+                          "重新打开标签可再试）"
+                        : "会话内容加载失败，正在重试…");
                 return;
             }
             if (ev["format"].toString() == "ghostty") {
@@ -619,11 +677,17 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         // Attach raced session readiness (just resumed):
         // retry a couple of times before surfacing.
         if (tag == "attach" && awaitingPane &&
-            awaitingPane->attachErrorRetries < 2) {
+            awaitingPane->attachErrorRetries <
+                memory_guard::kMaxAttachRetries) {
             ++awaitingPane->attachErrorRetries;
             awaitingPane->attached = false;
+            const int delay = int(memory_guard::
+                attachRetryDelayMs(
+                    awaitingPane->attachErrorRetries));
+            awaitingPane->attachRetryAfterMs =
+                QDateTime::currentMSecsSinceEpoch() + delay;
             QPointer<SessionPane> guard(awaitingPane);
-            QTimer::singleShot(600, this, [this, guard] {
+            QTimer::singleShot(delay, this, [this, guard] {
                 if (guard && paneInCurrentTab(guard) &&
                     !guard->snapshotSeen)
                     attachPane(guard);
@@ -3000,6 +3064,8 @@ void MainWindow::openChat(const ChatInfo &chat) {
                           .arg(chat.host, chat.session.left(8),
                                chat.status));
     if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+        pane->attachErrorRetries = 0; // manual reopen: fresh budget
+        pane->attachRetryAfterMs = 0;
         pane->agentTitle = chat.title;
         pane->title =
             displayTitle(chat.host, chat.session, chat.title);
@@ -3151,6 +3217,9 @@ void MainWindow::syncPanesWithOverview(
         // attached flag, and unread-while-viewed markViewed.
         const bool needsAttachRetry =
             chat->status != "stopped" && paneInCurrentTab(pane) &&
+            now >= pane->attachRetryAfterMs &&
+            pane->attachErrorRetries <=
+                memory_guard::kMaxAttachRetries &&
             (!pane->attached ||
              (!pane->snapshotSeen && now - pane->attachSentAt > 5000));
         if (!diff.touches(pane->session) && !needsAttachRetry &&
@@ -3179,12 +3248,33 @@ void MainWindow::syncPanesWithOverview(
         // a blank pane forever. Current tab only (lazy
         // attach): background panes keep title/status/unread
         // from this overview and stay placeholders.
-        if (chat->status != "stopped" && paneInCurrentTab(pane) &&
-            (!pane->attached ||
-             (!pane->snapshotSeen &&
-              QDateTime::currentMSecsSinceEpoch() -
-                      pane->attachSentAt > 5000)))
-            attachPane(pane);
+        if (needsAttachRetry) {
+            // Count snapshot-less re-attaches against the same
+            // cap: a snapshot that never lands must not storm
+            // the daemon with full-snapshot requests forever.
+            if (pane->attachSentAt > 0 && !pane->snapshotSeen &&
+                now - pane->attachSentAt > 5000) {
+                ++pane->attachErrorRetries;
+                const qint64 delay = memory_guard::
+                    attachRetryDelayMs(pane->attachErrorRetries);
+                pane->attachRetryAfterMs =
+                    delay < 0 ? now + 60000 : now + delay;
+                create_log::write(QStringLiteral(
+                    "attach-no-snapshot host=%1 session=%2 "
+                    "retry=%3 delayMs=%4")
+                    .arg(host, pane->session.left(8))
+                    .arg(pane->attachErrorRetries).arg(delay));
+                if (delay < 0) {
+                    pane->showPlaceholder(
+                        "会话加载超时（已停止重试，"
+                        "重新打开标签可再试）");
+                } else {
+                    attachPane(pane);
+                }
+            } else {
+                attachPane(pane);
+            }
+        }
         if (chat->status == "stopped") pane->attached = false;
         if (!pane->attached) showPanePlaceholder(pane);
     }
@@ -3417,11 +3507,24 @@ void MainWindow::showSessionContextMenu(const ChatInfo &chat,
 }
 
 
+// Memory guard: core threads emit faster than the GUI can
+// decode snapshots; the queued-connection backlog itself
+// (base64 JSON copies) must be bounded. Droppable events are
+// shed past the cap; the watchdog logs the drop count.
 static void eventCallback(const char *json, void *ctx) {
     auto *window = static_cast<MainWindow *>(ctx);
     QJsonObject ev = QJsonDocument::fromJson(QByteArray(json)).object();
-    QMetaObject::invokeMethod(window, [window, ev] { window->onEvent(ev); },
-                              Qt::QueuedConnection);
+    const int pending = g_pendingGuiEvents.load();
+    if (memory_guard::shouldDropGuiEvent(
+            ev["event"].toString().toStdString(), pending)) {
+        g_droppedGuiEvents.fetch_add(1);
+        return;
+    }
+    g_pendingGuiEvents.fetch_add(1);
+    QMetaObject::invokeMethod(window, [window, ev] {
+        g_pendingGuiEvents.fetch_sub(1);
+        window->onEvent(ev);
+    }, Qt::QueuedConnection);
 }
 
 int main(int argc, char *argv[]) {

@@ -44,6 +44,11 @@ const SNAPSHOT_DATA: u8 = 18;
 const REQUEST_ERROR: u8 = 19;
 const SNAPSHOT_ERROR: u8 = 21;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// Memory guard (60G local-load incident): accumulated
+/// snapshot/output chunks are capped; a stream that never
+/// sends `last` must not grow a buffer without limit.
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const TERMINAL_CHUNK: usize = 64 * 1024;
 
 pub enum LocalCmd {
@@ -1070,6 +1075,23 @@ impl Session {
                 let id = bin.u64()?;
                 let last = bin.u8()? != 0;
                 if let Some(attach) = self.attaches.get_mut(&id) {
+                    if attach.snapshot_buf.len() + bin.0.len()
+                        > MAX_SNAPSHOT_BYTES {
+                        diag(&format!(
+                            "snapshot over cap session={} bytes={} cap={MAX_SNAPSHOT_BYTES}: dropping attach",
+                            attach.session, attach.snapshot_buf.len()));
+                        attach.snapshot_buf.clear();
+                        attach.snapshot_buf.shrink_to_fit();
+                        attach.snapshot_meta = None;
+                        emit_error("attach",
+                            "本机会话快照过大，已停止加载");
+                        // Detach below via marker: remove after
+                        // borrow ends by clearing session map.
+                        let session = attach.session.clone();
+                        self.attach_by_session.remove(&session);
+                        self.attaches.remove(&id);
+                        return Ok(());
+                    }
                     attach.snapshot_buf.extend_from_slice(bin.0);
                     if last {
                         if let Some(mut meta) = attach.snapshot_meta.take() {
@@ -1082,6 +1104,7 @@ impl Session {
                                 attach.snapshot_buf.len()));
                             meta["data"] = json!(B64.encode(&attach.snapshot_buf));
                             attach.snapshot_buf.clear();
+                            attach.snapshot_buf.shrink_to_fit();
                             crate::emit(meta);
                         } else {
                             // Data without a header: the pane
@@ -1107,6 +1130,22 @@ impl Session {
                 let seq = bin.u64()?;
                 let last = bin.u8()? != 0;
                 if let Some(attach) = self.attaches.get_mut(&id) {
+                    if attach.output_buf.len() + bin.0.len()
+                        > MAX_OUTPUT_BYTES {
+                        // Over-cap output chunk: drop it and
+                        // resync via re-attach instead of
+                        // buffering without limit.
+                        diag(&format!(
+                            "output over cap session={} bytes={}: resync",
+                            attach.session, attach.output_buf.len()));
+                        attach.output_buf.clear();
+                        attach.output_buf.shrink_to_fit();
+                        let session = attach.session.clone();
+                        let (c, r) = (attach.pending_cols,
+                                      attach.pending_rows);
+                        self.attach(&session, c, r);
+                        return Ok(());
+                    }
                     attach.output_buf.extend_from_slice(bin.0);
                     if last {
                         let data = B64.encode(&attach.output_buf);
@@ -1611,6 +1650,15 @@ mod tests {
     /// for the next frame. Synchronous pipe handles hung
     /// here for the whole observation window.
     #[cfg(windows)]
+    #[test]
+    fn memory_guard_caps_are_bounded() {
+        // 60G incident: accumulation buffers must stay capped
+        // well below frame size multiples.
+        assert!(MAX_SNAPSHOT_BYTES <= 64 * 1024 * 1024);
+        assert!(MAX_OUTPUT_BYTES <= 16 * 1024 * 1024);
+        assert!(MAX_SNAPSHOT_BYTES > 0 && MAX_OUTPUT_BYTES > 0);
+    }
+
     #[test]
     fn windows_pipe_write_not_blocked_by_pending_read() {
         use std::ffi::OsStr;

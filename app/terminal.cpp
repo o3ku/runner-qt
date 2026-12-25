@@ -38,6 +38,7 @@
 
 #include "box_drawing.h"
 #include "glyph_cache.h"
+#include "memory_guard_logic.h"
 #include "perf_log.h"
 #include "url_detect.h"
 
@@ -380,10 +381,11 @@ TerminalWidget::settingsCache() {
 
 void TerminalWidget::applyTerminalOptions() {
     if (!term_) return;
-    // Byte cap lifted so the line count governs. The line cap
-    // is the pane's effective budget (full user setting in the
-    // current tab, reduced pool share in the background).
-    size_t bytes = SIZE_MAX;
+    // Line cap AND byte cap (memory guard): lines alone do not
+    // bound RAM (wide lines / image pages), and SIZE_MAX here
+    // was one leg of the 60G local-load growth.
+    size_t bytes = size_t(memory_guard::scrollbackMaxBytes(
+        effectiveScrollbackLines_));
     size_t lines = size_t(qMax(1, effectiveScrollbackLines_));
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
     ghostty_terminal_set(term_, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
@@ -650,7 +652,9 @@ qint64 TerminalWidget::scrollbackRows() const {
 }
 
 bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
-    if (data.isEmpty()) return false;
+    // Reject oversized snapshots before the decoder allocates
+    // from their headers (memory guard).
+    if (!memory_guard::snapshotSizeOk(data.size())) return false;
     GhosttySnapshotDecoder decoder = nullptr;
     if (ghostty_snapshot_decoder_new_buf(
             nullptr, &decoder,

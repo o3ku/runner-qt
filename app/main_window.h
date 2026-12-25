@@ -78,6 +78,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QTimer>
+#include <atomic>
 #include <QAbstractButton>
 #include <QUrl>
 #include <QWindow>
@@ -109,6 +110,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "unread_logic.h"
 #include "glyph_cache.h"
 #include "lazy_attach_logic.h"
+#include "memory_guard_logic.h"
 #include "pending_create_logic.h"
 #include "shortcut_logic.h"
 #include "scrollback_budget.h"
@@ -295,6 +297,7 @@ struct SessionPane : QWidget {
     QString placeholderNote;       // dedup: same note, no re-feed
     qint64 attachSentAt = 0;   // ms epoch of last attach attempt
     int attachErrorRetries = 0; // attach-error retries this attach
+    qint64 attachRetryAfterMs = 0; // memory-guard retry backoff gate
     TerminalWidget *term = nullptr;
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;

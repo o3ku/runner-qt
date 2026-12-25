@@ -784,7 +784,19 @@ fn dispatch(host_id: &str, msg: &Value, pending: &mut HashMap<u64, String>,
                     "precedingChar":msg["precedingChar"],"unfinishedLen":msg["unfinishedLen"]});
             }
             if let Some(data) = msg["data"].as_str().and_then(|d| B64.decode(d).ok()) {
-                snapshot_buf.extend(data);
+                // Memory guard: chunked snapshot accumulation
+                // is capped (64 MiB, same as local path).
+                if snapshot_buf.len() + data.len()
+                    <= 64 * 1024 * 1024 {
+                    snapshot_buf.extend(data);
+                } else {
+                    snapshot_buf.clear();
+                    snapshot_buf.shrink_to_fit();
+                    emit(json!({"event":"error","host":host_id,
+                        "tag":"attach","code":"snapshot-too-large",
+                        "message":"会话快照过大，已停止加载"}));
+                    return;
+                }
             }
             if msg["more"].as_bool() != Some(true) {
                 let mut ev = snapshot_meta.clone();
@@ -792,6 +804,7 @@ fn dispatch(host_id: &str, msg: &Value, pending: &mut HashMap<u64, String>,
                 ev["host"] = json!(host_id);
                 ev["data"] = json!(B64.encode(&*snapshot_buf));
                 snapshot_buf.clear();
+                snapshot_buf.shrink_to_fit();
                 emit(ev);
             }
         }
