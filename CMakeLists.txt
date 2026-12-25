@@ -38,7 +38,7 @@ if(NOT EXISTS "${RQ_GHOSTTY_VT_LIB}")
         "scripts/build-ghostty-vt.sh (Linux, needs zig 0.17.0).")
 endif()
 
-add_executable(runner-qt app/main.cpp app/terminal.cpp app/win_toast.cpp app/session_info.h app/title_tabs.h app/single_instance.h app/overview_diff.h app/icons.qrc)
+add_executable(runner-qt app/main.cpp app/settings.cpp app/picker.cpp app/palette.cpp app/tabs.cpp app/main_window.h app/terminal.cpp app/win_toast.cpp app/session_info.h app/title_tabs.h app/single_instance.h app/overview_diff.h app/icons.qrc)
 target_include_directories(runner-qt PRIVATE include app
                            vendor/libghostty-vt/include)
 target_compile_definitions(runner-qt PRIVATE GHOSTTY_STATIC)

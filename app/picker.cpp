@@ -1,0 +1,538 @@
+// MainWindow picker surface (split from main.cpp v0.23.31).
+#include "main_window.h"
+
+void MainWindow::showPicker() {
+    if (picker_) {
+        closePicker(true);
+        return;
+    }
+    if (overlay_) closeOverlay(false);
+    // Child overlay, not Qt::Popup: a popup top-level kept
+    // the Windows IME context on the main window, so
+    // composition/commit went to the terminal underneath
+    // while the search box had keyboard focus.
+    auto *frame = new QFrame(this);
+    picker_ = frame;
+    frame->setObjectName("pickerPopup");
+    frame->setAttribute(Qt::WA_DeleteOnClose);
+    frame->setFocusPolicy(Qt::NoFocus);
+    auto *layout = new QVBoxLayout(frame);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    pickerEdit_ = new QLineEdit(frame);
+    pickerEdit_->setObjectName("pickerEdit");
+    pickerEdit_->setAttribute(Qt::WA_InputMethodEnabled,
+                              true);
+    pickerEdit_->setPlaceholderText("搜索会话…");
+    pickerEdit_->setClearButtonEnabled(true);
+    layout->addWidget(pickerEdit_);
+    pickerModel_ = new QStandardItemModel(frame);
+    pickerList_ = new QListView(frame);
+    pickerList_->setObjectName("pickerList");
+    pickerList_->setModel(pickerModel_);
+    auto *delegate = new PickerDelegate(pickerList_);
+    delegate->flashOn = flashOn_;
+    pickerList_->setItemDelegate(delegate);
+    pickerList_->setFocusPolicy(Qt::NoFocus);
+    pickerList_->setMouseTracking(true);
+    pickerList_->setSelectionMode(
+        QAbstractItemView::SingleSelection);
+    pickerList_->setHorizontalScrollBarPolicy(
+        Qt::ScrollBarAlwaysOff);
+    pickerList_->setContextMenuPolicy(Qt::CustomContextMenu);
+    layout->addWidget(pickerList_);
+    pickerFooter_ = new QLabel(frame);
+    pickerFooter_->setObjectName("pickerFooter");
+    pickerFooter_->setText(
+        "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
+    layout->addWidget(pickerFooter_);
+    connect(pickerEdit_, &QLineEdit::textChanged, this,
+            [this] { refreshPicker(); });
+    connect(pickerList_, &QListView::clicked, this,
+            [this](const QModelIndex &idx) {
+                QRect row = pickerList_->visualRect(idx);
+                QPoint pos = pickerList_->viewport()->mapFromGlobal(
+                    QCursor::pos());
+                bool plus = idx.data(kPickerKindRole).toString() ==
+                                "node" &&
+                            PickerDelegate::plusRect(row).contains(pos);
+                activatePickerRow(idx, plus);
+            });
+    connect(pickerList_, &QAbstractItemView::entered, this,
+            [this](const QModelIndex &idx) {
+                pickerList_->setCurrentIndex(idx);
+                pickerList_->viewport()->update();
+            });
+    connect(pickerList_, &QWidget::customContextMenuRequested,
+            this, [this](const QPoint &pos) {
+                QModelIndex idx = pickerList_->indexAt(pos);
+                if (!idx.isValid()) return;
+                QString kind =
+                    idx.data(kPickerKindRole).toString();
+                QString host =
+                    idx.data(kPickerHostRole).toString();
+                const ChatInfo *chat = nullptr;
+                if (kind == "chat") {
+                    chat = findChat(
+                        host,
+                        idx.data(kPickerSessionRole).toString());
+                    if (!chat)
+                        chat = findArchived(
+                            host,
+                            idx.data(kPickerSessionRole).toString());
+                } else if (kind == "mission" || kind == "ask") {
+                    chat = missionOpenTarget(
+                        host,
+                        idx.data(kPickerMissionRole).toString(),
+                        idx.data(kPickerAskRole).toString());
+                }
+                if (chat) {
+                    ChatInfo copy = *chat;
+                    QPoint global =
+                        pickerList_->viewport()->mapToGlobal(pos);
+                    // Defer past this signal stack: the menu's
+                    // nested loop must not run under the list.
+                    QTimer::singleShot(0, this, [this, copy, global] {
+                        showSessionContextMenu(copy, global);
+                    });
+                }
+            });
+    connect(frame, &QObject::destroyed, this, [this, frame] {
+        if (picker_ != frame) return;
+        picker_ = nullptr;
+        pickerEdit_ = nullptr;
+        pickerList_ = nullptr;
+        pickerModel_ = nullptr;
+        pickerFooter_ = nullptr;
+        QTimer::singleShot(0, this, [this] {
+            if (picker_ || overlay_ ||
+                QApplication::activeModalWidget())
+                return;
+            QWidget *focus = QApplication::focusWidget();
+            if ((!focus || focus == this) && focusedPane())
+                focusedPane()->term->setFocus();
+        });
+    });
+    refreshPicker();
+    int width = qBound(340, 430, qMax(340, this->width() - 24));
+    frame->resize(width, pickerHeight());
+    QPoint anchor = plusButton_
+        ? plusButton_->mapTo(
+              this, QPoint(plusButton_->width(),
+                           plusButton_->height()))
+        : QPoint(this->width(), 38);
+    int x = qMax(0, anchor.x() - width);
+    frame->move(x, anchor.y());
+    setTerminalImeSuspended(true);
+    frame->show();
+    frame->raise();
+    pickerEdit_->setFocus(Qt::OtherFocusReason);
+    QGuiApplication::inputMethod()->update(
+        Qt::ImCursorRectangle);
+}
+
+void MainWindow::closePicker(bool restoreFocus) {
+    if (!picker_) return;
+    if (!overlay_) setTerminalImeSuspended(false);
+    QFrame *frame = picker_;
+    picker_ = nullptr;
+    pickerEdit_ = nullptr;
+    pickerList_ = nullptr;
+    pickerModel_ = nullptr;
+    pickerFooter_ = nullptr;
+    frame->close();
+    if (restoreFocus && focusedPane() &&
+        !QApplication::activeModalWidget())
+        focusedPane()->term->setFocus();
+}
+
+void MainWindow::refreshPicker() {
+    if (!pickerModel_ || !pickerList_) return;
+    QString query = pickerEdit_ ? pickerEdit_->text().trimmed()
+                                : QString();
+    // Preserve selection across rebuilds (status ticks).
+    QString selKey;
+    QModelIndex cur = pickerList_->currentIndex();
+    if (cur.isValid())
+        selKey = cur.data(kPickerKindRole).toString() + "|" +
+                 cur.data(kPickerHostRole).toString() + "|" +
+                 cur.data(kPickerSessionRole).toString() + "|" +
+                 cur.data(kPickerMissionRole).toString() + "|" +
+                 cur.data(kPickerAskRole).toString();
+    pickerModel_->clear();
+    auto matches = [&query](const QString &hay) {
+        return query.isEmpty() ||
+               hay.contains(query, Qt::CaseInsensitive);
+    };
+    auto chatHay = [this](const ChatInfo &chat, const QString &node) {
+        return chat.title + " " +
+               displayTitle(chat.host, chat.session, chat.title) +
+               " " + chat.project + " " + chat.cwd +
+               " " + chat.runtime + " " + chat.missionTitle +
+               " @" + chat.handle + " " + node;
+    };
+    int sessionCount = 0;
+    for (const QJsonObject &host : orderedHosts()) {
+        QString id = host["id"].toString();
+        QString name = host["name"].toString();
+        bool self = hostIsSelf(host);
+        bool online = host["online"].toBool() || self;
+        QVector<ChatInfo> sessions = sessionsOf(id);
+        QVector<MissionInfo> missions = missionsByHost_.value(id);
+        QVector<ChatInfo> archived = archivedByHost_.value(id);
+        bool nodeMatches = matches(name);
+        // Decide visibility per group first so an empty node
+        // header never appears under a search.
+        QVector<ChatInfo> direct;
+        for (const ChatInfo &chat : sessions)
+            if (!chat.isMissionMember() &&
+                (nodeMatches || matches(chatHay(chat, name))))
+                direct.append(chat);
+        struct MissionRows {
+            MissionInfo mission;
+            QVector<ChatInfo> members;
+            QVector<AskInfo> asks;
+        };
+        QVector<MissionRows> missionRows;
+        for (const MissionInfo &mission : missions) {
+            MissionRows rows;
+            rows.mission = mission;
+            bool missionMatches =
+                nodeMatches || matches(mission.title + " " +
+                                       mission.crew + " " + name);
+            for (const QString &sid : mission.memberSessions)
+                for (const ChatInfo &chat : sessions)
+                    if (chat.session == sid &&
+                        (missionMatches ||
+                         matches(chatHay(chat, name))))
+                        rows.members.append(chat);
+            for (const AskInfo &ask : mission.asks)
+                if (missionMatches ||
+                    matches(ask.prompt + " @" + ask.from + " " +
+                            mission.title))
+                    rows.asks.append(ask);
+            if (!rows.members.isEmpty() || !rows.asks.isEmpty() ||
+                (query.isEmpty() && !mission.memberSessions.isEmpty()))
+                missionRows.append(rows);
+        }
+        QVector<ChatInfo> shownArchived;
+        for (const ChatInfo &chat : archived)
+            if (nodeMatches || matches(chatHay(chat, name) +
+                                       " 已归档 archived"))
+                shownArchived.append(chat);
+        if (!query.isEmpty() && direct.isEmpty() &&
+            missionRows.isEmpty() && shownArchived.isEmpty() &&
+            !nodeMatches)
+            continue;
+        QString route = routeShortLabel(hostRoutes_.value(id));
+        if (id == "local" && !online)
+            route = QStringLiteral("未运行");
+        if (route.isEmpty())
+            route = !online ? QStringLiteral("离线")
+                    : self  ? QStringLiteral("本机")
+                    : !pairedIds_.contains(id)
+                        ? QStringLiteral("未配对")
+                        : QStringLiteral("在线");
+        auto *nodeRow = new QStandardItem(name);
+        nodeRow->setData("node", kPickerKindRole);
+        nodeRow->setData(id, kPickerHostRole);
+        nodeRow->setData(online, kPickerPlusRole);
+        nodeRow->setData(route, kPickerRouteRole);
+        nodeRow->setData(online, kPickerOnlineRole);
+        QString tip = routeTooltip(hostRoutes_.value(id),
+                                   hostRouteEndpoints_.value(id));
+        if (!tip.isEmpty()) nodeRow->setToolTip(tip);
+        nodeRow->setEditable(false);
+        pickerModel_->appendRow(nodeRow);
+        auto addChatRow = [&](const ChatInfo &chat) {
+            ++sessionCount;
+            bool open = paneFor(chat.host, chat.session) != nullptr;
+            QColor color =
+                statusColor(chat.status, chat.unread, flashOn_);
+            QString label = displayTitle(chat.host, chat.session,
+                                         chat.title);
+            if (chat.isMissionMember() && !chat.handle.isEmpty() &&
+                !label.contains(chat.handle))
+                label = "@" + chat.handle + " · " + label;
+            auto *row = new QStandardItem(
+                QIcon(tintedPixmap(
+                    chat.isShell() ? "terminal.svg" : "bot.svg",
+                    color, 36, 2.75)),
+                label);
+            row->setData("chat", kPickerKindRole);
+            row->setData(chat.host, kPickerHostRole);
+            row->setData(chat.session, kPickerSessionRole);
+            row->setData(chat.missionId, kPickerMissionRole);
+            row->setData(open, kPickerOpenRole);
+            row->setData(sessionPinned(chat.host, chat.session),
+                         kPickerPinnedRole);
+            QString labelColor =
+                sessionLabelColor(chat.host, chat.session);
+            if (!labelColor.isEmpty())
+                row->setData(QColor(labelColor),
+                             kPickerLabelColorRole);
+            if (chat.archived)
+                row->setData(QStringLiteral("已归档"),
+                             kPickerHintRole);
+            QStringList tipParts{name,
+                                 statusLabel(chat.status,
+                                             chat.unread)};
+            if (chat.isMissionMember())
+                tipParts << "Mission：" + chat.missionTitle +
+                                (chat.handle.isEmpty()
+                                     ? QString()
+                                     : " · @" + chat.handle);
+            if (!chat.project.isEmpty()) tipParts << chat.project;
+            if (!chat.cwd.isEmpty()) tipParts << chat.cwd;
+            row->setToolTip(tipParts.join(" · "));
+            row->setEditable(false);
+            pickerModel_->appendRow(row);
+        };
+        for (const ChatInfo &chat : direct) addChatRow(chat);
+        for (const MissionRows &rows : missionRows) {
+            const MissionInfo &mission = rows.mission;
+            auto *header = new QStandardItem(
+                QIcon(tintedPixmap(
+                    "message-square.svg",
+                    missionPhaseColor(mission.phase, mission.state),
+                    36, 2.75)),
+                mission.title);
+            header->setData("mission", kPickerKindRole);
+            header->setData(id, kPickerHostRole);
+            header->setData(mission.id, kPickerMissionRole);
+            QString hint =
+                missionPhaseLabel(mission.phase, mission.state);
+            if (!mission.asks.isEmpty())
+                hint += QString(" · %1 个问题")
+                            .arg(mission.asks.size());
+            header->setData(hint, kPickerHintRole);
+            header->setData(
+                mission.asks.isEmpty()
+                    ? missionPhaseColor(mission.phase,
+                                        mission.state)
+                    : uitheme::needsYou(),
+                kPickerHintColorRole);
+            QStringList tip{"Mission", name};
+            if (!mission.crew.isEmpty()) tip << mission.crew;
+            if (!mission.project.isEmpty()) tip << mission.project;
+            tip << "点击打开成员会话";
+            header->setToolTip(tip.join(" · "));
+            header->setEditable(false);
+            pickerModel_->appendRow(header);
+            for (const AskInfo &ask : rows.asks) {
+                auto *row = new QStandardItem(ask.prompt);
+                row->setData("ask", kPickerKindRole);
+                row->setData(id, kPickerHostRole);
+                row->setData(mission.id, kPickerMissionRole);
+                row->setData(ask.from, kPickerAskRole);
+                QString sub = "@" + ask.from + " 待回答";
+                if (!ask.choices.isEmpty())
+                    sub += " · " + ask.choices.join(" / ");
+                sub += " · 点击打开其会话";
+                row->setData(sub, kPickerSubRole);
+                row->setToolTip(mission.title + " · " + ask.prompt);
+                row->setEditable(false);
+                pickerModel_->appendRow(row);
+            }
+            for (const ChatInfo &chat : rows.members)
+                addChatRow(chat);
+        }
+        if (!shownArchived.isEmpty()) {
+            auto *section =
+                new QStandardItem(QStringLiteral("已归档"));
+            section->setData("section", kPickerKindRole);
+            section->setData(id, kPickerHostRole);
+            section->setToolTip(
+                "点击已归档会话可恢复并打开（仅本机）");
+            section->setEditable(false);
+            pickerModel_->appendRow(section);
+            for (const ChatInfo &chat : shownArchived)
+                addChatRow(chat);
+        }
+    }
+    if (pickerModel_->rowCount() == 0) {
+        auto *row = new QStandardItem(
+            query.isEmpty() ? "暂无节点（列表尚未到达）"
+                            : "无匹配会话");
+        row->setData("empty", kPickerKindRole);
+        row->setEnabled(false);
+        row->setEditable(false);
+        pickerModel_->appendRow(row);
+    }
+    // Restore selection, else first session row, else first row.
+    int select = -1, firstChat = -1;
+    for (int r = 0; r < pickerModel_->rowCount(); ++r) {
+        QStandardItem *item = pickerModel_->item(r);
+        QString key = item->data(kPickerKindRole).toString() + "|" +
+                      item->data(kPickerHostRole).toString() + "|" +
+                      item->data(kPickerSessionRole).toString() +
+                      "|" +
+                      item->data(kPickerMissionRole).toString() +
+                      "|" + item->data(kPickerAskRole).toString();
+        if (!selKey.isEmpty() && key == selKey) select = r;
+        if (firstChat < 0 &&
+            item->data(kPickerKindRole).toString() == "chat")
+            firstChat = r;
+    }
+    if (select < 0) select = firstChat >= 0 ? firstChat : 0;
+    pickerList_->setCurrentIndex(pickerModel_->index(select, 0));
+    if (picker_ && picker_->isVisible())
+        picker_->resize(picker_->width(), pickerHeight());
+}
+
+bool MainWindow::handlePickerKey(QKeyEvent *key) {
+    if (!picker_ || !pickerList_ || !pickerModel_) return false;
+    if (pickerComposing_) return false; // IME owns keys
+    int count = pickerModel_->rowCount();
+    auto move = [this, count](int delta) {
+        if (count <= 0) return;
+        int cur = pickerList_->currentIndex().row();
+        int next = cur < 0 ? 0 : (cur + delta) % count;
+        if (next < 0) next += count;
+        QModelIndex idx = pickerModel_->index(next, 0);
+        pickerList_->setCurrentIndex(idx);
+        pickerList_->scrollTo(idx);
+    };
+    bool ctrl = key->modifiers() & Qt::ControlModifier;
+    switch (key->key()) {
+    case Qt::Key_Escape: closePicker(true); return true;
+    case Qt::Key_Return:
+    case Qt::Key_Enter: {
+        QModelIndex idx = pickerList_->currentIndex();
+        bool plus = idx.data(kPickerKindRole).toString() == "node" &&
+                    idx.data(kPickerPlusRole).toBool();
+        activatePickerRow(idx, plus);
+        return true;
+    }
+    case Qt::Key_Down: move(1); return true;
+    case Qt::Key_Up: move(-1); return true;
+    case Qt::Key_N:
+        if (ctrl) { move(1); return true; }
+        return false;
+    case Qt::Key_P:
+        if (ctrl && !(key->modifiers() & Qt::ShiftModifier)) {
+            move(-1);
+            return true;
+        }
+        return false;
+    default: return false;
+    }
+}
+
+void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
+    if (!idx.isValid() || !pickerList_) return;
+    QString kind = idx.data(kPickerKindRole).toString();
+    QString host = idx.data(kPickerHostRole).toString();
+    create_log::write(QStringLiteral(
+        "picker activate kind=%1 host=%2 plus=%3")
+                          .arg(kind, host)
+                          .arg(plusClicked ? 1 : 0));
+    // Everything below is deferred past the list's clicked()
+    // emission: closing the picker (WA_DeleteOnClose) or
+    // opening a menu/dialog from inside that stack lets a
+    // nested event loop destroy the list under itself
+    // (v0.23.7 crash; see execMenu).
+    if (kind == "chat") {
+        QString session = idx.data(kPickerSessionRole).toString();
+        const ChatInfo *chat = findChat(host, session);
+        bool archived = false;
+        if (!chat) {
+            chat = findArchived(host, session);
+            archived = chat != nullptr;
+        }
+        if (!chat) return;
+        ChatInfo copy = *chat;
+        QTimer::singleShot(0, this, [this, copy, archived] {
+            closePicker(false);
+            if (archived)
+                restoreArchived(copy);
+            else
+                openChat(copy);
+        });
+    } else if (kind == "mission" || kind == "ask") {
+        const ChatInfo *chat = missionOpenTarget(
+            host, idx.data(kPickerMissionRole).toString(),
+            idx.data(kPickerAskRole).toString());
+        if (!chat) {
+            showToast("该 Mission 暂无可打开的成员会话");
+            return;
+        }
+        ChatInfo copy = *chat;
+        QTimer::singleShot(0, this, [this, copy] {
+            closePicker(false);
+            openChat(copy);
+        });
+    } else if (kind == "node") {
+        if (plusClicked && idx.data(kPickerPlusRole).toBool()) {
+            QRect row = pickerList_->visualRect(idx);
+            QPoint topRight = pickerList_->viewport()->mapToGlobal(
+                QPoint(row.left(), row.top()));
+            QTimer::singleShot(0, this, [this, host, topRight] {
+                showNewPopup(host, topRight);
+            });
+        } else if (host != selfId_ &&
+                   hostStates_.value(host) != "connected") {
+            QTimer::singleShot(0, this, [this, host] {
+                ensureConnected(host); // connect / PIN / prompt
+            });
+        }
+    }
+}
+
+void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
+    // Parent is the main window, never the picker: the picker
+    // is WA_DeleteOnClose, so closing it from a menu action
+    // deleted this stack QMenu (and its actions) while
+    // menu.exec() was still on the stack -- crash on picking
+    // an entry (reported: local node + -> cmd).
+    create_log::write(QStringLiteral("new popup host=%1").arg(host));
+    QMenu menu(this);
+    menu.setObjectName("newPopup");
+    QAction *header = menu.addAction(
+        "在 " + hostNames_.value(host) + " 新建");
+    header->setEnabled(false);
+    auto addItem = [this, &menu, host](const QString &text,
+                                       const char *icon,
+                                       std::function<void()> fn) {
+        // Record-only (execMenu runs it after exec returns):
+        // singleShot(0) here was pumped by exec's nested loop
+        // and destroyed the picker under its clicked() stack
+        // -- the v0.23.6 crash that survived the parent fix.
+        addDeferredAction(
+            menu,
+            QIcon(tintedPixmap(icon, uitheme::amber())),
+            text, [this, host, text, fn] {
+                create_log::write(QStringLiteral(
+                    "new popup chosen host=%1 item=%2")
+                                      .arg(host, text));
+                closePicker(false);
+                fn();
+            });
+    };
+    auto agents = agentsForHost(host);
+    if (agents.isEmpty()) {
+        QAction *none = menu.addAction("本机未检测到 Agent");
+        none->setEnabled(false);
+    }
+    for (const auto &d : agents)
+        addItem(d.spec.label, "bot.svg",
+                [this, host, runtime = d.spec.runtime] {
+                    createAgent(host, runtime, {});
+                });
+    for (const auto &a : loadCustomAgents())
+        addItem(a.name + "（自定义）", "bot.svg",
+                [this, host, a] { createCustomAgent(host, a); });
+    menu.addSeparator();
+    addItem("主机默认 shell", "terminal.svg",
+            [this, host] { createTerminal(host, ""); });
+    addItem("cmd", "terminal.svg",
+            [this, host] { createTerminal(host, "cmd"); });
+    for (const auto &t : loadCustomTerminals()) {
+        QString command = t.command + (t.args.isEmpty() ? "" : " " + t.args);
+        addItem(t.name + "（自定义）", "terminal.svg",
+                [this, host, command] { createTerminal(host, command); });
+    }
+    QSize hint = menu.sizeHint();
+    execMenu(menu, QPoint(qMax(0, rowGlobalTop.x() - hint.width()),
+                          rowGlobalTop.y()));
+}

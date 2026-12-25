@@ -59,9 +59,14 @@ int main() {
     // widget. About lacked it (boss report v0.23.14).
 #ifdef RQ_SOURCE_DIR
     {
-        std::ifstream in(std::string(RQ_SOURCE_DIR) + "/app/main.cpp");
-        std::ostringstream ss; ss << in.rdbuf();
-        const std::string code = ss.str();
+        // v0.23.31 split: guards read every MainWindow TU.
+        std::string code;
+        for (const char *f : {"/app/main.cpp", "/app/main_window.h", "/app/settings.cpp",
+        "/app/picker.cpp", "/app/palette.cpp", "/app/tabs.cpp"}) {
+            std::ifstream in(std::string(RQ_SOURCE_DIR) + f);
+            std::ostringstream ss; ss << in.rdbuf();
+            code += ss.str();
+        }
         CHECK(!code.empty());
         CHECK(code.find("termLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("agentsLayout->addStretch(1)") != std::string::npos);

@@ -64,18 +64,20 @@ int main(int argc, char **argv) {
     QApplication::setOrganizationName("syrr-test");
     QApplication::setApplicationName("RunnerQtTest");
 
-    const std::string code =
-        readFile(std::string(RQ_SOURCE_DIR) + "/app/main.cpp");
+    std::string code;
+    for (const char *f : {"/app/main.cpp", "/app/main_window.h", "/app/settings.cpp",
+        "/app/picker.cpp", "/app/palette.cpp", "/app/tabs.cpp"})
+        code += readFile(std::string(RQ_SOURCE_DIR) + f);
     CHECK(!code.empty());
 
     // Only execMenu may call menu.exec().
     size_t execCount = 0, pos = 0;
-    while ((pos = code.find("\n        menu.exec(", pos)) != std::string::npos) {
+    while ((pos = code.find("\n    menu.exec(", pos)) != std::string::npos) {
         ++execCount;
         ++pos;
     }
     CHECK(execCount == 1);
-    CHECK(code.find("void execMenu(QMenu &menu") != std::string::npos);
+    CHECK(code.find("void MainWindow::execMenu(QMenu &menu") != std::string::npos);
     CHECK(code.find("menuChosen_ = fn") != std::string::npos);
 
     // New-session popup: record-only actions + execMenu, and no

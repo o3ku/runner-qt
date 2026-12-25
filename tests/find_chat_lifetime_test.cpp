@@ -72,10 +72,14 @@ int main(int argc, char **argv) {
                         }) == nullptr);
 
     // Source guard: the dangling pattern must not return.
-    std::ifstream in(std::string(RQ_SOURCE_DIR) + "/app/main.cpp");
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string code = ss.str();
+    std::string code;
+    for (const char *f : {"/app/main.cpp", "/app/main_window.h", "/app/settings.cpp",
+        "/app/picker.cpp", "/app/palette.cpp", "/app/tabs.cpp"}) {
+        std::ifstream in(std::string(RQ_SOURCE_DIR) + f);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        code += ss.str();
+    }
     CHECK(!code.empty());
     CHECK(code.find("chatsByHost_.value(host))") ==
           std::string::npos);
