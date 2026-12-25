@@ -30,6 +30,7 @@
 #include <QObject>
 #include <QString>
 #include <QThread>
+#include <cstdio>
 #include <memory>
 #include <utility>
 #ifdef Q_OS_WIN
@@ -164,6 +165,7 @@ private:
                 if (*emitted) return;
                 *emitted = true;
                 QString line = QString::fromUtf8(*buffer).trimmed();
+                fprintf(stderr, "wake line=[%s]\n", qPrintable(line));
                 socket->write("ok\n");
                 socket->flush();
                 socket->disconnectFromServer();
