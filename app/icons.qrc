@@ -1,6 +1,7 @@
 <RCC>
   <qresource prefix="/icons">
     <file alias="app-icon.png">icons/app-icon.png</file>
+    <file alias="app-icon.ico">icons/app-icon.ico</file>
     <file alias="brand-mark.svg">icons/brand-mark.svg</file>
     <file alias="split-right.svg">icons/split-right.svg</file>
     <file alias="split-down.svg">icons/split-down.svg</file>

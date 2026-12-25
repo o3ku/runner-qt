@@ -5,7 +5,6 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QStandardPaths>
-#include <QUrl>
 
 namespace {
 QString g_lastError;
@@ -21,8 +20,7 @@ void setError(const char *stage, long hr) {
 QString win_toast::lastError() { return g_lastError; }
 
 QString win_toast::toastXml(const QString &title, const QString &body,
-                            const QString &launch, bool sound,
-                            const QString &logoUri) {
+                            const QString &launch, bool sound) {
     // XML 1.0 forbids most C0 controls outright -- one raw
     // U+001F (our host/session separator) in the launch
     // attribute made LoadXml reject every toast, test and
@@ -56,9 +54,6 @@ QString win_toast::toastXml(const QString &title, const QString &body,
     }
     QString xml = "<toast launch=\"" + encLaunch +
                   "\"><visual><binding template=\"ToastGeneric\">";
-    if (!logoUri.isEmpty())
-        xml += "<image placement=\"appLogoOverride\" "
-               "hint-crop=\"none\" src=\"" + esc(logoUri) + "\"/>";
     xml += "<text>" + esc(title) + "</text>"
            "<text>" + esc(body) + "</text>"
            "</binding></visual>";
@@ -223,6 +218,28 @@ QString shortcutPath() {
 // System.AppUserModel.ID (user-made, or property lost) made
 // ensureIdentity skip the rewrite while WinRT rejected the
 // notifier -- identity looked installed, toasts never showed.
+// Versioned icon file extracted from resources: the toast
+// header icon is cached per AUMID + icon path, and the exe
+// path never changes across rebrands, so pointing the
+// shortcut at a fresh-named .ico forces a re-read.
+QString brandIconPath() {
+    QString dir = QStandardPaths::writableLocation(
+        QStandardPaths::AppDataLocation);
+    if (dir.isEmpty()) return QString();
+    QString path = QDir(dir).filePath("runnerqt-amber-v2.ico");
+    QFile src(":/icons/app-icon.ico");
+    if (!src.open(QIODevice::ReadOnly)) return QString();
+    QByteArray bytes = src.readAll();
+    if (QFileInfo(path).size() != bytes.size()) {
+        QDir().mkpath(dir);
+        QFile dst(path);
+        if (!dst.open(QIODevice::WriteOnly) ||
+            dst.write(bytes) != bytes.size())
+            return QString();
+    }
+    return path;
+}
+
 bool shortcutIdentityOk(const QString &path, const QString &exe) {
     if (path.isEmpty() || !QFileInfo::exists(path)) return false;
     ComPtr link;
@@ -243,16 +260,20 @@ bool shortcutIdentityOk(const QString &path, const QString &exe) {
         QString::fromWCharArray(target).compare(
             QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0)
         return false;
-    // Icon location must point at this exe too: a shortcut
-    // left pointing at an old copy keeps serving its icon.
+    // Icon location must be the versioned brand .ico: a
+    // shortcut pointing at the exe keeps serving the cached
+    // pre-rebrand tile in the toast header.
+    const QString brandIcon = brandIconPath();
     WCHAR iconPath[MAX_PATH] = {};
     int iconIndex = -1;
-    if (FAILED(static_cast<IShellLinkW *>(link.get())
+    if (brandIcon.isEmpty() ||
+        FAILED(static_cast<IShellLinkW *>(link.get())
                    ->GetIconLocation(iconPath, MAX_PATH,
                                      &iconIndex)) ||
         iconIndex != 0 ||
         QString::fromWCharArray(iconPath).compare(
-            QDir::toNativeSeparators(exe), Qt::CaseInsensitive) != 0)
+            QDir::toNativeSeparators(brandIcon),
+            Qt::CaseInsensitive) != 0)
         return false;
     ComPtr store;
     if (FAILED(queryInterface(link.get(), IID_IPropertyStore,
@@ -312,8 +333,10 @@ bool win_toast::ensureIdentity(QString *pathOut) {
         QDir::toNativeSeparators(QFileInfo(exe).absolutePath())
             .toStdWString().c_str());
     sl->SetDescription(L"RunnerQt");
+    const QString brandIcon = brandIconPath();
     sl->SetIconLocation(
-        QDir::toNativeSeparators(exe).toStdWString().c_str(), 0);
+        QDir::toNativeSeparators(brandIcon.isEmpty() ? exe : brandIcon)
+            .toStdWString().c_str(), 0);
 
     ComPtr store;
     hr = queryInterface(link.get(), IID_IPropertyStore, store.put());
@@ -348,30 +371,6 @@ bool win_toast::ensureIdentity(QString *pathOut) {
     return true;
 }
 
-namespace {
-// Extract the amber brand logo next to our other state and
-// return its file URI for appLogoOverride. The versioned name
-// busts any toast-image cache keyed by path. Best effort:
-// empty URI falls back to the shortcut icon.
-QString toastLogoUri() {
-    QString dir = QStandardPaths::writableLocation(
-        QStandardPaths::AppDataLocation);
-    if (dir.isEmpty()) return QString();
-    QString path = QDir(dir).filePath("toast-logo-amber-v1.png");
-    QFile src(":/icons/app-icon.png");
-    if (!src.open(QIODevice::ReadOnly)) return QString();
-    QByteArray bytes = src.readAll();
-    if (QFileInfo(path).size() != bytes.size()) {
-        QDir().mkpath(dir);
-        QFile dst(path);
-        if (!dst.open(QIODevice::WriteOnly) ||
-            dst.write(bytes) != bytes.size())
-            return QString();
-    }
-    return QUrl::fromLocalFile(path).toString();
-}
-} // namespace
-
 bool win_toast::show(const QString &title, const QString &body,
                      const QString &launch, bool sound,
                      std::function<void()> onActivated) {
@@ -403,8 +402,7 @@ bool win_toast::show(const QString &title, const QString &body,
         if (FAILED(hr)) { setError("QI(IXmlDocumentIO)", hr); return finish(false); }
     }
     {
-        HString xml(toastXml(title, body, launch, sound,
-                             toastLogoUri()));
+        HString xml(toastXml(title, body, launch, sound));
         using Fn = HRESULT(WINAPI *)(void *, void *);
         HRESULT hr = xml.h ? reinterpret_cast<Fn>(vtable(xmlIO.get())[6])(
                                  xmlIO.get(), xml.h)

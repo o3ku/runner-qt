@@ -25,7 +25,7 @@
 
 namespace win_toast {
 
-inline const char *appUserModelId() { return "syrr.RunnerQt"; }
+inline const char *appUserModelId() { return "syrr.RunnerQt2"; }
 
 // Create/repair the Start Menu shortcut + set the process AUMID.
 // Idempotent; safe to call on every startup. Returns true when the
@@ -57,12 +57,12 @@ bool show(const QString &title, const QString &body, const QString &launch,
           bool sound, std::function<void()> onActivated);
 
 // XML for one toast (pure; unit-tested on every platform).
-// logoUri, when given, becomes an appLogoOverride image: the
-// toast then shows that file instead of the shortcut/exe icon,
-// whose cached copy can lag a rebrand by months (boss device:
-// green tile long after the amber icon shipped, v0.23.25).
+// No appLogoOverride image (boss 2026-12-25: large icon in the
+// message area unwanted); the small header icon comes from the
+// shortcut identity -- fresh AUMID + versioned .ico file below
+// bust the notification platform's per-AUMID icon cache that
+// kept serving the pre-rebrand green tile.
 QString toastXml(const QString &title, const QString &body,
-                 const QString &launch, bool sound,
-                 const QString &logoUri = QString());
+                 const QString &launch, bool sound);
 
 } // namespace win_toast
