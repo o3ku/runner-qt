@@ -30,6 +30,7 @@
 #include <QObject>
 #include <QString>
 #include <QThread>
+#include <memory>
 #include <utility>
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
@@ -153,18 +154,16 @@ signals:
 private:
     void onConnection() {
         while (QLocalSocket *socket = server_->nextPendingConnection()) {
-            // The payload is fixed ("wake\n"); drain whatever
-            // arrived so the client never blocks, then wake.
-            // A connection with no data yet still counts: the
-            // only client is our own second launch.
-            auto *buffer = new QByteArray(socket->readAll());
-            auto *emitted = new bool(false);
+            // One line: "wake [payload]\n". Emit once, ack,
+            // and close; a connection with no data still counts
+            // as a plain wake on disconnect.
+            auto buffer =
+                std::make_shared<QByteArray>(socket->readAll());
+            auto emitted = std::make_shared<bool>(false);
             auto finish = [this, socket, buffer, emitted] {
                 if (*emitted) return;
                 *emitted = true;
                 QString line = QString::fromUtf8(*buffer).trimmed();
-                delete buffer;
-                delete emitted;
                 socket->write("ok\n");
                 socket->flush();
                 socket->disconnectFromServer();
@@ -176,7 +175,7 @@ private:
             // Emit as soon as the line lands: on Windows the
             // disconnect can race ahead of readyRead delivery
             // and the payload was lost (CI v0.23.30).
-            if (buffer->contains('\n')) { finish(); return; }
+            if (buffer->contains('\n')) { finish(); continue; }
             connect(socket, &QLocalSocket::readyRead, socket,
                     [socket, buffer, finish] {
                         buffer->append(socket->readAll());
