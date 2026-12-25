@@ -608,8 +608,9 @@ public:
             // Status by icon colour alone (boss: no backing chip
             // or border). The icon is rendered 18px with a thicker
             // stroke at build time so the colour reads; it stays
-            // full strength on already-open rows (only the title
-            // greys) so status remains scannable.
+            // full strength on already-open rows; the title keeps
+            // normal fg emphasis too (boss 2026-12-25: grey title
+            // read as disabled) -- 已打开 hint carries the state.
             bool member = !idx.data(kPickerMissionRole)
                                .toString()
                                .isEmpty();
@@ -636,8 +637,7 @@ public:
             p->setFont(opt.font);
             bool archived =
                 hint == QStringLiteral("已归档");
-            p->setPen(open || archived ? uitheme::muted()
-                                       : uitheme::fg());
+            p->setPen(archived ? uitheme::muted() : uitheme::fg());
             p->drawText(QRect(x, r.top(), w, r.height()),
                         Qt::AlignVCenter | Qt::AlignLeft,
                         p->fontMetrics().elidedText(
