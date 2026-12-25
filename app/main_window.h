@@ -89,11 +89,6 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <utility>
 
 #include "FramelessWin.h"
-#ifdef Q_OS_WIN
-// Undocumented but stable user32 export (the Alt-Tab activation
-// path); used only as a last resort in tryBringToFrontWin.
-extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
-#endif
 #include "runner_qt_core.h"
 #include "agent_discovery.h"
 #include "notify_logic.h"

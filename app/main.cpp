@@ -2,6 +2,12 @@
 // Settings/picker/palette/tabs definitions live in their own
 // translation units (v0.23.31 split; zero behaviour change).
 #include "main_window.h"
+#ifdef Q_OS_WIN
+// Undocumented but stable user32 export (the Alt-Tab activation
+// path); used only as a last resort in tryBringToFrontWin.
+// Declared here, not in main_window.h, to avoid C4273 in every TU.
+extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
+#endif
 
 void MainWindow::wakeExisting() {
     if (enrollDialog_) {
