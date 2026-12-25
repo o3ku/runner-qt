@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
 
     // New-session popup: record-only actions + execMenu, and no
     // singleShot-deferred create inside the action handler.
-    const auto fn = code.find("void showNewPopup");
+    const auto fn = code.find("void MainWindow::showNewPopup");
     CHECK(fn != std::string::npos);
     const std::string popup = code.substr(fn, 3000);
     CHECK(popup.find("QMenu menu(this);") != std::string::npos);
@@ -92,8 +92,8 @@ int main(int argc, char **argv) {
           std::string::npos);
 
     // Every other menu is deferred too.
-    const auto sa = code.find("void addSessionActions");
-    const auto sc = code.find("void showSessionContextMenu");
+    const auto sa = code.find("void MainWindow::addSessionActions");
+    const auto sc = code.find("void MainWindow::showSessionContextMenu");
     CHECK(sa != std::string::npos && sc != std::string::npos);
     const std::string sessionActions = code.substr(sa, sc - sa);
     CHECK(sessionActions.find("menu.addAction(\"") ==
