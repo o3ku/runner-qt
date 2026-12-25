@@ -26,7 +26,10 @@ inline QColor titleLine() { return dark() ? QColor(0x55, 0x58, 0x61) : QColor(0x
 inline QColor activeTabBg() { return dark() ? QColor(0x4b, 0x4f, 0x59) : QColor(0xff, 0xfa, 0xf2); }
 inline QColor tabHoverBg() { return dark() ? QColor(0x45, 0x49, 0x54) : QColor(0xef, 0xe0, 0xcb); }
 inline QColor sep() { return dark() ? QColor(0x55, 0x58, 0x61) : QColor(0xb9, 0xbc, 0xc6); }
-inline QColor accent() { return dark() ? QColor(0x98, 0xc3, 0x79) : QColor(0x00, 0xa6, 0x6a); }
+// Status green ONLY (working / direct route / detected /
+// open hint). Brand/action surfaces use amber() below --
+// the old accent() name let brand chrome drift green.
+inline QColor statusGreen() { return dark() ? QColor(0x98, 0xc3, 0x79) : QColor(0x00, 0xa6, 0x6a); }
 inline QColor amber() { return QColor(0xd9, 0x77, 0x06); }
 inline QColor needsYou() { return dark() ? QColor(0xe5, 0xc0, 0x7b) : QColor(0xe0, 0x7b, 0x00); }
 // Node-name host colours (design A): muted hues readable on

@@ -532,7 +532,7 @@ public:
                         8;
                 p->setFont(smallFont);
                 p->setPen(route == QStringLiteral("直连")
-                              ? uitheme::accent()
+                              ? uitheme::statusGreen()
                               : uitheme::muted());
                 p->drawText(QRect(x, r.top(), 64, r.height()),
                             Qt::AlignVCenter | Qt::AlignLeft,
@@ -542,7 +542,7 @@ public:
                 QRect plus = plusRect(r);
                 bool hover = (opt.state & QStyle::State_MouseOver) &&
                              plus.contains(hoverPos_);
-                if (hover) p->fillRect(plus, uitheme::accent());
+                if (hover) p->fillRect(plus, uitheme::amber());
                 p->setPen(hover ? Qt::white : uitheme::fg2());
                 QFont pf = opt.font;
                 pf.setPointSize(15);
@@ -659,7 +659,7 @@ public:
             if (!hint.isEmpty()) {
                 p->setFont(smallFont);
                 p->setPen(archived ? uitheme::muted()
-                                   : uitheme::accent());
+                                   : uitheme::statusGreen());
                 p->drawText(QRect(r.right() - hintW, r.top(),
                                   hintW - 12, r.height()),
                             Qt::AlignVCenter | Qt::AlignRight, hint);
@@ -3440,7 +3440,7 @@ private:
                     auto *state = new QTableWidgetItem(
                         d.found() ? "已检测到" : "未找到");
                     state->setForeground(d.found()
-                                             ? uitheme::accent()
+                                             ? uitheme::statusGreen()
                                              : uitheme::muted());
                     detected->setItem(r, 1, state);
                     auto *path = new QTableWidgetItem(d.path);
@@ -4790,7 +4790,7 @@ private:
             // -- the v0.23.6 crash that survived the parent fix.
             addDeferredAction(
                 menu,
-                QIcon(tintedPixmap(icon, uitheme::accent())),
+                QIcon(tintedPixmap(icon, uitheme::amber())),
                 text, [this, host, text, fn] {
                     create_log::write(QStringLiteral(
                         "new popup chosen host=%1 item=%2")
@@ -5554,7 +5554,7 @@ private:
             item.hint = currentHost_ == id ? "当前" : "";
             item.icon = QIcon(tintedPixmap(
                 (self || id == "local") ? "laptop.svg" : "server.svg",
-                (self || id == "local") ? uitheme::accent()
+                (self || id == "local") ? uitheme::hostColor(0)
                      : online ? uitheme::fg()
                               : uitheme::faint()));
             item.search = item.title + " " + item.subtitle +
@@ -5811,9 +5811,9 @@ private:
             item.run = std::move(run);
             items.append(item);
         };
-        QIcon greenBot(tintedPixmap("bot.svg", uitheme::accent()));
-        QIcon greenTerm(
-            tintedPixmap("terminal.svg", uitheme::accent()));
+        QIcon amberBot(tintedPixmap("bot.svg", uitheme::amber()));
+        QIcon amberTerm(
+            tintedPixmap("terminal.svg", uitheme::amber()));
         add("切换节点…", "操作 · 选择要聚焦的节点", "Ctrl+Shift+H",
             runnerIcon("server.svg"), "switch host node 切换节点",
             [this] { showOverlay("host"); });
@@ -5826,7 +5826,7 @@ private:
             auto addAgent = [&](const QString &label,
                                 std::function<void()> run) {
                 add(QString("在 %1 新建 %2 Agent").arg(hostName, label),
-                    "操作 · 新建 Agent", "", greenBot,
+                    "操作 · 新建 Agent", "", amberBot,
                     "new agent create 新建 " + hostName, std::move(run));
             };
             for (const auto &d : agentsForHost(hostId))
@@ -5841,7 +5841,7 @@ private:
             auto addTerminal = [&](const QString &label,
                                    const QString &command) {
                 add(QString("在 %1 新建 %2 终端").arg(hostName, label),
-                    "操作 · 新建终端", "", greenTerm,
+                    "操作 · 新建终端", "", amberTerm,
                     "new terminal shell create 新建 " + hostName,
                     [this, hostId, command] {
                         createTerminal(hostId, command);

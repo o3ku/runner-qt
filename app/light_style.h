@@ -1,6 +1,7 @@
 #pragma once
 // RUNNER_LIGHT: bg #f2f3f5 panel #f8f8fa line #d9dbe1 fg
-// #1c1d22 fg2 #5f616b accent #00a66a. Square corners.
+// #1c1d22 fg2 #5f616b; brand amber #d97706, status green
+// #00a66a (working/direct/detected only). Square corners.
 // Brand amber (boss orange theme, v0.23.11): titlebar warm tint
 // #f3e7d7, its bottom line #e3c9a8, main window 1px frame
 // #d97706 (the logo amber), active tab amber underline.
@@ -103,14 +104,14 @@ QDialog { background: #f8f8fa; }
 QLabel { background: transparent; }
 #newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
-#updateBanner { background: #e6f4ea; border-bottom: 1px solid #b7dfc2; }
-#updateBanner QLabel { background: transparent; color: #14532d; }
-#updateBanner QPushButton { background: #ffffff; border: 1px solid #9fd3ae;
-                            border-radius: 0; padding: 3px 10px; color: #14532d; }
-#updateBanner QPushButton:hover { background: #eef7f0; }
+#updateBanner { background: #fdf3e3; border-bottom: 1px solid #f0d9ae; }
+#updateBanner QLabel { background: transparent; color: #7c4a03; }
+#updateBanner QPushButton { background: #ffffff; border: 1px solid #e8c88a;
+                            border-radius: 0; padding: 3px 10px; color: #7c4a03; }
+#updateBanner QPushButton:hover { background: #fdf6e9; }
 QProgressBar { background: #ffffff; border: 1px solid #d9dbe1; border-radius: 0;
                text-align: center; color: #1c1d22; }
-QProgressBar::chunk { background: #00a66a; }
+QProgressBar::chunk { background: #d97706; }
 #paletteOverlay { background: #ffffff; border: 1px solid #cdd0d7; }
 #paletteEdit { background: #ffffff; border: none; border-bottom: 1px solid #d9dbe1;
                border-radius: 0; padding: 9px 12px; color: #1c1d22; }
@@ -233,14 +234,14 @@ QDialog { background: #3a3d45; }
 QLabel { background: transparent; }
 #newPopup { background: #3a3d45; border: 1px solid #555861; }
 #toast { background: #dcdfe4; color: #282c34; padding: 6px 14px; }
-#updateBanner { background: #22392b; border-bottom: 1px solid #2f5240; }
-#updateBanner QLabel { background: transparent; color: #a7d7b5; }
-#updateBanner QPushButton { background: #3a3d45; border: 1px solid #2f5240;
-                            border-radius: 0; padding: 3px 10px; color: #a7d7b5; }
-#updateBanner QPushButton:hover { background: #2a4636; }
+#updateBanner { background: #453a26; border-bottom: 1px solid #6b5836; }
+#updateBanner QLabel { background: transparent; color: #f3d9a8; }
+#updateBanner QPushButton { background: #3a3d45; border: 1px solid #6b5836;
+                            border-radius: 0; padding: 3px 10px; color: #f3d9a8; }
+#updateBanner QPushButton:hover { background: #54462e; }
 QProgressBar { background: #3a3d45; border: 1px solid #555861; border-radius: 0;
                text-align: center; color: #dcdfe4; }
-QProgressBar::chunk { background: #98c379; }
+QProgressBar::chunk { background: #f59e0b; }
 #paletteOverlay { background: #3a3d45; border: 1px solid #555861; }
 #paletteEdit { background: #3a3d45; border: none; border-bottom: 1px solid #555861;
                border-radius: 0; padding: 9px 12px; color: #dcdfe4; }
