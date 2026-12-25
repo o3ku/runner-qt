@@ -445,7 +445,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                     showToast("已派生新会话，正在打开…");
                 if (const ChatInfo *chat = findChat(host, session)) {
                     ChatInfo copy = *chat;
-                    openChat(copy);
+                    if (pendingSplit_ &&
+                        QDateTime::currentMSecsSinceEpoch() <
+                            pendingSplitExpiry_) {
+                        pendingSplit_ = false;
+                        openInSplit(copy, pendingSplitOrientation_);
+                    } else {
+                        pendingSplit_ = false;
+                        openChat(copy);
+                    }
                 } else {
                     pendingOpenHost_ = host;
                     pendingOpenSession_ = session;
@@ -1834,7 +1842,15 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
             if (chat.session == pendingOpenSession_) {
                 pendingOpenHost_.clear();
                 pendingOpenSession_.clear();
-                openChat(chat);
+                if (pendingSplit_ &&
+                    QDateTime::currentMSecsSinceEpoch() <
+                        pendingSplitExpiry_) {
+                    pendingSplit_ = false;
+                    openInSplit(chat, pendingSplitOrientation_);
+                } else {
+                    pendingSplit_ = false;
+                    openChat(chat);
+                }
                 break;
             }
         }
@@ -2884,49 +2900,10 @@ void MainWindow::splitCurrentWithChooser(Qt::Orientation orientation) {
         showToast("先打开一个会话，再分屏");
         return;
     }
-    QMenu menu(this);
-    bool any = false;
-    for (auto it = chatsByHost_.begin(); it != chatsByHost_.end(); ++it) {
-        QVector<ChatInfo> chats = it.value();
-        std::stable_partition(chats.begin(), chats.end(),
-                              [](const ChatInfo &c) { return !c.isShell(); });
-        bool headerAdded = false;
-        for (const auto &chat : chats) {
-            SessionPane *existing = paneFor(chat.host, chat.session);
-            if (existing &&
-                tabIndexOfPane(existing) == tabs_->currentIndex())
-                continue;
-            if (!headerAdded) {
-                QAction *header = menu.addAction(
-                    hostNames_.value(chat.host));
-                header->setEnabled(false);
-                headerAdded = true;
-            }
-            QString label =
-                displayTitle(chat.host, chat.session, chat.title) +
-                (chat.isMissionMember()
-                     ? "（Mission：" + chat.missionTitle + "）"
-                     : "") +
-                (existing ? "（移入分屏）" : "") +
-                (chat.status == "stopped" ? "（已停止）" : "");
-            addDeferredAction(
-                menu,
-                QIcon(tintedPixmap(chat.isShell() ? "terminal.svg"
-                                                  : "bot.svg",
-                                   statusColor(chat.status, chat.unread,
-                                               flashOn_))),
-                label, [this, chat, orientation] {
-                    openInSplit(chat, orientation);
-                });
-            any = true;
-        }
-    }
-    if (!any) {
-        QAction *none = menu.addAction("无其他会话（先在 + 选择器新建）");
-        none->setEnabled(false);
-    }
-    QPoint pos = mapToGlobal(QPoint(qMax(0, width() - 260), 38));
-    execMenu(menu, pos);
+    // Same picker as titlebar + (boss 2026-12-25): existing
+    // chats move into the split, node-row + creates a new
+    // chat/terminal and splits it in.
+    showPicker(true, orientation);
 }
 
 void MainWindow::syncPanesWithOverview(

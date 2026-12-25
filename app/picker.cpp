@@ -1,11 +1,14 @@
 // MainWindow picker surface (split from main.cpp v0.23.31).
 #include "main_window.h"
 
-void MainWindow::showPicker() {
+void MainWindow::showPicker(bool split, Qt::Orientation orientation) {
     if (picker_) {
+        bool wasSplit = pickerSplit_;
         closePicker(true);
-        return;
+        if (wasSplit == split) return; // toggle same mode
     }
+    pickerSplit_ = split;
+    pickerSplitOrientation_ = orientation;
     if (overlay_) closeOverlay(false);
     // Child overlay, not Qt::Popup: a popup top-level kept
     // the Windows IME context on the main window, so
@@ -23,7 +26,7 @@ void MainWindow::showPicker() {
     pickerEdit_->setObjectName("pickerEdit");
     pickerEdit_->setAttribute(Qt::WA_InputMethodEnabled,
                               true);
-    pickerEdit_->setPlaceholderText("搜索会话…");
+    pickerEdit_->setPlaceholderText(split ? "搜索会话（分屏）…" : "搜索会话…");
     pickerEdit_->setClearButtonEnabled(true);
     layout->addWidget(pickerEdit_);
     pickerModel_ = new QStandardItemModel(frame);
@@ -44,7 +47,8 @@ void MainWindow::showPicker() {
     pickerFooter_ = new QLabel(frame);
     pickerFooter_->setObjectName("pickerFooter");
     pickerFooter_->setText(
-        "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
+        split ? "↑↓ 选择 · Enter 移入分屏 · 节点行 + 新建并分屏 · Esc 关闭"
+              : "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
     layout->addWidget(pickerFooter_);
     connect(pickerEdit_, &QLineEdit::textChanged, this,
             [this] { refreshPicker(); });
@@ -132,6 +136,7 @@ void MainWindow::showPicker() {
 }
 
 void MainWindow::closePicker(bool restoreFocus) {
+    pickerSplit_ = false;
     if (!picker_) return;
     if (!overlay_) setTerminalImeSuspended(false);
     QFrame *frame = picker_;
@@ -442,10 +447,20 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
         }
         if (!chat) return;
         ChatInfo copy = *chat;
-        QTimer::singleShot(0, this, [this, copy, archived] {
+        bool split = pickerSplit_;
+        Qt::Orientation orient = pickerSplitOrientation_;
+        QTimer::singleShot(0, this, [this, copy, archived, split, orient] {
             closePicker(false);
-            if (archived)
+            if (archived) {
+                if (split) {
+                    pendingSplit_ = true;
+                    pendingSplitOrientation_ = orient;
+                    pendingSplitExpiry_ =
+                        QDateTime::currentMSecsSinceEpoch() + 30000;
+                }
                 restoreArchived(copy);
+            } else if (split)
+                openInSplit(copy, orient);
             else
                 openChat(copy);
         });
@@ -458,9 +473,14 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
             return;
         }
         ChatInfo copy = *chat;
-        QTimer::singleShot(0, this, [this, copy] {
+        bool split = pickerSplit_;
+        Qt::Orientation orient = pickerSplitOrientation_;
+        QTimer::singleShot(0, this, [this, copy, split, orient] {
             closePicker(false);
-            openChat(copy);
+            if (split)
+                openInSplit(copy, orient);
+            else
+                openChat(copy);
         });
     } else if (kind == "node") {
         if (plusClicked && idx.data(kPickerPlusRole).toBool()) {
@@ -505,6 +525,12 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
                 create_log::write(QStringLiteral(
                     "new popup chosen host=%1 item=%2")
                                       .arg(host, text));
+                if (pickerSplit_) {
+                    pendingSplit_ = true;
+                    pendingSplitOrientation_ = pickerSplitOrientation_;
+                    pendingSplitExpiry_ =
+                        QDateTime::currentMSecsSinceEpoch() + 30000;
+                }
                 closePicker(false);
                 fn();
             });

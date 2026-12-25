@@ -970,6 +970,17 @@ private:
     QStandardItemModel *pickerModel_ = nullptr;
     QLabel *pickerFooter_ = nullptr;
     bool pickerComposing_ = false;
+    // Split mode: same picker, activation opens into a split
+    // of the active tab; node + creates then splits (boss
+    // 2026-12-25: split menu consistent with + picker).
+    bool pickerSplit_ = false;
+    Qt::Orientation pickerSplitOrientation_ = Qt::Horizontal;
+    // Creation requested from split picker: next startChat/
+    // startShell result (or its pendingOpen overview) opens
+    // into this split instead of a new tab.
+    bool pendingSplit_ = false;
+    Qt::Orientation pendingSplitOrientation_ = Qt::Horizontal;
+    qint64 pendingSplitExpiry_ = 0;
 
     // ---- Windows notifications (WinRT toast, no tray icon) ----
     // Fed only by overview/status events already received; zero
@@ -1247,7 +1258,8 @@ private:
     // offline, sessions status-sorted, already-open marked.
     // Node-row + opens the new-session menu. Model/view list;
     // keyboard: arrows/Ctrl+N/P, Enter, Esc.
-    void showPicker();
+    void showPicker(bool split = false,
+                    Qt::Orientation orientation = Qt::Horizontal);
     void closePicker(bool restoreFocus);
     int pickerHeight();
     void refreshPicker();
