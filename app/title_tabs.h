@@ -164,9 +164,13 @@ protected:
         if (dragging_ && dragTarget_ >= 0) {
             int ix = tabLeft(dragTarget_) - offset_;
             if (dragTarget_ > dragFrom_) ix += widths_[dragTarget_] - 2;
+            // Brand amber, matching active-tab underline /
+            // window frame / pin (boss: drag line still green
+            // after the orange theme -- it was the one chrome
+            // indicator left on the green accent).
             p.fillRect(QRect(ix, kTitleBarHighlightInset, 2,
                          height() - 2 * kTitleBarHighlightInset),
-                   uitheme::accent());
+                   uitheme::amber());
         }
         // Thin overlay scrollbar when tabs overflow (sits above
         // the bottom separator line).

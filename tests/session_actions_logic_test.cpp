@@ -93,11 +93,13 @@ int main() {
     dark2.ansi[0] = {1, 2, 3};
     CHECK(dark != dark2);
 
-    // One Half Dark (boss WT overrides #40434B / #C678DD).
+    // One Half Dark (boss WT background #40434B; cursor is
+    // brand amber #f59e0b, overriding WT #C678DD).
     Palette ohd = oneHalfDarkPalette();
     CHECK(ohd.valid && ohd.isDark());
     CHECK(ohd.background == (Rgb{0x40, 0x43, 0x4b}));
-    CHECK(ohd.cursor == (Rgb{0xc6, 0x78, 0xdd}));
+    CHECK(ohd.cursor == (Rgb{0xf5, 0x9e, 0x0b}));
+    CHECK(ohd.ansi[5] == (Rgb{0xc6, 0x78, 0xdd})); // magenta kept
     CHECK(ohd.ansi[2] == (Rgb{0x98, 0xc3, 0x79}));
     // Bright black lifted for #40434B: PSReadLine parameter /
     // prediction colour must clear ~2.6:1 (boss: typed
@@ -118,6 +120,8 @@ int main() {
     Palette lp = lightPalette();
     CHECK(lp.valid && !lp.isDark());
     CHECK(lp.background == (Rgb{0xf5, 0xf1, 0xeb}));
+    CHECK(lp.cursor == (Rgb{0xd9, 0x77, 0x06})); // brand amber
+    CHECK(brandCursor(false) != brandCursor(true));
 
     if (failures) {
         std::printf("%d failures\n", failures);

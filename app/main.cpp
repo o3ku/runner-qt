@@ -340,12 +340,12 @@ struct SessionPane : QWidget {
             QStringLiteral("<span style=\"color:%1\">●</span> %2")
                 .arg(color.name(), title.toHtmlEscaped()));
     }
-    // Focus indication in split view: accent top border + darker
+    // Focus indication in split view: brand-amber top border + darker
     // header on the focused pane. Single-pane tabs show neither.
     void setVisualState(bool split, bool focused) {
         header->setVisible(split);
         setStyleSheet(split && focused
-                          ? "#sessionPane { border-top: 2px solid #00a66a; }"
+                          ? "#sessionPane { border-top: 2px solid #d97706; }"
                           : "#sessionPane { border-top: 2px solid transparent; }");
         header->setStyleSheet(
             focused ? (uitheme::dark()

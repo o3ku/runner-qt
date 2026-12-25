@@ -1855,9 +1855,13 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     // program won; same ruling as blink before it).
     const bool effectiveBlink = settings_.cursorBlink;
     const int userStyle = settings_.cursorStyle; // 0/1/2
+    // Default cursor = brand amber (light/dark variant by
+    // palette luminance), whatever palette the host sent; a
+    // program-set OSC 12 colour still wins.
     QColor cursorColor = colors.cursor_has_value
                              ? toQColor(colors.cursor)
-                             : toQColor(pal.cursor);
+                             : toQColor(session_actions_logic::
+                                            brandCursor(pal.isDark()));
     auto drawPlainGlyph = [&](int cx, int cy, QRect cellRect,
                               QColor pen) {
         QVector<int> colOfChar;
@@ -1887,23 +1891,29 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                              cursorColor);
     };
     // Fake cursor (agent TUI inverse cell, hardware hidden):
-    // pi draws a block regardless of settings, so for bar /
+    // pi draws a block in its own colours regardless of
+    // settings, so repaint it under user control: bar /
     // underline erase the inverse cell back to bg + plain
-    // glyph and draw the user's style instead; for block keep
-    // it, erasing only in the blink-off phase.
+    // glyph and draw the user's style; block repaints the
+    // cell in the default brand cursor colour; blink-off
+    // erases to bg + plain glyph either way.
     if (!cursor.visible && fakeCursor_ &&
         (hasFocus() || isActiveWindow()) &&
         cursor.viewport_has_value &&
         fakeCursorX_ == int(cursor.viewport_x) &&
-        fakeCursorY_ == int(cursor.viewport_y) &&
-        (userStyle != 0 || (effectiveBlink && !blinkPhase_))) {
+        fakeCursorY_ == int(cursor.viewport_y)) {
         QRect cellRect = cellRectPx(fakeCursorX_, fakeCursorY_,
                                     fakeCursorCols_);
-        painter.fillRect(cellRect, bg);
-        drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect, fg);
-        if (userStyle != 0 &&
-            !(effectiveBlink && !blinkPhase_))
-            drawStyleCursor(cellRect);
+        const bool blinkOff = effectiveBlink && !blinkPhase_;
+        if (blinkOff || userStyle != 0) {
+            painter.fillRect(cellRect, bg);
+            drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect, fg);
+            if (!blinkOff) drawStyleCursor(cellRect);
+        } else {
+            painter.fillRect(cellRect, cursorColor);
+            drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect,
+                           toQColor(pal.cursorAccent));
+        }
     }
     if (cursor.visible && cursor.viewport_has_value &&
         (hasFocus() || isActiveWindow()) &&

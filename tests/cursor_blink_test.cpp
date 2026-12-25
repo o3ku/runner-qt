@@ -56,6 +56,8 @@ int main(int argc, char **argv) {
     pump(600); // > 530ms blink interval: phase flips
     QColor offPhase = cursorCell();
     CHECK(onPhase != offPhase);
+    // Default cursor colour is brand amber (light #d97706).
+    CHECK(onPhase == QColor(0xd9, 0x77, 0x06));
 
     // Blink ON but keyboard focus elsewhere in the window (real
     // app: titlebar/MainWindow holds it): must still blink.
@@ -79,6 +81,7 @@ int main(int argc, char **argv) {
     QColor b = cursorCell();
     CHECK(a == b);
     CHECK(a == onPhase); // cursor drawn in both steady frames
+    CHECK(a == QColor(0xd9, 0x77, 0x06));
 
     // Agent TUI (pi): hardware cursor hidden, fake cursor =
     // inverse space at the parked position. Blink ON must
@@ -299,6 +302,8 @@ int main(int argc, char **argv) {
         CHECK(centre == bgc); // inverse block erased
         QColor bar = img.pixelColor(2 * cw, 4);
         CHECK(bar != bgc); // bar drawn at cell left edge
+        // Dark palette still active here: brand dark variant.
+        CHECK(bar == QColor(0xf5, 0x9e, 0x0b));
         // Underline style on fake cursor: centre bg, bottom ink.
         st.cursorStyle = 1;
         term.applySettings(st);
@@ -312,6 +317,12 @@ int main(int argc, char **argv) {
         CHECK(bottomInk);
         st.cursorStyle = 0;
         term.applySettings(st);
+        pump(50);
+        img = term.grab().toImage();
+        // Fake block repainted brand amber (dark variant),
+        // not pi's inverse colours / WT #C678DD.
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) ==
+              QColor(0xf5, 0x9e, 0x0b));
     }
 
     // CJK/Latin mixed segmentation: tail after a fake cursor

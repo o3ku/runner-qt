@@ -118,6 +118,16 @@ struct Palette {
     }
 };
 
+// Brand cursor colours (boss: cursor default = brand colour,
+// light/dark variants). Logo gradient ends: light #d97706 on
+// the pale Dawn background, dark #f59e0b (brightest logo stop)
+// on One Half Dark #40434B. This overrides the dark palette's
+// former cursor #C678DD from boss's Windows Terminal config;
+// ANSI magenta stays #C678DD, only the cursor changes.
+inline Rgb brandCursor(bool dark) {
+    return dark ? Rgb{0xf5, 0x9e, 0x0b} : Rgb{0xd9, 0x77, 0x06};
+}
+
 // Rosé Pine Dawn (upstream Runner Light terminal palette):
 // written to the local daemon when the theme flips to light
 // (boss ruling: theme switch syncs daemon palette), and the
@@ -127,7 +137,7 @@ inline Palette lightPalette() {
     p.valid = true;
     p.background = {0xf5, 0xf1, 0xeb};
     p.foreground = {0x57, 0x52, 0x79};
-    p.cursor = {0x57, 0x52, 0x79};
+    p.cursor = brandCursor(false);
     p.cursorAccent = {0xf5, 0xf1, 0xeb};
     p.selection = {0xdf, 0xda, 0xd9};
     p.ansi = {Rgb{0xf2,0xe9,0xe1}, Rgb{0xb4,0x63,0x7a},
@@ -141,8 +151,9 @@ inline Palette lightPalette() {
     return p;
 }
 
-// One Half Dark with boss's Windows Terminal overrides:
-// background/tabColor #40434B, cursor #C678DD (v0.23.14).
+// One Half Dark with boss's Windows Terminal background/
+// tabColor #40434B (v0.23.14); cursor is brand amber
+// #f59e0b, overriding WT's #C678DD (boss ruling).
 // Black/bright-black lifted from stock One Half (#282c34 /
 // #5a6374): on boss's lighter #40434B they sank below readable
 // contrast -- PSReadLine paints parameters/prediction in
@@ -152,7 +163,7 @@ inline Palette oneHalfDarkPalette() {
     p.valid = true;
     p.background = {0x40, 0x43, 0x4b};
     p.foreground = {0xdc, 0xdf, 0xe4};
-    p.cursor = {0xc6, 0x78, 0xdd};
+    p.cursor = brandCursor(true);
     p.cursorAccent = {0x40, 0x43, 0x4b};
     p.selection = {0x47, 0x4e, 0x5d};
     p.ansi = {Rgb{0x3a,0x3f,0x4b}, Rgb{0xe0,0x6c,0x75},

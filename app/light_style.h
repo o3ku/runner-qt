@@ -4,7 +4,8 @@
 // Brand amber (boss orange theme, v0.23.11): titlebar warm tint
 // #f3e7d7, its bottom line #e3c9a8, main window 1px frame
 // #d97706 (the logo amber), active tab amber underline.
-// Interface accent/status colours stay as before.
+// Interface status colours stay green; chrome indicator
+// lines (drag insertion, active/focus underline) are brand amber.
 // Extracted from main.cpp so tests can verify control geometry.
 static const char *kLightStyle = R"(
 QMainWindow, QWidget { background: #f2f3f5; color: #1c1d22; }
@@ -36,7 +37,7 @@ QTabWidget::pane { border: none; border-top: 1px solid #d9dbe1; background: #f8f
 QTabBar::tab { background: #eceef2; color: #5f616b; border: none; border-radius: 0;
                padding: 6px 14px; }
 QTabBar::tab:selected { background: #f8f8fa; color: #1c1d22; font-weight: 600;
-               border-bottom: 2px solid #00a66a; }
+               border-bottom: 2px solid #d97706; }
 #sessionTabs::pane { border: none; background: #faf4ed; }
 /* TitleTabBar paints itself (incl. background); no QSS needed. */
 #pickerPopup { background: #ffffff; border: 1px solid #cdd0d7; }
@@ -166,7 +167,7 @@ QTabWidget::pane { border: none; border-top: 1px solid #555861; background: #3a3
 QTabBar::tab { background: #40434b; color: #a7adb8; border: none; border-radius: 0;
                padding: 6px 14px; }
 QTabBar::tab:selected { background: #3a3d45; color: #dcdfe4; font-weight: 600;
-               border-bottom: 2px solid #98c379; }
+               border-bottom: 2px solid #f59e0b; }
 #sessionTabs::pane { border: none; background: #40434b; }
 /* TitleTabBar paints itself (incl. background); no QSS needed. */
 #pickerPopup { background: #3a3d45; border: 1px solid #555861; }
