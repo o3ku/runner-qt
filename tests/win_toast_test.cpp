@@ -32,6 +32,8 @@ int main(int argc, char **argv) {
     CHECK(quiet.contains("<audio silent=\"true\"/>"));
     CHECK(QString::fromLatin1(win_toast::appUserModelId()) == "syrr.RunnerQt2");
     CHECK(!xml.contains("appLogoOverride"));
+    // #2: add_Activated is vtable slot 11, not 6 (get_Content).
+    CHECK(win_toast::kSlotAddActivated == 11);
 #ifndef Q_OS_WIN
     CHECK(!win_toast::ensureIdentity());
     CHECK(!win_toast::show("t", "b", "", true, nullptr));

@@ -43,6 +43,7 @@ inline int resolvePage(int requested) {
 inline std::vector<std::pair<std::string, std::string>>
 fullShortcuts() {
     return {
+        {"Alt+T（可自定义）", "新建 cmd 终端标签（设置 → 快捷键可改/禁用；另可绑定新建 shell / pi）"},
         {"Ctrl+Shift+P", "命令面板（菜单：切换会话 / Computers / Chats / 设置 / 新建）"},
         {"Ctrl+Shift+K", "切换会话（全部电脑）"},
         {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},

@@ -967,6 +967,92 @@ void MainWindow::openSettings(int page) {
     scFont.setBold(true);
     scTitle->setFont(scFont);
     scLayout->addWidget(scTitle);
+    // Customizable bindings (boss 2026-12-25): click a field
+    // and press the combination; empty = unbound. Conflicts
+    // with built-ins or each other are rejected with the
+    // reason shown, and the previous binding is restored.
+    auto *customTitle = new QLabel("自定义快捷键", shortcutsPage);
+    QFont customFont = customTitle->font();
+    customFont.setBold(true);
+    customTitle->setFont(customFont);
+    customTitle->setContentsMargins(0, 10, 0, 2);
+    scLayout->addWidget(customTitle);
+    auto *customNote = new QLabel(
+        "在当前标签所在节点新建（无标签时为本机）。必须带 Ctrl 或 Alt；"
+        "清空即禁用。默认 Alt+T 新建 cmd 终端。",
+        shortcutsPage);
+    customNote->setWordWrap(true);
+    scLayout->addWidget(customNote);
+    auto *customError = new QLabel(shortcutsPage);
+    customError->setWordWrap(true);
+    customError->setStyleSheet("color: #c0392b;");
+    customError->hide();
+    for (const auto &action : shortcut_logic::actions()) {
+        auto *row = new QHBoxLayout;
+        auto *label = new QLabel(
+            QString::fromUtf8(action.label), shortcutsPage);
+        label->setMinimumWidth(220);
+        row->addWidget(label);
+        auto *edit = new QKeySequenceEdit(shortcutsPage);
+        edit->setKeySequence(
+            QKeySequence(customShortcuts_.value(action.id)));
+        edit->setToolTip("点击后按组合键；Backspace 清空");
+        row->addWidget(edit, 1);
+        auto *clear = new QPushButton("清除", shortcutsPage);
+        row->addWidget(clear);
+        scLayout->addLayout(row);
+        QString id = QString::fromLatin1(action.id);
+        connect(clear, &QPushButton::clicked, this,
+                [this, edit, id, customError] {
+                    edit->clear();
+                    customShortcuts_[id] = QString();
+                    saveSettingChecked("shortcuts/" + id,
+                                       QString());
+                    customError->hide();
+                });
+        connect(edit, &QKeySequenceEdit::editingFinished, this,
+                [this, edit, id, customError] {
+                    QString seq = edit->keySequence().toString(
+                        QKeySequence::PortableText);
+                    // Keep a single combination.
+                    if (seq.contains(", "))
+                        seq = seq.section(", ", 0, 0);
+                    std::vector<std::pair<std::string,
+                                          std::string>> custom;
+                    for (auto it = customShortcuts_.begin();
+                         it != customShortcuts_.end(); ++it)
+                        custom.push_back(
+                            {it.key().toStdString(),
+                             it.value().toStdString()});
+                    std::string reason = shortcut_logic::validate(
+                        seq.toStdString());
+                    if (reason.empty())
+                        reason = shortcut_logic::conflict(
+                            id.toStdString(), seq.toStdString(),
+                            custom);
+                    if (!reason.empty()) {
+                        customError->setText(
+                            QString::fromUtf8(reason.c_str()));
+                        customError->show();
+                        QSignalBlocker blocker(edit);
+                        edit->setKeySequence(QKeySequence(
+                            customShortcuts_.value(id)));
+                        return;
+                    }
+                    customError->hide();
+                    customShortcuts_[id] = seq;
+                    saveSettingChecked("shortcuts/" + id, seq);
+                    QSignalBlocker blocker(edit);
+                    edit->setKeySequence(QKeySequence(seq));
+                });
+    }
+    scLayout->addWidget(customError);
+    auto *builtinTitle = new QLabel("内置快捷键", shortcutsPage);
+    QFont builtinFont = builtinTitle->font();
+    builtinFont.setBold(true);
+    builtinTitle->setFont(builtinFont);
+    builtinTitle->setContentsMargins(0, 14, 0, 2);
+    scLayout->addWidget(builtinTitle);
     QVector<QPair<QString, QString>> shortcuts;
     for (const auto &kv : settings_logic::fullShortcuts())
         shortcuts.append({QString::fromUtf8(kv.first.c_str()),

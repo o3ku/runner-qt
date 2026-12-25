@@ -40,6 +40,8 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QKeySequence>
+#include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
@@ -107,6 +109,8 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "unread_logic.h"
 #include "glyph_cache.h"
 #include "lazy_attach_logic.h"
+#include "pending_create_logic.h"
+#include "shortcut_logic.h"
 #include "scrollback_budget.h"
 #include "perf_log.h"
 #include "ime_log.h"
@@ -377,6 +381,7 @@ struct SessionPane : QWidget {
 // side or stacked). `page` is the QTabWidget page; its layout holds
 // either the single pane or `splitter`.
 struct TabPage {
+    int id = 0; // stable identity for pending split target (#4)
     QWidget *page = nullptr;
     QSplitter *splitter = nullptr;
     QVector<SessionPane *> panes;
@@ -976,12 +981,19 @@ private:
     // 2026-12-25: split menu consistent with + picker).
     bool pickerSplit_ = false;
     Qt::Orientation pickerSplitOrientation_ = Qt::Horizontal;
-    // Creation requested from split picker: next startChat/
-    // startShell result (or its pendingOpen overview) opens
-    // into this split instead of a new tab.
-    bool pendingSplit_ = false;
-    Qt::Orientation pendingSplitOrientation_ = Qt::Horizontal;
-    qint64 pendingSplitExpiry_ = 0;
+    // Submitted create/restore requests awaiting results
+    // (#4): split intent is bound to the actual request
+    // (host+kind+target tab) at submit time, never armed
+    // before it, so a cancelled/failed split create cannot
+    // steal a later ordinary create into the split.
+    pending_create::Queue pendingCreates_;
+    int nextTabId_ = 1;
+    // Split intent carried by pendingOpen (result arrived
+    // before the overview listed the session).
+    bool pendingOpenSplit_ = false;
+    Qt::Orientation pendingOpenSplitOrientation_ = Qt::Horizontal;
+    int pendingOpenSplitTargetTabId_ = 0;
+    qint64 pendingOpenSplitExpiry_ = 0;
 
     // ---- Windows notifications (WinRT toast, no tray icon) ----
     // Fed only by overview/status events already received; zero
@@ -1274,12 +1286,20 @@ private:
 
     bool ensureConnected(const QString &host);
 
+    // splitOrientation >= 0: open the created session into a
+    // split of the current tab (bound at submit, #4).
     void createAgent(const QString &host, const QString &runtime,
-                     const QJsonObject &extra);
+                     const QJsonObject &extra,
+                     int splitOrientation = -1);
 
-    void createCustomAgent(const QString &host, const CustomAgent &agent);
+    void createCustomAgent(const QString &host, const CustomAgent &agent,
+                           int splitOrientation = -1);
 
-    void createTerminal(const QString &host, const QString &command);
+    void createTerminal(const QString &host, const QString &command,
+                        int splitOrientation = -1);
+
+    void queuePendingCreate(const QString &host, const char *kind,
+                            int splitOrientation);
 
     void maybeSendPendingShellCommand(SessionPane *pane);
 
@@ -1368,6 +1388,12 @@ private:
     bool focusInEditableText();
     // True when the key was a reserved shortcut and is consumed.
     bool handleShortcut(QKeyEvent *key);
+    // Customizable bindings (shortcut_logic.h): action id ->
+    // canonical sequence, persisted shortcuts/<id>, edited on
+    // the 快捷键 settings page with conflict checks.
+    QMap<QString, QString> customShortcuts_;
+    void loadCustomShortcuts();
+    bool handleCustomShortcut(QKeyEvent *key);
 
     void toggleOverlay(const QString &kind);
     // Frameless square popup under the titlebar, keyboard-first:
@@ -1535,6 +1561,10 @@ private:
     // existing pane there). Already-split tab: the unfocused pane
     // is detached and replaced (its session keeps running).
     void openInSplit(const ChatInfo &chat, Qt::Orientation orientation);
+    // Into a specific tab (pending split target, #4); falls
+    // back to a new tab when that tab is gone.
+    void openInSplitTab(const ChatInfo &chat,
+                        Qt::Orientation orientation, int targetTabId);
 
     void insertPaneIntoSplit(TabPage *tab, SessionPane *pane,
                              Qt::Orientation orientation);
@@ -1580,7 +1610,8 @@ private:
     void forkSession(const ChatInfo &chat);
     void restartSession(const ChatInfo &chat);
     void stopSession(const ChatInfo &chat);
-    void restoreArchived(const ChatInfo &chat);
+    void restoreArchived(const ChatInfo &chat,
+                         int splitOrientation = -1);
     // Shared action block for picker + tab context menus.
     // `openActions` adds 打开/分屏 (picker); tab menu has its own
     // split/close block instead.

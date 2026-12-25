@@ -78,6 +78,7 @@ MainWindow::MainWindow() {
     // so the terminal never swallows a reserved key and
     // non-reserved Ctrl+letter still reaches it untouched.
 
+    loadCustomShortcuts();
     resize(1340, 840);
     restoreLayout();
     tabPrefs_ = QJsonDocument::fromJson(
@@ -463,20 +464,34 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                     pendingShellSession_ = session;
                 if (tag == "fork")
                     showToast("已派生新会话，正在打开…");
+                // Consume this request's own entry (#4): split
+                // intent travels with the submitted create,
+                // never with a window-level flag.
+                auto pending = tag == "fork"
+                    ? std::nullopt
+                    : pendingCreates_.take(
+                          host.toStdString(), tag.toStdString(),
+                          QDateTime::currentMSecsSinceEpoch());
                 if (const ChatInfo *chat = findChat(host, session)) {
                     ChatInfo copy = *chat;
-                    if (pendingSplit_ &&
-                        QDateTime::currentMSecsSinceEpoch() <
-                            pendingSplitExpiry_) {
-                        pendingSplit_ = false;
-                        openInSplit(copy, pendingSplitOrientation_);
-                    } else {
-                        pendingSplit_ = false;
+                    if (pending && pending->split)
+                        openInSplitTab(
+                            copy,
+                            Qt::Orientation(pending->orientation),
+                            pending->targetTabId);
+                    else
                         openChat(copy);
-                    }
                 } else {
                     pendingOpenHost_ = host;
                     pendingOpenSession_ = session;
+                    pendingOpenSplit_ = pending && pending->split;
+                    if (pending) {
+                        pendingOpenSplitOrientation_ =
+                            Qt::Orientation(pending->orientation);
+                        pendingOpenSplitTargetTabId_ =
+                            pending->targetTabId;
+                        pendingOpenSplitExpiry_ = pending->expiryMs;
+                    }
                     create_log::write(QStringLiteral(
                         "pendingOpen host=%1 session=%2 (awaiting overview)")
                                           .arg(host, session.left(8)));
@@ -543,6 +558,17 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             showToast("已恢复归档会话，正在打开…");
             // pendingOpen was set when the restore was asked;
             // the next overview carries the session again.
+            // Carry this request's split intent with it (#4).
+            auto pending = pendingCreates_.take(
+                host.toStdString(), "unarchive",
+                QDateTime::currentMSecsSinceEpoch());
+            pendingOpenSplit_ = pending && pending->split;
+            if (pending) {
+                pendingOpenSplitOrientation_ =
+                    Qt::Orientation(pending->orientation);
+                pendingOpenSplitTargetTabId_ = pending->targetTabId;
+                pendingOpenSplitExpiry_ = pending->expiryMs;
+            }
         }
     } else if (type == "error") {
         QString tag = ev["tag"].toString();
@@ -553,7 +579,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         if (tag == "fork" || tag == "unarchive") {
             pendingOpenHost_.clear();
             pendingOpenSession_.clear();
+            pendingOpenSplit_ = false;
         }
+        // A failed create/restore consumes its own entry so
+        // it cannot claim a later ordinary create (#4).
+        if (tag == "startChat" || tag == "startShell" ||
+            tag == "unarchive")
+            pendingCreates_.take(
+                host.toStdString(), tag.toStdString(),
+                QDateTime::currentMSecsSinceEpoch());
         // Benign races (resume -> switch tab) must not
         // toast; see lazy_attach::suppressHostError.
         bool awaitingCurrentAttach = false;
@@ -1862,15 +1896,15 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
             if (chat.session == pendingOpenSession_) {
                 pendingOpenHost_.clear();
                 pendingOpenSession_.clear();
-                if (pendingSplit_ &&
+                if (pendingOpenSplit_ &&
                     QDateTime::currentMSecsSinceEpoch() <
-                        pendingSplitExpiry_) {
-                    pendingSplit_ = false;
-                    openInSplit(chat, pendingSplitOrientation_);
-                } else {
-                    pendingSplit_ = false;
+                        pendingOpenSplitExpiry_)
+                    openInSplitTab(chat,
+                                   pendingOpenSplitOrientation_,
+                                   pendingOpenSplitTargetTabId_);
+                else
                     openChat(chat);
-                }
+                pendingOpenSplit_ = false;
                 break;
             }
         }
@@ -2018,8 +2052,23 @@ bool MainWindow::ensureConnected(const QString &host) {
     return false;
 }
 
+void MainWindow::queuePendingCreate(const QString &host,
+                                    const char *kind,
+                                    int splitOrientation) {
+    pending_create::Entry entry;
+    entry.host = host.toStdString();
+    entry.kind = kind;
+    entry.split = splitOrientation >= 0;
+    entry.orientation = splitOrientation;
+    TabPage *tab = activeTab();
+    entry.targetTabId = tab ? tab->id : 0;
+    qint64 now = QDateTime::currentMSecsSinceEpoch();
+    entry.expiryMs = now + 30000;
+    pendingCreates_.push(std::move(entry), now);
+}
+
 void MainWindow::createAgent(const QString &host, const QString &runtime,
-                 const QJsonObject &extra) {
+                 const QJsonObject &extra, int splitOrientation) {
     create_log::write(QStringLiteral(
         "createAgent host=%1 runtime=%2").arg(host, runtime));
     if (!ensureConnected(host)) {
@@ -2032,19 +2081,24 @@ void MainWindow::createAgent(const QString &host, const QString &runtime,
                     {"cols", newSessionCols()}, {"rows", newSessionRows()}};
     for (auto it = extra.begin(); it != extra.end(); ++it) cmd[it.key()] = it.value();
     create_log::write(QStringLiteral("send createChat host=%1").arg(host));
+    queuePendingCreate(host, "startChat", splitOrientation);
     sendCommand(cmd);
 }
 
-void MainWindow::createCustomAgent(const QString &host, const CustomAgent &agent) {
+void MainWindow::createCustomAgent(const QString &host,
+                                   const CustomAgent &agent,
+                                   int splitOrientation) {
     create_log::write(QStringLiteral(
         "createCustomAgent host=%1 name=%2").arg(host, agent.name));
     QJsonObject extra;
     if (!agent.workingDir.isEmpty()) extra["cwd"] = agent.workingDir;
     if (!agent.model.isEmpty()) extra["model"] = agent.model;
-    createAgent(host, agent.runtime, extra);
+    createAgent(host, agent.runtime, extra, splitOrientation);
 }
 
-void MainWindow::createTerminal(const QString &host, const QString &command) {
+void MainWindow::createTerminal(const QString &host,
+                                const QString &command,
+                                int splitOrientation) {
     create_log::write(QStringLiteral(
         "createTerminal host=%1 command=%2")
                           .arg(host, command.isEmpty()
@@ -2063,6 +2117,7 @@ void MainWindow::createTerminal(const QString &host, const QString &command) {
     pendingShellHost_ = host;
     pendingShellExpiry_ = QDateTime::currentMSecsSinceEpoch() + 30000;
     create_log::write(QStringLiteral("send createShell host=%1").arg(host));
+    queuePendingCreate(host, "startShell", splitOrientation);
     sendCommand({{"cmd", "createShell"}, {"host", host},
                  {"cols", newSessionCols()}, {"rows", newSessionRows()}});
 }
@@ -2282,7 +2337,72 @@ bool MainWindow::focusInEditableText() {
     return false;
 }
 
+void MainWindow::loadCustomShortcuts() {
+    customShortcuts_.clear();
+    QSettings settings;
+    for (const auto &action : shortcut_logic::actions()) {
+        QString seq = settings.value(
+            QString("shortcuts/") + action.id,
+            QString::fromLatin1(action.defaultSeq)).toString();
+        // Re-validate on load: a hand-edited or stale binding
+        // that now conflicts falls back to unbound rather
+        // than stealing a reserved key.
+        std::vector<std::pair<std::string, std::string>> custom;
+        for (auto it = customShortcuts_.begin();
+             it != customShortcuts_.end(); ++it)
+            custom.push_back({it.key().toStdString(),
+                              it.value().toStdString()});
+        if (!shortcut_logic::validate(seq.toStdString()).empty() ||
+            !shortcut_logic::conflict(action.id,
+                                      seq.toStdString(),
+                                      custom).empty())
+            seq.clear();
+        customShortcuts_[action.id] = seq;
+    }
+}
+
+bool MainWindow::handleCustomShortcut(QKeyEvent *key) {
+    if (key->key() == Qt::Key_Control ||
+        key->key() == Qt::Key_Alt ||
+        key->key() == Qt::Key_Shift ||
+        key->key() == Qt::Key_Meta)
+        return false;
+    QKeySequence pressed(
+        int(key->modifiers() &
+            (Qt::ControlModifier | Qt::AltModifier |
+             Qt::ShiftModifier | Qt::MetaModifier)) |
+        key->key());
+    QString id;
+    for (auto it = customShortcuts_.begin();
+         it != customShortcuts_.end(); ++it) {
+        if (!it.value().isEmpty() &&
+            QKeySequence(it.value()) == pressed) {
+            id = it.key();
+            break;
+        }
+    }
+    if (id.isEmpty()) return false;
+    if (overlay_ || picker_ ||
+        QApplication::activeModalWidget() || !isVisible() ||
+        focusInEditableText())
+        return false;
+    if (key->type() == QEvent::KeyRelease) return true;
+    if (key->isAutoRepeat()) return true;
+    // Create on the focused pane's host (current node
+    // context), else 本机.
+    SessionPane *pane = focusedPane();
+    QString host = pane ? pane->host : QStringLiteral("local");
+    if (id == "newCmdTerminal")
+        createTerminal(host, "cmd");
+    else if (id == "newShellTerminal")
+        createTerminal(host, "");
+    else if (id == "newAgent")
+        createAgent(host, "pi", {});
+    return true;
+}
+
 bool MainWindow::handleShortcut(QKeyEvent *key) {
+    if (handleCustomShortcut(key)) return true;
     Shortcut shortcut = classifyShortcut(key);
     if (shortcut == ShortcutNone) return false;
     if (shortcut == ShortcutPalette || shortcut == ShortcutHost ||
@@ -2924,6 +3044,19 @@ void MainWindow::openInSplit(const ChatInfo &chat, Qt::Orientation orientation) 
     focusPane(pane, true); // visible split pane attaches
 }
 
+void MainWindow::openInSplitTab(const ChatInfo &chat,
+                                Qt::Orientation orientation,
+                                int targetTabId) {
+    for (int i = 0; i < tabPages_.size(); ++i) {
+        if (tabPages_[i]->id != targetTabId) continue;
+        tabs_->setCurrentIndex(i);
+        openInSplit(chat, orientation);
+        return;
+    }
+    // Target tab closed while creating: ordinary new tab.
+    openChat(chat);
+}
+
 void MainWindow::insertPaneIntoSplit(TabPage *tab, SessionPane *pane,
                          Qt::Orientation orientation) {
     if (tab->panes.size() >= 2) {
@@ -3116,10 +3249,13 @@ void MainWindow::stopSession(const ChatInfo &chat) {
                  {"session", chat.session}});
 }
 
-void MainWindow::restoreArchived(const ChatInfo &chat) {
+void MainWindow::restoreArchived(const ChatInfo &chat,
+                                 int splitOrientation) {
     if (!ensureConnected(chat.host)) return;
     pendingOpenHost_ = chat.host;
     pendingOpenSession_ = chat.session;
+    pendingOpenSplit_ = false;
+    queuePendingCreate(chat.host, "unarchive", splitOrientation);
     sendCommand({{"cmd", "unarchiveSession"}, {"host", chat.host},
                  {"session", chat.session}});
     showToast("正在恢复「" + chat.title + "」…");

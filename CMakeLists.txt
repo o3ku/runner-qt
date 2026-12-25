@@ -446,6 +446,16 @@ add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
 target_include_directories(lazy-attach-logic-test PRIVATE app)
 add_test(NAME lazy-attach-logic COMMAND lazy-attach-logic-test)
 
+# Pending create/split binding logic (#4, no Qt needed).
+add_executable(pending-create-logic-test tests/pending_create_logic_test.cpp)
+target_include_directories(pending-create-logic-test PRIVATE app)
+add_test(NAME pending-create-logic COMMAND pending-create-logic-test)
+
+# Custom shortcut binding logic (no Qt needed).
+add_executable(shortcut-logic-test tests/shortcut_logic_test.cpp)
+target_include_directories(shortcut-logic-test PRIVATE app)
+add_test(NAME shortcut-logic COMMAND shortcut-logic-test)
+
 # Perf toggle parsing + capped log rotation (QtCore only).
 add_executable(perf-log-test tests/perf_log_test.cpp)
 target_include_directories(perf-log-test PRIVATE app)

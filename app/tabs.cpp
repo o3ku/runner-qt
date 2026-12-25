@@ -331,6 +331,7 @@ void MainWindow::refreshAllTabs() {
 
 TabPage *MainWindow::addTab(SessionPane *pane) {
     auto *tab = new TabPage;
+    tab->id = nextTabId_++;
     tab->page = new QWidget(tabs_);
     tab->panes.append(pane);
     tab->pinned = sessionPinned(pane->host, pane->session);

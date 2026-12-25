@@ -452,13 +452,11 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
         QTimer::singleShot(0, this, [this, copy, archived, split, orient] {
             closePicker(false);
             if (archived) {
-                if (split) {
-                    pendingSplit_ = true;
-                    pendingSplitOrientation_ = orient;
-                    pendingSplitExpiry_ =
-                        QDateTime::currentMSecsSinceEpoch() + 30000;
-                }
-                restoreArchived(copy);
+                // Split intent binds at submit inside
+                // restoreArchived (#4); if it aborts (not
+                // connected / pairing cancelled) nothing is
+                // armed for a later ordinary create.
+                restoreArchived(copy, split ? int(orient) : -1);
             } else if (split)
                 openInSplit(copy, orient);
             else
@@ -511,9 +509,9 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
     QAction *header = menu.addAction(
         "在 " + hostNames_.value(host) + " 新建");
     header->setEnabled(false);
-    auto addItem = [this, &menu, host](const QString &text,
-                                       const char *icon,
-                                       std::function<void()> fn) {
+    auto addItem = [this, &menu, host](
+                       const QString &text, const char *icon,
+                       std::function<void(int)> fn) {
         // Record-only (execMenu runs it after exec returns):
         // singleShot(0) here was pumped by exec's nested loop
         // and destroyed the picker under its clicked() stack
@@ -525,14 +523,15 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
                 create_log::write(QStringLiteral(
                     "new popup chosen host=%1 item=%2")
                                       .arg(host, text));
-                if (pickerSplit_) {
-                    pendingSplit_ = true;
-                    pendingSplitOrientation_ = pickerSplitOrientation_;
-                    pendingSplitExpiry_ =
-                        QDateTime::currentMSecsSinceEpoch() + 30000;
-                }
+                // No flag armed here (#4): the split intent
+                // is passed to the create call and bound to
+                // the request only when it is submitted, so
+                // cancelling pairing leaves nothing behind.
+                int splitOrientation =
+                    pickerSplit_
+                        ? int(pickerSplitOrientation_) : -1;
                 closePicker(false);
-                fn();
+                fn(splitOrientation);
             });
     };
     auto agents = agentsForHost(host);
@@ -542,21 +541,29 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
     }
     for (const auto &d : agents)
         addItem(d.spec.label, "bot.svg",
-                [this, host, runtime = d.spec.runtime] {
-                    createAgent(host, runtime, {});
+                [this, host, runtime = d.spec.runtime](int split) {
+                    createAgent(host, runtime, {}, split);
                 });
     for (const auto &a : loadCustomAgents())
         addItem(a.name + "（自定义）", "bot.svg",
-                [this, host, a] { createCustomAgent(host, a); });
+                [this, host, a](int split) {
+                    createCustomAgent(host, a, split);
+                });
     menu.addSeparator();
     addItem("主机默认 shell", "terminal.svg",
-            [this, host] { createTerminal(host, ""); });
+            [this, host](int split) {
+                createTerminal(host, "", split);
+            });
     addItem("cmd", "terminal.svg",
-            [this, host] { createTerminal(host, "cmd"); });
+            [this, host](int split) {
+                createTerminal(host, "cmd", split);
+            });
     for (const auto &t : loadCustomTerminals()) {
         QString command = t.command + (t.args.isEmpty() ? "" : " " + t.args);
         addItem(t.name + "（自定义）", "terminal.svg",
-                [this, host, command] { createTerminal(host, command); });
+                [this, host, command](int split) {
+                    createTerminal(host, command, split);
+                });
     }
     QSize hint = menu.sizeHint();
     execMenu(menu, QPoint(qMax(0, rowGlobalTop.x() - hint.width()),

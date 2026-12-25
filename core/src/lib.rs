@@ -354,6 +354,12 @@ pub extern "C" fn rq_init(
         guard.callback = Some((callback as usize, ctx as usize));
     }
     ensure_local();
+    // State load failure (#1): original file preserved, saves
+    // blocked this run; surface it once the callback exists.
+    if let Some(message) = with_state(|s| s.load_error.clone()) {
+        emit(json!({"event":"error","host":"","tag":"state",
+                    "message":message}));
+    }
     let enrolled = with_state(|s| s.credential.is_some());
     if enrolled {
         ensure_presence();

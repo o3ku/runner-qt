@@ -27,6 +27,13 @@ namespace win_toast {
 
 inline const char *appUserModelId() { return "syrr.RunnerQt2"; }
 
+// IToastNotification vtable slot of add_Activated. IInspectable
+// takes 0..5, then MIDL order: get_Content 6, get_ExpirationTime
+// 7, put_ExpirationTime 8, add_Dismissed 9, remove_Dismissed 10,
+// add_Activated 11 (#2: slot 6 was get_Content, so the click
+// handler was passed as an out parameter and never subscribed).
+inline constexpr int kSlotAddActivated = 11;
+
 // Create/repair the Start Menu shortcut + set the process AUMID.
 // Idempotent; safe to call on every startup. Returns true when the
 // shortcut exists with the right target afterwards (non-Windows:

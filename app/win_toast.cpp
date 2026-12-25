@@ -153,7 +153,7 @@ const GUID IID_IToastNotification = {0x997E2675, 0x059E, 0x4E60,
 //   IToastNotificationManagerStatics::CreateToastNotifier @6,
 //     CreateToastNotifierWithId @7 (unpackaged must use this one)
 //   IToastNotifier::Show @6
-//   IToastNotification::add_Activated @6
+//   IToastNotification::add_Activated @11 (see win_toast.h)
 
 // Activated event handler: ITypedEventHandler<ToastNotification,
 // IInspectable> is a parameterized interface; the runtime QIs the
@@ -439,7 +439,8 @@ bool win_toast::show(const QString &title, const QString &body,
             handler->cb = std::move(onActivated);
             struct Token { int64_t value; } token{};
             using Fn = HRESULT(WINAPI *)(void *, void *, Token *);
-            HRESULT hr = reinterpret_cast<Fn>(vtable(toastIface.get())[6])(
+            HRESULT hr = reinterpret_cast<Fn>(
+                vtable(toastIface.get())[kSlotAddActivated])(
                 toastIface.get(), handler, &token);
             if (SUCCEEDED(hr)) {
                 live->handler = handler; // our initial ref

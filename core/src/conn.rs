@@ -518,11 +518,38 @@ fn send_value(records: &mut Records, mut msg: Value, tag: &str,
     records.queue(serde_json::to_vec(&msg).unwrap())
 }
 
-fn queue_input(records: &mut Records, session: &str, data: &[u8],
-               next_id: &mut u64) {
-    let wire = input_wire(session, data, *next_id);
-    *next_id += 1;
-    let _ = records.queue(wire);
+/// Raw bytes per input message. Base64 inflates by 4/3, so
+/// 512 KiB raw stays well under the 1 MiB records cap even
+/// with the JSON envelope (#3: a single 768 KiB paste used
+/// to encode past the cap and be dropped silently).
+const INPUT_CHUNK: usize = 512 * 1024;
+
+/// Split one input burst into wire messages under the
+/// records cap, ids assigned in order.
+fn input_wires(session: &str, data: &[u8],
+               next_id: &mut u64) -> Vec<Vec<u8>> {
+    data.chunks(INPUT_CHUNK).map(|chunk| {
+        let wire = input_wire(session, chunk, *next_id);
+        *next_id += 1;
+        wire
+    }).collect()
+}
+
+fn queue_input(host_id: &str, records: &mut Records, session: &str,
+               data: &[u8], next_id: &mut u64) {
+    // Chunk before encoding, queue in order: the records
+    // layer frames each message and credit flow-controls the
+    // stream, so a large paste arrives whole and in order
+    // relative to surrounding resize/detach commands (the
+    // coalescer flush ordering in run_channel is unchanged).
+    for wire in input_wires(session, data, next_id) {
+        if let Err(e) = records.queue(wire) {
+            emit(json!({"event":"error","host":host_id,
+                        "tag":"input",
+                        "message":format!("输入发送失败：{e}")}));
+            return;
+        }
+    }
 }
 
 fn run_channel(host_id: &str, host_name: &str, credential: &str,
@@ -606,13 +633,13 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                 Ok(HostCmd::Input(session, data)) => {
                     last_activity = Instant::now();
                     if let Some((s, d)) = coalescer.push(session, data) {
-                        queue_input(&mut records, &s, &d, &mut next_id);
+                        queue_input(host_id, &mut records, &s, &d, &mut next_id);
                     }
                 }
                 Ok(HostCmd::Send(msg, tag)) => {
                     last_activity = Instant::now();
                     if let Some((s, d)) = coalescer.flush() {
-                        queue_input(&mut records, &s, &d, &mut next_id);
+                        queue_input(host_id, &mut records, &s, &d, &mut next_id);
                     }
                     let _ = send_value(&mut records, msg, &tag,
                                        &mut next_id, &mut pending_tags);
@@ -626,7 +653,7 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                         // Best effort: typed input queued in the
                         // same drain must not die with the route.
                         if let Some((s, d)) = coalescer.flush() {
-                            queue_input(&mut records, &s, &d,
+                            queue_input(host_id, &mut records, &s, &d,
                                         &mut next_id);
                         }
                         let _ = drain(&mut ws, &mut records);
@@ -640,7 +667,7 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                     ));
                     if enabled && (route_kind.is_direct() || has_direct) {
                         if let Some((s, d)) = coalescer.flush() {
-                            queue_input(&mut records, &s, &d,
+                            queue_input(host_id, &mut records, &s, &d,
                                         &mut next_id);
                         }
                         let _ = drain(&mut ws, &mut records);
@@ -652,7 +679,7 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
             }
         }
         if let Some((s, d)) = coalescer.flush() {
-            queue_input(&mut records, &s, &d, &mut next_id);
+            queue_input(host_id, &mut records, &s, &d, &mut next_id);
         }
         if drain(&mut ws, &mut records).is_err() {
             return ChannelOutcome::Dropped("send failed".into());
@@ -836,6 +863,34 @@ fn presence_once(credential: &str, welcomed: &std::sync::atomic::AtomicBool) -> 
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn large_paste_chunks_under_cap_and_reassembles() {
+        // #3 repro: 768 KiB single paste encoded to 1048624
+        // bytes, over the 1 MiB records cap, and was dropped.
+        for size in [786_432usize, 3 * 1024 * 1024 + 17] {
+            let data: Vec<u8> = (0..size)
+                .map(|i| b'a' + (i % 26) as u8).collect();
+            let mut next_id = 1u64;
+            let wires = input_wires("s1", &data, &mut next_id);
+            assert!(wires.len() > 1);
+            let mut joined = Vec::new();
+            for (i, wire) in wires.iter().enumerate() {
+                assert!(wire.len() <= crate::records::MAX_MESSAGE,
+                        "wire {} over cap", wire.len());
+                let msg: Value = serde_json::from_slice(wire).unwrap();
+                assert_eq!(msg["id"].as_u64().unwrap(), 1 + i as u64);
+                joined.extend(B64.decode(
+                    msg["data"].as_str().unwrap()).unwrap());
+            }
+            assert_eq!(joined, data);
+            assert_eq!(next_id, 1 + wires.len() as u64);
+        }
+        // Small input stays a single message.
+        let mut next_id = 7u64;
+        assert_eq!(input_wires("s1", b"hi", &mut next_id).len(), 1);
+        assert_eq!(next_id, 8);
+    }
 
     fn keypair() -> (Vec<u8>, Vec<u8>) {
         let params = "Noise_IK_25519_ChaChaPoly_SHA256".parse().unwrap();
