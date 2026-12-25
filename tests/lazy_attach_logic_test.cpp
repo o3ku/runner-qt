@@ -41,6 +41,18 @@ int main() {
     CHECK(placeholderFor(false, "stopped") == Placeholder::Stopped);
     CHECK(placeholderFor(true, "stopped") == Placeholder::Stopped);
     CHECK(placeholderFor(true, "working") == Placeholder::None);
+    // Previously loaded background pane keeps its last frame:
+    // no lazy placeholder reset, no loading note on re-attach
+    // (tab-switch flash, v0.23.33 regression). Stopped still
+    // shows its note; never-loaded panes still get both notes.
+    CHECK(placeholderFor(false, "working", true) ==
+          Placeholder::None);
+    CHECK(placeholderFor(false, "stopped", true) ==
+          Placeholder::Stopped);
+    CHECK(placeholderFor(false, "working", false) ==
+          Placeholder::Lazy);
+    CHECK(!shouldShowLoadingPlaceholder(true));
+    CHECK(shouldShowLoadingPlaceholder(false));
 
     // Focus activation: attach when detached; retry only when an
     // attach went unanswered past the throttle; never re-snapshot

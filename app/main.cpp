@@ -2671,7 +2671,8 @@ QString MainWindow::stoppedPlaceholderNote() {
 void MainWindow::showPanePlaceholder(SessionPane *pane) {
     switch (lazy_attach::placeholderFor(
                 paneInCurrentTab(pane),
-                pane->status.toStdString())) {
+                pane->status.toStdString(),
+                pane->hadSnapshot)) {
     case lazy_attach::Placeholder::Stopped:
         pane->showPlaceholder(stoppedPlaceholderNote());
         break;
@@ -2776,9 +2777,11 @@ bool MainWindow::attachPane(SessionPane *pane) {
     pane->attachSentAt = QDateTime::currentMSecsSinceEpoch();
     // A fresh pane has no content until the snapshot lands;
     // show that state instead of a blank pane with only a
-    // blinking cursor (local-open report). Panes re-attaching
-    // with content keep showing it.
-    if (pane->placeholderShown || !pane->hadSnapshot)
+    // blinking cursor (local-open report). A pane that has
+    // loaded before keeps its last frame on re-attach (tab
+    // switch) -- no loading flash.
+    if (lazy_attach::shouldShowLoadingPlaceholder(
+            pane->hadSnapshot))
         pane->showPlaceholder(
             pane->host == "local"
                 ? "正在加载本机会话…"

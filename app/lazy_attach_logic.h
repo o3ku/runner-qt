@@ -1,10 +1,12 @@
 #pragma once
 // Background-tab lazy attach (v0.17.0): only the current tab's
 // panes (both split halves) attach to their host session.
-// Restored/background panes stay detached placeholders -- no
-// openSession, no output feed, terminal reset so scrollback
-// memory is freed -- and attach on activation, when the host
-// snapshot repaints them. Status/unread/notifications keep
+// Restored/background panes stay detached -- no openSession,
+// no output feed -- and attach on activation, when the host
+// snapshot repaints them. A pane that has shown content keeps
+// its last frame (bounded by the background scrollback pool)
+// so tab switches do not flash a placeholder/loading note; a
+// never-loaded pane shows the lazy note instead. Status/unread/notifications keep
 // flowing via overview/status events, which are independent of
 // attach; markViewed still fires only on actual viewing
 // (unread_logic). Pure logic, unit-tested.
@@ -35,9 +37,21 @@ enum class Placeholder { None, Lazy, Stopped };
 // is attaching/attached, so no placeholder swap (the snapshot
 // replaces whatever note is there).
 inline Placeholder placeholderFor(bool inCurrentTab,
-                                  const std::string &status) {
+                                  const std::string &status,
+                                  bool hadSnapshot = false) {
     if (status == "stopped") return Placeholder::Stopped;
-    return inCurrentTab ? Placeholder::None : Placeholder::Lazy;
+    if (inCurrentTab || hadSnapshot) return Placeholder::None;
+    return Placeholder::Lazy;
+}
+
+// Loading note on attach: only a pane with no content yet.
+// Re-attaching a previously loaded pane (every tab switch
+// under lazy attach) must keep showing its last frame until
+// the fresh snapshot replaces it -- v0.23.33 keyed this off
+// placeholderShown, which backgrounding always sets, so every
+// switch flashed 正在加载.
+inline bool shouldShowLoadingPlaceholder(bool hadSnapshot) {
+    return !hadSnapshot;
 }
 
 // Focus-activation attach decision for a visible pane: attach
