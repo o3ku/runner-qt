@@ -22,6 +22,7 @@
 // proceeds as a normal instance without the guard.
 #pragma once
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QLocalServer>
@@ -30,7 +31,6 @@
 #include <QObject>
 #include <QString>
 #include <QThread>
-#include <cstdio>
 #include <memory>
 #include <utility>
 #ifdef Q_OS_WIN
@@ -86,7 +86,17 @@ public:
                 // immediately can discard the payload in the
                 // Windows named pipe before the primary reads
                 // it (CI v0.23.30, payload arrived empty).
-                socket.waitForReadyRead(timeoutMs);
+                // Process events while waiting: in tests the
+                // primary shares this thread, and a plain
+                // waitForReadyRead would starve its event loop
+                // until the ack timed out.
+                QElapsedTimer ackDeadline;
+                ackDeadline.start();
+                while (ackDeadline.elapsed() < timeoutMs &&
+                       socket.bytesAvailable() == 0) {
+                    socket.waitForReadyRead(10);
+                    QCoreApplication::processEvents();
+                }
                 socket.disconnectFromServer();
                 return true;
             }
@@ -165,7 +175,6 @@ private:
                 if (*emitted) return;
                 *emitted = true;
                 QString line = QString::fromUtf8(*buffer).trimmed();
-                fprintf(stderr, "wake line=[%s]\n", qPrintable(line));
                 socket->write("ok\n");
                 socket->flush();
                 socket->disconnectFromServer();
