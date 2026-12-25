@@ -80,6 +80,11 @@ public:
                 socket.write(("wake " + payload + "\n").toUtf8());
                 socket.flush();
                 socket.waitForBytesWritten(timeoutMs);
+                // Wait for the primary's ack: disconnecting
+                // immediately can discard the payload in the
+                // Windows named pipe before the primary reads
+                // it (CI v0.23.30, payload arrived empty).
+                socket.waitForReadyRead(timeoutMs);
                 socket.disconnectFromServer();
                 return true;
             }
@@ -160,6 +165,9 @@ private:
                 QString line = QString::fromUtf8(*buffer).trimmed();
                 delete buffer;
                 delete emitted;
+                socket->write("ok\n");
+                socket->flush();
+                socket->disconnectFromServer();
                 socket->deleteLater();
                 emit wakeRequested(line.startsWith("wake ")
                                        ? line.mid(5).trimmed()
