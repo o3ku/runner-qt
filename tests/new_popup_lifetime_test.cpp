@@ -99,7 +99,9 @@ int main(int argc, char **argv) {
     CHECK(sessionActions.find("menu.addAction(\"") ==
           std::string::npos);
     CHECK(code.find("execMenu(menu, global)") != std::string::npos);
-    CHECK(code.find("execMenu(menu, pos)") != std::string::npos);
+    // Split chooser reuses the + picker (no menu of its own).
+    CHECK(code.find("showPicker(true, orientation)") !=
+          std::string::npos);
 
     // Create-flow diagnostics wired: handler installed, steps
     // logged from picker through result/open/attach.
