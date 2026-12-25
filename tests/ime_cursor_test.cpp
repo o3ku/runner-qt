@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QElapsedTimer>
 #include <QLineEdit>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
@@ -39,12 +40,15 @@ int main(int argc, char **argv) {
         CHECK(!st.cursorSample(80, 0, true, true));
         CHECK(!st.cursorSample(0, 0, false, false));
         CHECK(st.anchorCol == 5 && st.anchorRow == 2);
-        // Composition freezes; samples only update latest.
+        // Composition freezes; a far sample is only a pending
+        // candidate (latest stays confirmed), and ending the
+        // composition does not snap to the unconfirmed cell.
         CHECK(st.compositionStart(QStringLiteral("ni")));
-        CHECK(!st.cursorSample(10, 10, true, false));
-        CHECK(st.anchorCol == 5 && st.latestCol == 10);
+        CHECK(!st.cursorSample(10, 10, true, false, 0));
+        CHECK(st.anchorCol == 5 && st.latestCol == 5);
+        CHECK(st.pendingValid && st.pendingCol == 10);
         CHECK(st.compositionEnd());
-        CHECK(st.anchorCol == 10 && st.anchorRow == 10);
+        CHECK(st.anchorCol == 5 && st.anchorRow == 2);
         // Suspend swallows composition; resume snaps to latest.
         st.suspend();
         CHECK(!st.compositionStart(QStringLiteral("x")));
@@ -56,6 +60,48 @@ int main(int argc, char **argv) {
         r = st.anchorRect(40, 10, 9, 18, 360, 180);
         CHECK(r.x() + r.width() <= 360 &&
               r.y() + r.height() <= 180);
+    }
+
+
+    // Outlier gate (boss 2026-12-25 candidate jumped right):
+    // a far transient sample is pending, rejected when the
+    // cursor returns; a stable far sample confirms after
+    // kConfirmMs; composition freezes the confirmed anchor.
+    {
+        imestate::ImeState st;
+        CHECK(st.cursorSample(5, 20, true, false, 0));
+        // Transient excursion to the right edge.
+        CHECK(!st.cursorSample(79, 0, true, false, 100));
+        CHECK(st.lastSampleEvent ==
+              imestate::SampleEvent::Pending);
+        CHECK(st.anchorCol == 5 && st.anchorRow == 20);
+        // Composition starting now freezes (5,20), not (79,0).
+        CHECK(st.compositionStart(QStringLiteral("ni")));
+        CHECK(st.anchorCol == 5 && st.anchorRow == 20);
+        CHECK(st.compositionEnd());
+        // Cursor returns near anchor: pending rejected.
+        CHECK(st.cursorSample(6, 20, true, false, 130));
+        CHECK(st.lastSampleEvent ==
+              imestate::SampleEvent::Rejected);
+        CHECK(st.anchorCol == 6 && st.anchorRow == 20);
+        // Stable far move (new prompt): pending, then confirm
+        // on re-sample after kConfirmMs.
+        CHECK(!st.cursorSample(2, 23, true, false, 200));
+        CHECK(st.anchorRow == 20);
+        CHECK(!st.cursorSample(2, 23, true, false, 240));
+        CHECK(st.anchorRow == 20);
+        CHECK(st.cursorSample(2, 23, true, false,
+                              200 + imestate::kConfirmMs + 10));
+        CHECK(st.lastSampleEvent ==
+              imestate::SampleEvent::Confirmed);
+        CHECK(st.anchorCol == 2 && st.anchorRow == 23);
+        // Trusted sample (latched fake parked cell following
+        // scroll) applies at once despite the row jump.
+        CHECK(st.cursorSample(2, 18, true, false, 400, true));
+        CHECK(st.anchorRow == 18);
+        // Small typing moves apply at once.
+        CHECK(st.cursorSample(4, 18, true, false, 410));
+        CHECK(st.anchorCol == 4);
     }
 
     QApplication app(argc, argv);
@@ -83,6 +129,12 @@ int main(int argc, char **argv) {
     CHECK(query() == before);
     // Move cursor; feed refreshes anchor without waiting for paint.
     term.feed("\x1b[?25h\x1b[5;10H");
+    // Far jump confirms after the outlier gate (70ms).
+    {
+        QElapsedTimer t; t.start();
+        while (t.elapsed() < 150)
+            QApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
     r = query();
     CHECK(r.x() == 9 * term.cellWidthPx());
     CHECK(r.y() == 4 * term.cellHeightPx());
@@ -165,7 +217,12 @@ int main(int argc, char **argv) {
         commit.setCommitString(QStringLiteral("你好"));
         QApplication::sendEvent(&t2, &commit);
         t2.feed("\x1b[?25h\x1b[3;6H");
-        QApplication::processEvents();
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 150)
+                QApplication::processEvents(
+                    QEventLoop::AllEvents, 20);
+        }
         t2.repaint();
         r = query2();
         CHECK(r.x() == 5 * t2.cellWidthPx());
@@ -184,7 +241,12 @@ int main(int argc, char **argv) {
             QStringLiteral(""), QList<QInputMethodEvent::Attribute>());
         QApplication::sendEvent(&t2, &cancel);
         t2.feed("\x1b[?25h\x1b[4;4H");
-        QApplication::processEvents();
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 150)
+                QApplication::processEvents(
+                    QEventLoop::AllEvents, 20);
+        }
         t2.repaint();
         r = query2();
         CHECK(r.x() == 3 * t2.cellWidthPx());

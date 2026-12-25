@@ -543,7 +543,7 @@ void MainWindow::openSettings(int page) {
         QSignalBlocker blocker(directTable);
         directTable->setRowCount(0);
         directTableHosts_.clear();
-        for (const QJsonObject &h : orderedHosts()) {
+        for (const QJsonObject &h : orderedHosts(true)) {
             QString id = h["id"].toString();
             int r = directTable->rowCount();
             directTable->insertRow(r);

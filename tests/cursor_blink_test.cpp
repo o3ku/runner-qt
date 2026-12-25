@@ -11,6 +11,7 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <cmath>
 #include <cstdio>
+#include "cursor_state.h"
 #include "terminal.h"
 
 static int failures = 0;
@@ -98,7 +99,7 @@ int main(int argc, char **argv) {
     // Hidden cursor over plain text is not a fake cursor:
     // the cell must not blink (less/htop hide the cursor).
     term.feed("\x1b[2J\x1b[Hhi \x1b[?25l\x1b[1;3H");
-    pump(50);
+    pump(450); // latch hold (260ms) releases: genuine plain cell
     QColor plainA = cursorCell();
     pump(600);
     QColor plainB = cursorCell();
@@ -146,7 +147,8 @@ int main(int argc, char **argv) {
     // via DECSET 2031 must get CSI ?997 on a light/dark flip.
     {
         QByteArray replies;
-        QObject::connect(&term, &TerminalWidget::inputBytes,
+        auto repliesConn = QObject::connect(
+            &term, &TerminalWidget::inputBytes,
                          [&replies](const QByteArray &d) {
                              replies += d;
                          });
@@ -169,6 +171,7 @@ int main(int argc, char **argv) {
         term.setPalette(session_actions_logic::oneHalfDarkPalette());
         QApplication::processEvents();
         CHECK(replies.contains("\x1b[?997;1n")); // flip to dark
+        QObject::disconnect(repliesConn); // replies dies here
     }
 
     // Dark faint must stay readable on #40434B (boss: pi 》
@@ -236,6 +239,7 @@ int main(int argc, char **argv) {
             settings2.cursorBlink = false;
             term.applySettings(settings2);
             term.setPalette(session_actions_logic::Palette{});
+            pump(450); // release any cursor latch hold
             term.feed("\x1b[?25l\x1b[2J\x1b[Habcdefghijklmnop");
             pump(50);
             QImage plain = term.grab().toImage();
@@ -249,10 +253,19 @@ int main(int argc, char **argv) {
             // Compare from col 4 rightward (clear of cursor
             // cell + its bg edge), first two rows of cells.
             bool same = true;
+            int diffX = -1, diffY = -1;
             for (int y = 0; y < 2 * 24 && y < plain.height(); ++y)
                 for (int x = 4 * cw; x < plain.width(); ++x)
-                    if (plain.pixel(x, y) != withCursor.pixel(x, y))
+                    if (plain.pixel(x, y) != withCursor.pixel(x, y)) {
+                        if (same) { diffX = x; diffY = y; }
                         same = false;
+                    }
+            if (!same)
+                std::printf("segmentation diff at %d,%d cw=%d "
+                            "plain=%08x cursor=%08x\n",
+                            diffX, diffY, cw,
+                            plain.pixel(diffX, diffY),
+                            withCursor.pixel(diffX, diffY));
             CHECK(same);
         }
     }
@@ -262,6 +275,7 @@ int main(int argc, char **argv) {
     // horizontal stroke). Cell edges stay background, centre
     // carries ink.
     {
+        pump(450);
         term.feed("\x1b[?25l\x1b[2J\x1b[Ha-b");
         pump(50);
         QImage img = term.grab().toImage();
@@ -287,6 +301,11 @@ int main(int argc, char **argv) {
         st.cursorBlink = false;
         st.cursorStyle = 2; // bar
         term.applySettings(st);
+        // Explicit dark palette: defaultPalette follows the
+        // system theme, which differs CI vs local.
+        term.setPalette(
+            session_actions_logic::oneHalfDarkPalette());
+        pump(450);
         term.feed("\x1b[?25h\x1b[2J\x1b[Hhi\x1b[2 q");
         pump(50);
         QImage img = term.grab().toImage();
@@ -303,6 +322,8 @@ int main(int argc, char **argv) {
         QColor bar = img.pixelColor(2 * cw, 4);
         CHECK(bar != bgc); // bar drawn at cell left edge
         // Dark palette still active here: brand dark variant.
+        std::printf("fake bar colour %s bg %s\n",
+                    qPrintable(bar.name()), qPrintable(bgc.name()));
         CHECK(bar == QColor(0xf5, 0x9e, 0x0b));
         // Underline style on fake cursor: centre bg, bottom ink.
         st.cursorStyle = 1;
@@ -334,6 +355,8 @@ int main(int argc, char **argv) {
         st.cursorBlink = false;
         st.cursorStyle = 0;
         term.applySettings(st);
+        term.setPalette(session_actions_logic::Palette{});
+        pump(450);
         term.feed("\x1b[?25l\x1b[2J\x1b[H"
                   "\xe4\xb8\xad\xe6\x96\x87" "abcdefghij");
         pump(50);
@@ -349,6 +372,85 @@ int main(int argc, char **argv) {
                 if (plain.pixel(x, y) != withCursor.pixel(x, y))
                     same = false;
         CHECK(same);
+    }
+
+
+    // Cursor latch pure logic (boss 2026-12-25 streaming
+    // bar<->block flicker): transient miss / visible excursion
+    // holds Fake; sustained evidence releases.
+    {
+        using namespace cursorstate;
+        CursorLatch latch;
+        auto d = latch.observe(0, false, true, 5, 20, true, true, 1);
+        CHECK(d.render == Render::Fake && d.event == Event::Latched);
+        // Mid-redraw miss frames at 60fps: still Fake.
+        for (int i = 1; i <= 6; ++i) {
+            d = latch.observe(i * 16, false, true, 5, 20, true,
+                              false, 1);
+            CHECK(d.render == Render::Fake);
+        }
+        // Detection again refreshes.
+        d = latch.observe(120, false, true, 5, 20, true, true, 1);
+        CHECK(d.render == Render::Fake && latch.misses == 0);
+        // Visible excursion to the right edge: suppressed,
+        // fake stays at the latched cell.
+        d = latch.observe(140, true, true, 79, 0, false, false, 1);
+        CHECK(d.render == Render::Fake && d.x == 5 && d.y == 20);
+        CHECK(d.recheckMs > 0);
+        // Back to hidden fake: no release happened.
+        d = latch.observe(160, false, true, 5, 20, true, true, 1);
+        CHECK(d.render == Render::Fake && latch.latched);
+        // Sustained visible (back at shell prompt): releases.
+        d = latch.observe(200, true, true, 5, 20, false, false, 1);
+        CHECK(d.render == Render::Fake);
+        d = latch.observe(200 + kHoldMs + 10, true, true, 5, 20,
+                          false, false, 1);
+        CHECK(d.render == Render::Hardware && !latch.latched);
+        // Sustained plain hidden cell (pager): releases to None.
+        latch.observe(1000, false, true, 5, 20, true, true, 1);
+        for (int i = 1; i <= kMissLimit; ++i)
+            d = latch.observe(1000 + i * 80, false, true, 5, 20,
+                              true, false, 1);
+        CHECK(d.render == Render::None && !latch.latched);
+        // Unlatched hardware cursor is immediate (shell).
+        d = latch.observe(2000, true, true, 3, 4, false, false, 1);
+        CHECK(d.render == Render::Hardware && d.x == 3);
+    }
+
+    // Widget streaming flicker: bar style + fake cursor, then
+    // a mid-redraw frame where the inverse cell is momentarily
+    // plain, then a visible-cursor excursion frame. The input
+    // cell must stay bar (centre bg) in every frame -- never
+    // the inverse/brand block.
+    {
+        auto st = term.settings();
+        st.cursorBlink = false;
+        st.cursorStyle = 2; // bar (boss config)
+        term.applySettings(st);
+        term.feed("\x1b[?25h\x1b[2J\x1b[Hhi\x1b[7m \x1b[27m"
+                  "\x1b[?25l\x1b[1;3H");
+        pump(50);
+        QImage img = term.grab().toImage();
+        int cw = term.cellWidthPx();
+        QColor bgc = img.pixelColor(10 * cw, 2);
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        // Transient plain cell (redraw split across chunks).
+        term.feed("\x1b[1;3H \x1b[1;3H");
+        term.repaint();
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        CHECK(img.pixelColor(2 * cw, 4) != bgc); // bar still drawn
+        // Visible excursion to the right edge.
+        term.feed("\x1b[?25h\x1b[1;40H");
+        term.repaint();
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        CHECK(img.pixelColor(2 * cw, 4) != bgc);
+        // Redraw completes: inverse cell back, still bar.
+        term.feed("\x1b[1;3H\x1b[7m \x1b[27m\x1b[?25l\x1b[1;3H");
+        term.repaint();
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
     }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);

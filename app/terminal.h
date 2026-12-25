@@ -11,6 +11,7 @@
 #include <cmath>
 #include <optional>
 
+#include "cursor_state.h"
 #include "ime_state.h"
 #include "inline_image.h"
 #include "path_detect.h"
@@ -261,17 +262,26 @@ private:
     Settings settings_;
     int effectiveScrollbackLines_ = 10000; // see setScrollbackBudget
     QVector<uint32_t> wordBoundary_; // cached delimiter scalars
-    bool blinkPhase_ = true;
+    // Blink phase is derived from elapsed time (never a
+    // toggle counter a delayed/coalesced timer can skew);
+    // applySettings re-bases the epoch so the cursor shows
+    // immediately after a toggle. blinkTimer_ only schedules
+    // the repaint that flips the derived phase.
+    qint64 blinkEpochMs_ = 0;
     QTimer *blinkTimer_ = nullptr;
-    // App-drawn ("fake") cursor: agent TUIs (pi) hide the
-    // hardware cursor (DECTCEM) and paint their own inverse /
-    // bg-coloured cell at the parked cursor position, so the
-    // user's blink setting never reached it (boss report
-    // v0.23.7: agent page steady, terminal blinks). Captured
-    // during row collection (blink-only paints collect no
-    // rows); the off phase erases it back to plain text.
-    bool fakeCursor_ = false;
-    int fakeCursorX_ = 0, fakeCursorY_ = 0, fakeCursorCols_ = 1;
+    // Held-latch / pending-anchor recheck (cursor_state.h,
+    // ime_state.h): one timer, re-armed by whichever state
+    // machine asked for a deadline repaint/re-sample.
+    QTimer *cursorRecheckTimer_ = nullptr;
+    // App-drawn ("fake") cursor latch (cursor_state.h): agent
+    // TUIs (pi) hide the hardware cursor (DECTCEM) and paint
+    // their own inverse / bg-coloured cell at the parked
+    // position. Detection is per-paint during row collection,
+    // but the latch holds the render decision through
+    // transient mid-redraw misses/excursions so streaming
+    // cannot flicker bar<->block (boss 2026-12-25).
+    cursorstate::CursorLatch cursorLatch_;
+    qint64 lastCursorHeldLogMs_ = -10000; // held-log throttle
     qint64 bellFlashUntilMs_ = 0;
     PerfStats perf_;
     bool localHost_ = false;
@@ -399,11 +409,11 @@ private:
     void sendFocus(bool gained);
 
     // Selection / clipboard / paste.
-    void refreshCursorPosition(); // render-state cursor -> cursorCol_/Row_
+    bool refreshCursorPosition(); // render-state cursor -> IME sample; true if anchor moved
     // Record one render-state cursor sample into the IME
     // state machine (anchor rules live there).
     void imeNotify(const char *why); // log + IME re-query
-    void noteCursor(bool visible, bool inViewport, int x, int y);
+    bool noteCursor(bool visible, bool inViewport, int x, int y);
     void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);
     void gestureDrag(const QPoint &pos);

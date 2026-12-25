@@ -788,6 +788,13 @@ impl Session {
                 if let Some((session, c, r)) = flush {
                     self.send_resize(&session, subscriber, c, r);
                 }
+                if !self.attaches.contains_key(&id) {
+                    // Snapshot for an attach we no longer track
+                    // (superseded/detached): log the discriminator
+                    // instead of silently dropping content.
+                    diag(&format!(
+                        "snapshot header for unknown attach id={id} format={format} unavailable={unavailable} cols={cols} rows={rows}"));
+                }
             }
             SNAPSHOT_DATA => {
                 let mut bin = Binary(&frame.payload);
@@ -807,8 +814,22 @@ impl Session {
                             meta["data"] = json!(B64.encode(&attach.snapshot_buf));
                             attach.snapshot_buf.clear();
                             crate::emit(meta);
+                        } else {
+                            // Data without a header: the pane
+                            // would stay blank; surface an attach
+                            // error so Qt retries instead.
+                            diag(&format!(
+                                "snapshot data without header session={} bytes={}",
+                                attach.session,
+                                attach.snapshot_buf.len()));
+                            attach.snapshot_buf.clear();
+                            emit_error("attach",
+                                "本机会话快照不完整，正在重试…");
                         }
                     }
+                } else if last {
+                    diag(&format!(
+                        "snapshot data for unknown attach id={id}"));
                 }
             }
             OUTPUT => {

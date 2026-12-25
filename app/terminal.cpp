@@ -222,7 +222,8 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
     blinkTimer_ = new QTimer(this);
     blinkTimer_->setInterval(530);
     connect(blinkTimer_, &QTimer::timeout, this, [this] {
-        blinkPhase_ = !blinkPhase_;
+        // Phase is time-derived in paint; this tick only
+        // schedules the repaint that shows the flip.
         // Not hasFocus(): in the real window keyboard focus often
         // sits on the titlebar/MainWindow while this pane is the
         // active one, which silently froze the blink (boss report
@@ -231,6 +232,19 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
         if (isVisible() && settings_.cursorBlink) update();
     });
     blinkTimer_->start();
+    cursorRecheckTimer_ = new QTimer(this);
+    cursorRecheckTimer_->setSingleShot(true);
+    connect(cursorRecheckTimer_, &QTimer::timeout, this, [this] {
+        // Deadline for a held cursor latch and/or a pending
+        // IME anchor candidate: re-sample (confirms a stable
+        // pending cell), then repaint (releases a held latch
+        // whose evidence stayed sustained).
+        if (refreshCursorPosition() && hasFocus() &&
+            !ime_.composing() && !ime_.suspended())
+            QGuiApplication::inputMethod()->update(
+                Qt::ImCursorRectangle);
+        update();
+    });
     feedUpdateTimer_ = new QTimer(this);
     feedUpdateTimer_->setSingleShot(true);
     connect(feedUpdateTimer_, &QTimer::timeout, this, [this] {
@@ -393,7 +407,7 @@ void TerminalWidget::applySettings(const Settings &settings) {
             qMin(effectiveScrollbackLines_, settings.scrollbackLines);
     settings_ = settings;
     settingsCache() = settings; // keep loadSettings() current
-    blinkPhase_ = true; // cursor visible immediately after toggle
+    blinkEpochMs_ = animClock_.elapsed(); // visible phase now
     if (blinkTimer_) blinkTimer_->start(); // phase from toggle
     wordBoundary_ = worddelimiters::codepoints(settings_.wordDelimiters);
     autoCopy_ = settings.copyOnSelect;
@@ -596,6 +610,7 @@ void TerminalWidget::resetTerminal() {
     inlineImages_.clear();
     kittyCache_.clear();
     preceding_.clear();
+    cursorLatch_.reset();
     ime_.reset();
     imeNotify("reset");
     hoverLink_ = LinkSpan();
@@ -677,6 +692,7 @@ bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
     inlineImages_.clear();
     kittyCache_.clear();
     preceding_.clear();
+    cursorLatch_.reset();
     ime_.reset();
     imeNotify("reset");
     hoverLink_ = LinkSpan();
@@ -816,8 +832,9 @@ void TerminalWidget::feed(const QByteArray &data, bool countPerf) {
         // While composing, output must not move the candidate
         // window: no refresh, no IME notification; the anchor
         // stays frozen (inputMethodQuery) until commit/cancel.
-        refreshCursorPosition();
-        QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
+        if (refreshCursorPosition())
+            QGuiApplication::inputMethod()->update(
+                Qt::ImCursorRectangle);
     }
 }
 
@@ -844,6 +861,8 @@ void TerminalWidget::updateRenderState() {
     if (dirty != GHOSTTY_RENDER_STATE_DIRTY_PARTIAL) return;
     if (pendingDirtyRows_.size() != rows_)
         pendingDirtyRows_ = QVector<bool>(rows_, false);
+    bool detectedKnown = false, detectedFake = false;
+    int detectedCols = 1;
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                              &rowIter_);
@@ -863,32 +882,59 @@ void TerminalWidget::updateRenderState() {
     ghostty_render_state_clean(render_);
 }
 
-void TerminalWidget::noteCursor(bool visible, bool inViewport,
+bool TerminalWidget::noteCursor(bool visible, bool inViewport,
                                 int x, int y) {
     cursorInViewport_ = inViewport;
-    if (!inViewport) return; // hidden/scrolled: keep last cell
+    if (!inViewport) return false; // hidden/scrolled: keep cell
     // Wrap-pending cursor can sit one column past the last
     // cell; clamp so the IME anchor never leaves the widget.
     cursorCol_ = qBound(0, x, qMax(0, cols_ - 1));
     cursorRow_ = qBound(0, y, qMax(0, rows_ - 1));
-    // Feed the sample to the IME state machine: visibility is
-    // irrelevant (pi parks its hidden cursor at the input
-    // line); wrap-pending and mid-composition samples never
-    // move the anchor (rules in ime_state.h).
-    (void)visible;
-    ime_.cursorSample(cursorCol_, cursorRow_, true, x >= cols_);
+    // While a fake cursor is latched, a VISIBLE hardware
+    // cursor is a mid-redraw excursion (or the first frames
+    // back at a prompt): never an IME anchor sample. A hidden
+    // parked sample is the input cell itself -- trusted, it
+    // follows the input box through streaming scroll.
+    if (cursorLatch_.latched && visible) return false;
+    const bool trusted = cursorLatch_.latched && !visible;
+    const bool moved = ime_.cursorSample(
+        cursorCol_, cursorRow_, true, x >= cols_,
+        animClock_.elapsed(), trusted);
+    if (ime_.lastSampleEvent != imestate::SampleEvent::None) {
+        ime_log::write(QStringLiteral(
+                           "term anchor-%1 sample=(%2,%3) "
+                           "anchor=(%4,%5) pending=(%6,%7) "
+                           "visible=%8 latched=%9 state=%10")
+                           .arg(ime_.lastSampleEvent ==
+                                        imestate::SampleEvent::Pending
+                                    ? QStringLiteral("pending")
+                                : ime_.lastSampleEvent ==
+                                        imestate::SampleEvent::Confirmed
+                                    ? QStringLiteral("confirmed")
+                                    : QStringLiteral("rejected"))
+                           .arg(cursorCol_).arg(cursorRow_)
+                           .arg(ime_.anchorCol).arg(ime_.anchorRow)
+                           .arg(ime_.pendingCol).arg(ime_.pendingRow)
+                           .arg(visible).arg(cursorLatch_.latched)
+                           .arg(QLatin1String(
+                               imestate::stateName(ime_.state))));
+    }
+    if (ime_.pendingValid && cursorRecheckTimer_ &&
+        !cursorRecheckTimer_->isActive())
+        cursorRecheckTimer_->start(int(imestate::kConfirmMs) + 10);
+    return moved;
 }
 
-void TerminalWidget::refreshCursorPosition() {
-    if (!render_ || !term_) return;
+bool TerminalWidget::refreshCursorPosition() {
+    if (!render_ || !term_) return false;
     updateRenderState();
     GhosttyRenderStateCursor cursor{};
     cursor.size = sizeof(cursor);
     if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
                                  &cursor) != GHOSTTY_SUCCESS)
-        return;
-    noteCursor(cursor.visible, cursor.viewport_has_value,
-               int(cursor.viewport_x), int(cursor.viewport_y));
+        return false;
+    return noteCursor(cursor.visible, cursor.viewport_has_value,
+                      int(cursor.viewport_x), int(cursor.viewport_y));
 }
 
 void TerminalWidget::scheduleFeedUpdate() {
@@ -917,6 +963,7 @@ void TerminalWidget::showEvent(QShowEvent *event) {
     // Tab switch: re-sample + re-query so the next composition
     // anchors in THIS pane, not the previously shown one.
     refreshCursorPosition();
+    ime_.confirmPending();
     if (!ime_.suspended()) imeNotify("show");
     update();
 }
@@ -966,6 +1013,7 @@ void TerminalWidget::scrollToBottom() {
     v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
     ghostty_terminal_scroll_viewport(term_, v);
     refreshCursorPosition();
+    ime_.confirmPending(); // explicit pin: sample is final
 }
 
 
@@ -1437,10 +1485,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     cursor.size = sizeof(cursor);
     ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
                              &cursor);
-    noteCursor(cursor.visible, cursor.viewport_has_value,
-               int(cursor.viewport_x), int(cursor.viewport_y));
-    if (cursor.visible) fakeCursor_ = false;
-    // Hidden/scrolled cursor: keep last-known-good position.
+    if (noteCursor(cursor.visible, cursor.viewport_has_value,
+                   int(cursor.viewport_x), int(cursor.viewport_y)) &&
+        hasFocus() && !ime_.composing() && !ime_.suspended())
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
 
     // Dirty-row decision (see terminal.h): full redraw on any
     // invalidation, with images present (their layers span
@@ -1478,6 +1527,27 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                 if (dy >= -1 && dy <= 1) rowsToPaint[ry] = true;
             }
         }
+    }
+    // The cursor row (and the latched fake-cursor row) is
+    // always collected AND painted while a fake cursor may be
+    // present: detection must be fresh every paint, and the
+    // cached inverse block must never survive a paint whose
+    // overlay decision changed. (Previously a dirty band
+    // could collect the row at dy=2 without painting it, so
+    // detection and cache disagreed for a frame.)
+    if (!fullPaint &&
+        (cursorLatch_.latched ||
+         (!cursor.visible && cursor.viewport_has_value))) {
+        auto forceRow = [&](int ry) {
+            if (ry < 0 || ry >= rows_) return;
+            rowsToPaint[ry] = true;
+            for (int dy = -1; dy <= 1; ++dy)
+                if (ry + dy >= 0 && ry + dy < rows_)
+                    rowsToCollect[ry + dy] = true;
+        };
+        if (cursor.viewport_has_value)
+            forceRow(int(cursor.viewport_y));
+        if (cursorLatch_.latched) forceRow(cursorLatch_.y);
     }
     auto bandRegion = [&](const QVector<bool> &rows) {
         QRegion region;
@@ -1534,6 +1604,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     QVector<LineSeg> lines;
     runs.reserve(rows_ * 8);
 
+    bool detectedKnown = false, detectedFake = false;
+    int detectedCols = 1;
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                              &rowIter_);
@@ -1589,11 +1661,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             if (!cursor.visible && cursor.viewport_has_value &&
                 viewportY == int(cursor.viewport_y) &&
                 x == int(cursor.viewport_x)) {
-                fakeCursor_ = (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) ||
-                              drawBg != bg;
-                fakeCursorX_ = x;
-                fakeCursorY_ = viewportY;
-                fakeCursorCols_ = cellCols;
+                detectedKnown = true;
+                detectedFake =
+                    (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) ||
+                    drawBg != bg;
+                detectedCols = cellCols;
             }
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = selection;
@@ -1890,35 +1962,67 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                                    cellRect.width(), 2),
                              cursorColor);
     };
-    // Fake cursor (agent TUI inverse cell, hardware hidden):
-    // pi draws a block in its own colours regardless of
-    // settings, so repaint it under user control: bar /
-    // underline erase the inverse cell back to bg + plain
-    // glyph and draw the user's style; block repaints the
-    // cell in the default brand cursor colour; blink-off
-    // erases to bg + plain glyph either way.
-    if (!cursor.visible && fakeCursor_ &&
-        (hasFocus() || isActiveWindow()) &&
-        cursor.viewport_has_value &&
-        fakeCursorX_ == int(cursor.viewport_x) &&
-        fakeCursorY_ == int(cursor.viewport_y)) {
-        QRect cellRect = cellRectPx(fakeCursorX_, fakeCursorY_,
-                                    fakeCursorCols_);
-        const bool blinkOff = effectiveBlink && !blinkPhase_;
-        if (blinkOff || userStyle != 0) {
+    // Fake/hardware cursor decision from the latch
+    // (cursor_state.h): transient detection misses and
+    // hardware excursions during streaming hold the fake
+    // render; sustained evidence releases it. Blink phase is
+    // time-derived, so a coalesced timer cannot skew it.
+    const bool blinkPhase =
+        ((animClock_.elapsed() - blinkEpochMs_) / 530) % 2 == 0;
+    const cursorstate::Decision cursorDecision =
+        cursorLatch_.observe(animClock_.elapsed(), cursor.visible,
+                             cursor.viewport_has_value,
+                             int(cursor.viewport_x),
+                             int(cursor.viewport_y), detectedKnown,
+                             detectedFake, detectedCols);
+    const bool heldEvent =
+        cursorDecision.event == cursorstate::Event::HeldMiss ||
+        cursorDecision.event == cursorstate::Event::HeldVisible;
+    if (cursorDecision.event != cursorstate::Event::None &&
+        (!heldEvent ||
+         animClock_.elapsed() - lastCursorHeldLogMs_ >= 1000)) {
+        if (heldEvent) lastCursorHeldLogMs_ = animClock_.elapsed();
+        ime_log::write(QStringLiteral(
+                           "term cursor-%1 at=(%2,%3) visible=%4 "
+                           "detected=%5/%6")
+                           .arg(QLatin1String(cursorstate::eventName(
+                               cursorDecision.event)))
+                           .arg(cursorDecision.x).arg(cursorDecision.y)
+                           .arg(cursor.visible).arg(detectedKnown)
+                           .arg(detectedFake));
+    }
+    if (cursorDecision.recheckMs > 0 && cursorRecheckTimer_ &&
+        !cursorRecheckTimer_->isActive())
+        cursorRecheckTimer_->start(cursorDecision.recheckMs);
+    const bool blinkOff = effectiveBlink && !blinkPhase;
+    if ((hasFocus() || isActiveWindow()) && !blinkOff &&
+        cursorDecision.render == cursorstate::Render::Fake) {
+        QRect cellRect = cellRectPx(cursorDecision.x,
+                                    cursorDecision.y,
+                                    cursorDecision.cols);
+        if (userStyle != 0) {
             painter.fillRect(cellRect, bg);
-            drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect, fg);
-            if (!blinkOff) drawStyleCursor(cellRect);
+            drawPlainGlyph(cursorDecision.x, cursorDecision.y,
+                           cellRect, fg);
+            drawStyleCursor(cellRect);
         } else {
             painter.fillRect(cellRect, cursorColor);
-            drawPlainGlyph(fakeCursorX_, fakeCursorY_, cellRect,
-                           toQColor(pal.cursorAccent));
+            drawPlainGlyph(cursorDecision.x, cursorDecision.y,
+                           cellRect, toQColor(pal.cursorAccent));
         }
+    } else if ((hasFocus() || isActiveWindow()) && blinkOff &&
+               cursorDecision.render == cursorstate::Render::Fake) {
+        // Blink off-phase: erase the inverse block to plain.
+        QRect cellRect = cellRectPx(cursorDecision.x,
+                                    cursorDecision.y,
+                                    cursorDecision.cols);
+        painter.fillRect(cellRect, bg);
+        drawPlainGlyph(cursorDecision.x, cursorDecision.y,
+                       cellRect, fg);
     }
-    if (cursor.visible && cursor.viewport_has_value &&
-        (hasFocus() || isActiveWindow()) &&
-        !(effectiveBlink && !blinkPhase_)) {
-        int cx = cursor.viewport_x, cy = cursor.viewport_y;
+    if (cursorDecision.render == cursorstate::Render::Hardware &&
+        (hasFocus() || isActiveWindow()) && !blinkOff) {
+        int cx = cursorDecision.x, cy = cursorDecision.y;
         QRect cellRect = cellRectPx(cx, cy);
         if (userStyle != 0) {
             drawStyleCursor(cellRect);
@@ -2188,9 +2292,9 @@ void TerminalWidget::setImeSuspended(bool suspended) {
 
 void TerminalWidget::focusInEvent(QFocusEvent *event) {
     QWidget::focusInEvent(event);
-    blinkPhase_ = true;
     sendFocus(true);
     refreshCursorPosition();
+    ime_.confirmPending();
     imeNotify("focus-in");
     update();
 }

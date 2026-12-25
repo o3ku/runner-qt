@@ -287,6 +287,7 @@ struct SessionPane : QWidget {
     bool attached = false;  // attach sent to the host
     bool snapshotSeen = false; // snapshot/output actually arrived
     bool placeholderShown = false; // terminal holds only the note
+    bool hadSnapshot = false; // content shown at least once
     QString placeholderNote;       // dedup: same note, no re-feed
     qint64 attachSentAt = 0;   // ms epoch of last attach attempt
     int attachErrorRetries = 0; // attach-error retries this attach
@@ -1328,8 +1329,16 @@ private:
     // fire, so Alt+F in the find bar still edits text;
     // a modal dialog (Settings, PIN, ...) disables them all.
     // The full list is documented in Settings -> 关于.
-    QVector<QJsonObject> orderedHosts();
+    // includeHidden keeps hub-self / same-machine hub rows for
+    // the account page (pairing management); picker/palette
+    // hide them while the local node replaces them.
+    QVector<QJsonObject> orderedHosts(bool includeHidden = false);
     bool hostIsSelf(const QJsonObject &host) const;
+    // Same physical daemon as the local node: hub self, or a
+    // hub host whose overview shares session ids with the
+    // local overview (session ids are globally unique, so one
+    // overlap proves the same runnerd behind both paths).
+    bool hostIsLocalDuplicate(const QJsonObject &host) const;
     // Sessions of one node in picker order: overall status
     // priority (needsYou/unread, working/starting, idle, error,
     // stopped last), agents before terminals and title only as

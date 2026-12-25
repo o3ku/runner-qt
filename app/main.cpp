@@ -354,6 +354,13 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                                    pane->attachSentAt
                              : -1));
             }
+            create_log::write(QStringLiteral(
+                "snapshot host=%1 session=%2 format=%3 "
+                "unavailable=%4 bytes=%5")
+                .arg(host, pane->session.left(8),
+                     ev["format"].toString())
+                .arg(ev["unavailable"].toBool())
+                .arg(ev["data"].toString().size() * 3 / 4));
             QByteArray data = QByteArray::fromBase64(ev["data"].toString().toLatin1());
             int unfinished = qBound(0, ev["unfinishedLen"].toInt(), int(data.size()));
             pane->term->syncGrid();
@@ -373,6 +380,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             if (ev["format"].toString() == "ghostty") {
                 pane->attached = true;
                 pane->snapshotSeen = true;
+                pane->hadSnapshot = true;
                 pane->attachErrorRetries = 0;
                 pane->clearPlaceholder();
                 resendViewport(pane);
@@ -389,6 +397,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             pane->term->scrollToBottom();
             pane->attached = true;
             pane->snapshotSeen = true;
+            pane->hadSnapshot = true;
             pane->attachErrorRetries = 0;
             pane->clearPlaceholder();
             resendViewport(pane);
@@ -412,9 +421,20 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             // output is dropped (snapshot on activation is
             // authoritative), keeping feed/paint at zero.
             if (!paneInCurrentTab(pane)) return;
-            pane->snapshotSeen = true;
-            pane->attachErrorRetries = 0;
-            pane->clearPlaceholder();
+            // Output is NOT a snapshot: marking snapshotSeen
+            // here disabled the attach retry and left a pane
+            // blank forever when the snapshot was lost but
+            // output kept trickling (local blank report).
+            // Feed it (the snapshot resets when it lands) and
+            // keep the loading placeholder until then.
+            if (!pane->snapshotSeen) {
+                create_log::write(QStringLiteral(
+                    "output-before-snapshot host=%1 session=%2")
+                    .arg(host, pane->session.left(8)));
+            } else {
+                pane->attachErrorRetries = 0;
+                pane->clearPlaceholder();
+            }
             pane->term->feed(QByteArray::fromBase64(ev["data"].toString().toLatin1()));
         }
     } else if (type == "closed") {
@@ -2110,13 +2130,17 @@ const ChatInfo *MainWindow::missionOpenTarget(const QString &host,
     return lead ? lead : first;
 }
 
-QVector<QJsonObject> MainWindow::orderedHosts() {
+QVector<QJsonObject> MainWindow::orderedHosts(bool includeHidden) {
     QVector<QJsonObject> ordered;
     for (const auto &v : hosts_) {
         QJsonObject host = v.toObject();
         // The local runnerd node replaces the hub self node
-        // (which has no sessions) while local connect is on.
-        if (localEnabled_ && hostIsSelf(host)) continue;
+        // and the same machine's hub path while local connect
+        // is on: one machine, one group （本机直连）. The
+        // account page keeps the rows for pairing management.
+        if (!includeHidden && localEnabled_ &&
+            hostIsLocalDuplicate(host))
+            continue;
         ordered.append(host);
     }
     if (localEnabled_) {
@@ -2140,8 +2164,35 @@ QVector<QJsonObject> MainWindow::orderedHosts() {
 }
 
 bool MainWindow::hostIsSelf(const QJsonObject &host) const {
-    return host["self"].toBool() ||
-           host["id"].toString() == selfId_;
+    if (host["self"].toBool()) return true;
+    if (selfId_.isEmpty()) return false;
+    // Hub host ids come in several shapes (numeric relay id,
+    // fingerprint, relay aliases); our enrollment host_id may
+    // match any of them, not only "id".
+    if (host["id"].toString() == selfId_ ||
+        host["fingerprint"].toString() == selfId_)
+        return true;
+    for (const QJsonValue &alias :
+         host["relayHostAliases"].toArray())
+        if (alias.toString() == selfId_) return true;
+    return false;
+}
+
+bool MainWindow::hostIsLocalDuplicate(
+        const QJsonObject &host) const {
+    if (hostIsSelf(host)) return true;
+    const QString id = host["id"].toString();
+    if (id.isEmpty() || id == "local") return false;
+    const QVector<ChatInfo> localChats =
+        chatsByHost_.value("local");
+    if (localChats.isEmpty()) return false;
+    QSet<QString> localSessions;
+    for (const ChatInfo &chat : localChats)
+        if (!chat.session.isEmpty())
+            localSessions.insert(chat.session);
+    for (const ChatInfo &chat : chatsByHost_.value(id))
+        if (localSessions.contains(chat.session)) return true;
+    return false;
 }
 
 QVector<ChatInfo> MainWindow::sessionsOf(const QString &host) {
@@ -2593,6 +2644,15 @@ bool MainWindow::attachPane(SessionPane *pane) {
     pane->attached = true;
     pane->snapshotSeen = false;
     pane->attachSentAt = QDateTime::currentMSecsSinceEpoch();
+    // A fresh pane has no content until the snapshot lands;
+    // show that state instead of a blank pane with only a
+    // blinking cursor (local-open report). Panes re-attaching
+    // with content keep showing it.
+    if (pane->placeholderShown || !pane->hadSnapshot)
+        pane->showPlaceholder(
+            pane->host == "local"
+                ? "正在加载本机会话…"
+                : "正在加载会话…");
     if (perf_log::enabled()) {
         ++perfAttachCount_;
         perf_log::write(QStringLiteral(
