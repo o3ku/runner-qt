@@ -776,7 +776,6 @@ public:
         termFont_ = QFont("Cascadia Mono", 11);
         // Already loaded with the rest of the terminal settings
         // (member init); no second QSettings read at startup.
-        autoCopy_ = termSettings_.copyOnSelect;
         centerStack_ = new QStackedWidget(this);
         auto *empty = new QWidget(centerStack_);
         empty->setObjectName("emptyCenter");
@@ -859,7 +858,13 @@ public:
         auto *flash = new QTimer(this);
         connect(flash, &QTimer::timeout, this, [this] {
             flashOn_ = !flashOn_;
-            if (picker_) refreshPicker(); // starting icons flash
+            if (picker_) {
+                bool anyStarting = false;
+                for (const auto &chats : chatsByHost_)
+                    for (const auto &c : chats)
+                        if (c.status == "starting") anyStarting = true;
+                if (anyStarting) refreshPicker();
+            }
             // "starting" panes flash their tab dot/header too.
             for (int i = 0; i < tabPages_.size(); ++i)
                 for (auto *pane : tabPages_[i]->panes)
@@ -938,7 +943,7 @@ public:
         uitheme::setDark(dark);
         syncDaemonPalette(dark);
         qApp->setStyleSheet(dark ? kDarkStyle : kLightStyle);
-        QPalette pal = qApp->palette();
+        QPalette pal = QApplication::style()->standardPalette();
         if (dark) {
             pal.setColor(QPalette::Window, QColor(0x34, 0x37, 0x3f));
             pal.setColor(QPalette::WindowText, uitheme::fg());
@@ -955,7 +960,6 @@ public:
         update();
     }
     void applyTerminalSettings() {
-        autoCopy_ = termSettings_.copyOnSelect;
         for (auto *tab : tabPages_)
             for (auto *pane : tab->panes) {
                 pane->term->applySettings(termSettings_);
@@ -1510,7 +1514,6 @@ private:
     // they survive tab close and restart (v0.22.0).
     QJsonObject tabPrefs_;
     QFont termFont_;
-    bool autoCopy_ = false;
     bool layoutRestored_ = false; // saveLayout guard during startup
     bool switchingTabs_ = false;  // reentrancy guard
     int tabSwitchGen_ = 0; // rapid-switch coalescing generation
@@ -1585,7 +1588,7 @@ private:
     bool followHostPalette_ =
         QSettings().value("terminal/followHostPalette", true).toBool();
     // Theme: 0 follow system, 1 light, 2 dark (One Half Dark).
-    int themeMode_ = QSettings().value("appearance/theme", 0).toInt();
+    int themeMode_ = qBound(0, QSettings().value("appearance/theme", 0).toInt(), 2);
     notify_logic::Tracker notifyTracker_;
     QString notifyHost_, notifySession_; // click target of last toast
     // ---- auto-update (GitHub Releases; see update_logic.h) ----
@@ -3131,9 +3134,14 @@ private:
                     applyTerminalSettings();
                 });
         tForm->addRow("行高", lineHeight);
-        addTermCheck("配色跟随主机", followHostPalette_,
-                     "terminal/followHostPalette",
-                     [this](bool on) { followHostPalette_ = on; });
+        auto *followCheck = addTermCheck(
+            "配色跟随主机（仅浅色远程节点）", followHostPalette_,
+            "terminal/followHostPalette",
+            [this](bool on) { followHostPalette_ = on; });
+        followCheck->setEnabled(!uitheme::dark());
+        followCheck->setToolTip(uitheme::dark()
+            ? "深色主题固定 One Half Dark，此项不生效"
+            : "远程主机配色覆盖本地浅色");
         groupHeading("光标");
         auto *cursorStyle = new QComboBox(termPage);
         cursorStyle->setFixedWidth(240);
@@ -5362,7 +5370,7 @@ private:
         if (kind == "palette-new") {
             QVector<PaletteItem> out;
             for (const PaletteItem &item : buildPaletteItems())
-                if (item.title.contains("新建")) out.append(item);
+                if (item.subtitle.startsWith("操作 · 新建")) out.append(item);
             return out;
         }
         return buildPaletteItems();
@@ -7286,6 +7294,7 @@ private:
             addDeferredAction(menu, runnerIcon("play.svg"), "恢复会话",
                            [this, chat] {
                 closePicker(false);
+                if (!ensureConnected(chat.host)) return;
                 if (SessionPane *pane =
                         paneFor(chat.host, chat.session)) {
                     pane->status = "starting";
@@ -7373,7 +7382,7 @@ private:
             addDeferredAction(menu, "删除（归档）…", [this, chat] {
                 if (framelessMessage(this, "删除",
                         "归档「" + chat.title + "」？",
-                        {"归档", "取消"}) == 0)
+                        {"归档", "取消"}) == 0 && ensureConnected(chat.host))
                     sendCommand({{"cmd", "deleteChat"},
                                  {"host", chat.host},
                                  {"tab", chat.tab},
