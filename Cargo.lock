@@ -619,9 +619,10 @@ dependencies = [
 
 [[package]]
 name = "runner-qt-core"
-version = "0.23.36"
+version = "0.23.37"
 dependencies = [
  "base64",
+ "cc",
  "curve25519-dalek",
  "rand 0.8.8",
  "serde",
@@ -630,6 +631,7 @@ dependencies = [
  "snow",
  "tungstenite",
  "ureq",
+ "windows-sys",
 ]
 
 [[package]]
