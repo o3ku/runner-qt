@@ -206,8 +206,10 @@ QVector<PaletteItem> MainWindow::buildSettingsItems() {
         item.subtitle = "设置";
         item.icon = runnerIcon("settings.svg");
         item.search = item.title + " settings 设置 " + cats[i] +
-            (i == settings_logic::kTerminalPage
-                 ? " 终端类型 terminal types shell PowerShell cmd"
+            (i == settings_logic::kGeneralPage
+                 ? " 外观 主题 字体 启动 恢复标签 appearance theme font startup"
+                 : i == settings_logic::kTerminalPage
+                       ? " 终端类型 terminal types shell PowerShell cmd"
                  : i == settings_logic::kAgentsPage
                        ? " agent agents 智能体 检测 自定义"
                        : "");

@@ -97,7 +97,9 @@ void MainWindow::openSettings(int page) {
     // the account page, not as its own category.
     // v0.21.0: 7 -> 5 pages; v0.23.6: 终端类型 moved from
     // 智能体 to the 终端 page; v0.23.9 nav order 终端/智能体/
-    // 账户/通知/关于; v0.23.10 快捷键 own page before 关于.
+    // 账户/通知/关于; v0.23.10 快捷键 own page before 关于;
+    // 2026-12-27 通用 page first, holding 外观 + 启动 (boss:
+    // they did not belong on the Terminal page).
     // Shape: settings_logic.h. Pages are
     // constructed below in dependency order and inserted at
     // their nav index.
@@ -208,21 +210,20 @@ void MainWindow::openSettings(int page) {
         *tableOut = table;
         return page;
     };
-    // 终端 page (scheme B, v0.23.9): 终端 groups first
-    // （字体与配色 -> 光标 -> 选择与粘贴 -> 其他）, then
-    // 终端类型， and 外观与启动 (merged v0.21.0) last.
-    // The appearance form is built here but only added to
-    // the layout at the bottom, below the terminal types.
-    auto *termContent = new QWidget(pages);
-    auto *termLayout = new QVBoxLayout(termContent);
-    termLayout->setContentsMargins(20, 16, 20, 16);
+    // 通用 page (2026-12-27): 外观 (theme + UI font) and 启动
+    // (restore tabs), moved off the Terminal page. Built first
+    // (nav index 0); the Terminal page follows below.
+    auto *generalContent = new QWidget(pages);
+    auto *generalLayout = new QVBoxLayout(generalContent);
+    generalLayout->setContentsMargins(20, 16, 20, 16);
+    generalLayout->addWidget(sectionHeading("外观", generalContent));
     auto *aForm = new QFormLayout;
     aForm->setContentsMargins(0, 0, 0, 0);
     aForm->setVerticalSpacing(8);
-    auto *uiFamily = new QFontComboBox(termContent);
+    auto *uiFamily = new QFontComboBox(generalContent);
     uiFamily->setFixedWidth(240);
     uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
-    auto *uiSize = new QSpinBox(termContent);
+    auto *uiSize = new QSpinBox(generalContent);
     uiSize->setFixedWidth(240);
     uiSize->setRange(8, 24);
     uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
@@ -238,7 +239,7 @@ void MainWindow::openSettings(int page) {
             [applyUiFont](const QFont &) { applyUiFont(); });
     connect(uiSize, &QSpinBox::valueChanged, this,
             [applyUiFont](int) { applyUiFont(); });
-    auto *themeCombo = new QComboBox(termContent);
+    auto *themeCombo = new QComboBox(generalContent);
     themeCombo->setFixedWidth(240);
     themeCombo->addItems({"跟随系统", "浅色", "深色（One Half Dark）"});
     themeCombo->setCurrentIndex(themeMode_);
@@ -252,19 +253,32 @@ void MainWindow::openSettings(int page) {
     auto *themeHint = new QLabel(
         "切换主题会把配色写入本机 Runner（daemon）并持久化，"
         "官方 Runner 与远程查看本机时也会受影响；远程节点的配色改不了。",
-        termContent);
+        generalContent);
     themeHint->setWordWrap(true);
     aForm->addRow(themeHint);
     aForm->addRow("界面字体", uiFamily);
     aForm->addRow("界面字号", uiSize);
-    auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", termContent);
+    auto *restoreCheck = new QCheckBox("启动时恢复已打开的标签", generalContent);
     restoreCheck->setChecked(
         settings.value("window/restoreTabs", true).toBool());
     connect(restoreCheck, &QCheckBox::toggled, this,
             [saveSetting](bool on) {
                 saveSetting("window/restoreTabs", on);
             });
-    aForm->addRow(restoreCheck);
+    generalLayout->addLayout(aForm);
+    {
+        auto *startHead = sectionHeading("启动", generalContent);
+        startHead->setContentsMargins(0, 18, 0, 2);
+        generalLayout->addWidget(startHead);
+    }
+    generalLayout->addWidget(restoreCheck);
+    generalLayout->addStretch(1);
+    makeScrollPage(generalContent, settings_logic::kGeneralPage);
+    // 终端 page (scheme B, v0.23.9): 终端 groups first
+    // （字体与配色 -> 光标 -> 选择与粘贴 -> 其他）, then 终端类型.
+    auto *termContent = new QWidget(pages);
+    auto *termLayout = new QVBoxLayout(termContent);
+    termLayout->setContentsMargins(20, 16, 20, 16);
     termLayout->addWidget(sectionHeading("终端", termContent));
     auto *termPage = termContent;
     auto *tForm = new QFormLayout;
@@ -427,13 +441,6 @@ void MainWindow::openSettings(int page) {
         note->setStyleSheet(uitheme::dark() ? "color: #8b919d;" : "color: #8a8d99;");
         termLayout->addWidget(note);
     }
-    {
-        auto *appearHead =
-            sectionHeading("外观与启动", termContent);
-        appearHead->setContentsMargins(0, 18, 0, 2);
-        termLayout->addWidget(appearHead);
-    }
-    termLayout->addLayout(aForm);
     termLayout->addStretch(1);
     makeScrollPage(termContent, settings_logic::kTerminalPage);
     // 通知

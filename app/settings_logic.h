@@ -2,10 +2,11 @@
 
 // Settings navigation shape (v0.21.0 simplification, terminal
 // types moved to the Terminal page in v0.23.6; nav reordered
-// v0.23.9; shortcuts own page v0.23.10): Appearance and
-// terminal types live on the Terminal page, 智能体 stands
-// alone, nav is 6 entries in boss order:
-// 终端 / 智能体 / 账户 / 通知 / 快捷键 / 关于.
+// v0.23.9; shortcuts own page v0.23.10; boss 2026-12-27:
+// 外观与启动 moved off the Terminal page onto a new 通用 page
+// first in nav): terminal types stay on the Terminal page,
+// 智能体 stands alone, nav is 7 entries:
+// 通用 / 终端 / 智能体 / 账户 / 通知 / 快捷键 / 关于.
 // Pure data, unit-tested (tests/settings_logic_test.cpp); the
 // dialog in app/main.cpp builds its nav/pages from this list so
 // the two can never drift apart.
@@ -16,19 +17,20 @@
 namespace settings_logic {
 
 // Page indices, in nav order.
-inline constexpr int kTerminalPage = 0; // 终端 + 终端类型 + 外观与启动
-inline constexpr int kAgentsPage = 1;   // 智能体 only
-inline constexpr int kAccountPage = 2;
-inline constexpr int kNotifyPage = 3;
-inline constexpr int kShortcutsPage = 4;
-inline constexpr int kAboutPage = 5;
+inline constexpr int kGeneralPage = 0;  // 外观 + 启动
+inline constexpr int kTerminalPage = 1; // 终端 + 终端类型
+inline constexpr int kAgentsPage = 2;   // 智能体 only
+inline constexpr int kAccountPage = 3;
+inline constexpr int kNotifyPage = 4;
+inline constexpr int kShortcutsPage = 5;
+inline constexpr int kAboutPage = 6;
 
 inline std::vector<std::string> categories() {
-    return {"终端", "智能体", "账户", "通知", "快捷键", "关于"};
+    return {"通用", "终端", "智能体", "账户", "通知", "快捷键", "关于"};
 }
 
 // Clamp a requested page (palette / deep link) into range; a
-// stale index from the old 7-page layout lands on 关于, never
+// stale index past the end lands on 关于, never
 // past the end.
 inline int resolvePage(int requested) {
     const int count = int(categories().size());

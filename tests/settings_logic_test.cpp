@@ -1,6 +1,7 @@
-// Settings nav shape: 6 pages in boss order 终端/智能体/账户/
-// 通知/快捷键/关于, Appearance + terminal types on the Terminal
-// page, 智能体 alone, shortcuts own page, About last;
+// Settings nav shape: 7 pages 通用/终端/智能体/账户/通知/快捷键/
+// 关于 (boss 2026-12-27: 外观与启动 on 通用, not Terminal),
+// terminal types on the Terminal page, 智能体 alone, shortcuts
+// own page, About last;
 // full shortcut table present.
 #include <cstdio>
 #include <fstream>
@@ -22,7 +23,8 @@ static int failures = 0;
 
 int main() {
     auto cats = categories();
-    CHECK(cats.size() == 6);
+    CHECK(cats.size() == 7);
+    CHECK(cats[kGeneralPage] == "通用");
     CHECK(cats[kTerminalPage] == "终端");
     CHECK(cats[kAgentsPage] == "智能体");
     CHECK(cats[kAgentsPage].find("终端类型") == std::string::npos);
@@ -30,11 +32,12 @@ int main() {
     CHECK(cats[kNotifyPage] == "通知");
     CHECK(cats[kShortcutsPage] == "快捷键");
     CHECK(cats[kAboutPage] == "关于");
-    // Exact boss nav order.
-    CHECK(cats[0] == "终端" && cats[1] == "智能体" &&
-          cats[2] == "账户" && cats[3] == "通知" &&
-          cats[4] == "快捷键" && cats[5] == "关于");
-    // No standalone Appearance / terminal-types page any more.
+    // Exact nav order.
+    CHECK(cats[0] == "通用" && cats[1] == "终端" &&
+          cats[2] == "智能体" && cats[3] == "账户" &&
+          cats[4] == "通知" && cats[5] == "快捷键" &&
+          cats[6] == "关于");
+    // No standalone Appearance / terminal-types page.
     for (const auto &c : cats) {
         CHECK(c != "外观");
         CHECK(c != "终端类型");
@@ -42,7 +45,7 @@ int main() {
     // Page resolution clamps, incl. stale 7-page indices.
     CHECK(resolvePage(0) == 0);
     CHECK(resolvePage(kAboutPage) == kAboutPage);
-    CHECK(resolvePage(6) == kAboutPage);
+    CHECK(resolvePage(7) == kAboutPage);
     CHECK(resolvePage(-1) == 0);
     // Shortcut page: full table, palette/settings present.
     auto shortcuts = fullShortcuts();
@@ -68,6 +71,7 @@ int main() {
             code += ss.str();
         }
         CHECK(!code.empty());
+        CHECK(code.find("generalLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("termLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("agentsLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("accLayout->addWidget(directPage, 1)") != std::string::npos);
@@ -93,6 +97,9 @@ int main() {
         // Save failures are visible, not silent.
         CHECK(code.find("设置保存失败") != std::string::npos);
         CHECK(code.find("syncSettings") != std::string::npos);
+        // 外观与启动 lives on 通用 page, not Terminal (2026-12-27).
+        CHECK(code.find("kGeneralPage") != std::string::npos);
+        CHECK(code.find("外观与启动") == std::string::npos);
     }
 #endif
     if (failures == 0)
