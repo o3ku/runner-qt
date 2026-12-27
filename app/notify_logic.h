@@ -51,18 +51,15 @@ inline Kind classify(const SessionState &prev, const SessionState &next) {
     return Kind::None;
 }
 
-// Taskbar attention is for states that need the user to act,
-// not ordinary completion. The caller supplies window state:
-// flashing an already-active window is noise (the orange tab
-// is visible), while minimized/background/hidden windows get
-// the OS taskbar flash until brought to the foreground.
+// Taskbar attention follows enabled notifications. The caller supplies
+// window state: flashing an already-active window is noise (the orange
+// tab is visible), while minimized/background/hidden windows get the
+// OS taskbar flash until brought to the foreground.
 inline bool shouldFlashTaskbar(Kind kind, bool enabled,
                                bool windowVisible,
                                bool windowActive,
                                bool windowMinimized) {
-    if (!enabled) return false;
-    if (kind != Kind::NeedsYou && kind != Kind::Error)
-        return false;
+    if (!enabled || kind == Kind::None) return false;
     return !windowVisible || windowMinimized || !windowActive;
 }
 
@@ -81,8 +78,7 @@ public:
     static constexpr long long kCooldownMs = 120000;
 
     Kind observe(const std::string &host, const std::string &session,
-                 const SessionState &next, bool suppress = false,
-                 long long nowMs = -1) {
+                 const SessionState &next, bool suppress = false) {
         std::string key = host + '\x1f' + session;
         auto it = states_.find(key);
         if (it == states_.end()) {
@@ -91,17 +87,24 @@ public:
         }
         Kind kind = classify(it->second, next);
         it->second = next;
-        if (suppress || kind == Kind::None) return Kind::None;
-        if (nowMs >= 0) {
-            std::string ckey = key + '\x1f' +
-                               std::to_string(int(kind));
-            auto cit = lastNotified_.find(ckey);
-            if (cit != lastNotified_.end() &&
-                nowMs - cit->second < kCooldownMs)
-                return Kind::None;
-            lastNotified_[ckey] = nowMs;
-        }
-        return kind;
+        return suppress ? Kind::None : kind;
+    }
+
+    // Called only after global and per-kind notification settings
+    // allow the event. Disabled or suppressed transitions still
+    // update the state baseline without consuming cooldown.
+    bool allowNotification(const std::string &host,
+                           const std::string &session,
+                           Kind kind, long long nowMs) {
+        if (kind == Kind::None) return false;
+        std::string key = host + '\x1f' + session + '\x1f' +
+                          std::to_string(int(kind));
+        auto it = lastNotified_.find(key);
+        if (it != lastNotified_.end() &&
+            nowMs - it->second < kCooldownMs)
+            return false;
+        lastNotified_[key] = nowMs;
+        return true;
     }
 
     // Forget sessions of `host` that are no longer present (overview

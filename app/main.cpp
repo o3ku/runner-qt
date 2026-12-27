@@ -1066,9 +1066,14 @@ void MainWindow::collectNotification(const ChatInfo &chat,
                    isVisible() && isActiveWindow() && !isMinimized();
     notify_logic::Kind kind = notifyTracker_.observe(
         chat.host.toStdString(), chat.session.toStdString(),
-        {chat.status.toStdString(), chat.unread}, viewing,
-        QDateTime::currentMSecsSinceEpoch());
-    if (kind != notify_logic::Kind::None) {
+        {chat.status.toStdString(), chat.unread}, viewing);
+    bool enabled = notificationsEnabled_ &&
+        (kind == notify_logic::Kind::Completed ? notifyCompleted_ :
+         kind == notify_logic::Kind::NeedsYou ? notifyNeedsYou_ :
+         kind == notify_logic::Kind::Error ? notifyError_ : false);
+    if (enabled && notifyTracker_.allowNotification(
+            chat.host.toStdString(), chat.session.toStdString(), kind,
+            QDateTime::currentMSecsSinceEpoch())) {
         QString title = displayTitle(chat.host, chat.session,
                                      chat.title);
         if (chat.isMissionMember())

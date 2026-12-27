@@ -82,6 +82,25 @@ int main(int argc, char **argv) {
         ++failures;
     }
 
+    // Locally handled copy/paste must consume the matching key-up
+    // so Kitty report-events programs never receive an orphan release.
+    press(Qt::Key_A, Qt::ControlModifier | Qt::ShiftModifier, "");
+    sent.clear();
+    QKeyEvent copyPress(QEvent::KeyPress, Qt::Key_C,
+                        Qt::ControlModifier, "c");
+    QApplication::sendEvent(&term, &copyPress);
+    QKeyEvent copyRelease(QEvent::KeyRelease, Qt::Key_C,
+                          Qt::ControlModifier, "c");
+    QApplication::sendEvent(&term, &copyRelease);
+    check(sent, "", "locally handled ctrl+c swallows kitty release");
+    sent.clear();
+    QKeyEvent pastePress(QEvent::KeyPress, Qt::Key_V,
+                         Qt::ControlModifier, "v");
+    QApplication::sendEvent(&term, &pastePress);
+    QKeyEvent pasteRelease(QEvent::KeyRelease, Qt::Key_V,
+                           Qt::ControlModifier, "v");
+    QApplication::sendEvent(&term, &pasteRelease);
+    check(sent, "", "locally handled ctrl+v swallows kitty release");
     if (failures == 0) std::printf("key_encoding_test: all ok\n");
     return failures ? 1 : 0;
 }

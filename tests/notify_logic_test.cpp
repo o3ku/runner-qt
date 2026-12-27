@@ -84,33 +84,38 @@ int main() {
     CHECK(t.observe("h2", "s3", st("working")) == Kind::None);
     CHECK(t.observe("h2", "s3", st("idle")) == Kind::Completed);
 
-    // Cooldown: flapping working<->idle every ~6s (overview
-    // ticks) re-fires Completed once per window, not per flap;
-    // a different kind still fires inside the window.
+    // Cooldown starts only when settings allow delivery. Flapping
+    // transitions still update state while delivery is disabled.
     Tracker c;
-    CHECK(c.observe("h", "s", st("working"), false, 0) == Kind::None);
-    CHECK(c.observe("h", "s", st("idle", true), false, 6000) ==
-          Kind::Completed);
+    CHECK(c.observe("h", "s", st("working")) == Kind::None);
+    CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
+    CHECK(c.allowNotification("h", "s", Kind::Completed, 6000));
     for (long long t = 12000; t < 120000; t += 6000) {
-        CHECK(c.observe("h", "s", st("working"), false, t) ==
-              Kind::None);
-        CHECK(c.observe("h", "s", st("idle", true), false, t + 3000) ==
-              Kind::None);
+        CHECK(c.observe("h", "s", st("working")) == Kind::None);
+        CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
+        CHECK(!c.allowNotification("h", "s", Kind::Completed, t + 3000));
     }
-    CHECK(c.observe("h", "s", st("needsYou"), false, 30000) ==
-          Kind::NeedsYou);
-    CHECK(c.observe("h", "s", st("working"), false, 126000) ==
-          Kind::None);
-    CHECK(c.observe("h", "s", st("idle", true), false, 132000) ==
-          Kind::Completed);
+    CHECK(c.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
+    CHECK(c.allowNotification("h", "s", Kind::NeedsYou, 30000));
+    CHECK(c.observe("h", "s", st("working")) == Kind::None);
+    CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
+    CHECK(c.allowNotification("h", "s", Kind::Completed, 132000));
 
-    // Taskbar flash: needsYou/error only, setting-gated, and
-    // only when the window is not already in front of the user.
+    Tracker disabled;
+    CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
+    CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
+    // No allowNotification call while the category is disabled.
+    CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
+    CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
+    CHECK(disabled.allowNotification("h", "s", Kind::NeedsYou, 1000));
+
+    // Taskbar flash: all enabled notification types get native attention
+    // when the window is not already in front of the user.
     CHECK(shouldFlashTaskbar(Kind::NeedsYou, true, true, false, false));
     CHECK(shouldFlashTaskbar(Kind::Error, true, true, true, true));
+    CHECK(shouldFlashTaskbar(Kind::Completed, true, true, false, false));
     CHECK(shouldFlashTaskbar(Kind::NeedsYou, true, false, false, false));
     CHECK(!shouldFlashTaskbar(Kind::NeedsYou, true, true, true, false));
-    CHECK(!shouldFlashTaskbar(Kind::Completed, true, true, false, false));
     CHECK(!shouldFlashTaskbar(Kind::NeedsYou, false, true, false, false));
     CHECK(!shouldFlashTaskbar(Kind::None, true, true, false, false));
 

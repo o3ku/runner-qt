@@ -458,6 +458,10 @@ add_executable(selection-geometry-logic-test
 target_include_directories(selection-geometry-logic-test PRIVATE app)
 add_test(NAME selection-geometry-logic
          COMMAND selection-geometry-logic-test)
+add_executable(scrollbar-logic-test tests/scrollbar_logic_test.cpp)
+target_include_directories(scrollbar-logic-test PRIVATE app)
+add_test(NAME scrollbar-logic COMMAND scrollbar-logic-test)
+
 
 add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
 target_include_directories(lazy-attach-logic-test PRIVATE app)
