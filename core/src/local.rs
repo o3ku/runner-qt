@@ -900,9 +900,12 @@ impl Session {
     }
 
     // Drop in-flight directory replies across a delegate mode switch.
+    // Pairing replies are kept: a PIN pairing that is still in flight
+    // must still report its result.
     fn reset_delegate_directory(&mut self) {
         self.pending.retain(|_, (tag, _, _)|
-            !tag.starts_with("delegate:"));
+            !(tag.starts_with("delegate:")
+                && tag != "delegate:pair"));
         self.delegate_nodes_wait = 0;
         self.delegate_status = None;
         self.delegate_computers = None;

@@ -68,11 +68,11 @@ public:
     // Observe the latest state of one session. Returns the
     // notification to show, or None for baseline / duplicate /
     // suppressed / non-notifiable transitions. Always records the
-    // state as the new baseline.
-    // Cooldown per session+kind: status/unread can flap on
-    // overview ticks (working<->idle, unread cleared then set
-    // again), re-firing the same toast every few seconds while
-    // unseen (boss 2026-12-26: same message flashing ~6s).
+    // state as the new baseline; it never touches the cooldown.
+    // Cooldown per session+kind (allowNotification): status/unread
+    // can flap on overview ticks (working<->idle, unread cleared
+    // then set again), re-firing the same toast every few seconds
+    // while unseen (boss 2026-12-26: same message flashing ~6s).
     // One toast per session+kind per cooldown window; a
     // different kind (error after completed) still fires.
     static constexpr long long kCooldownMs = 120000;

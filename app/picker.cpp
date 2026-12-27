@@ -690,14 +690,17 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
             archived = chat != nullptr;
         }
         if (!chat) {
-            if (!archived && !pickerSplit_) {
-                QString session = idx.data(kPickerSessionRole).toString();
-                QTimer::singleShot(0, this, [this, host, session] {
-                    closePicker(false);
-                    if (SessionPane *pane = paneFor(host, session))
-                        focusPane(pane, true);
-                });
-            }
+            // Restored tabs render placeholder rows before the
+            // host's overview arrives; the pane itself still exists.
+            SessionPane *pane = !archived && !pickerSplit_
+                                    ? paneFor(host, session) : nullptr;
+            QTimer::singleShot(0, this, [this, session, pane] {
+                closePicker(false);
+                if (pane)
+                    focusPane(pane, true);
+                else
+                    showToast("会话已不在列表中（节点离线或已归档）");
+            });
             return;
         }
         ChatInfo copy = *chat;

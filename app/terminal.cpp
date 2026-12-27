@@ -2397,6 +2397,11 @@ void TerminalWidget::focusInEvent(QFocusEvent *event) {
 void TerminalWidget::focusOutEvent(QFocusEvent *event) {
     QWidget::focusOutEvent(event);
     sendFocus(false);
+    // Key-ups for locally handled copy/paste arrive elsewhere now;
+    // forget them so a stale flag never eats a later real release.
+    escReleaseSwallow_ = false;
+    ctrlCReleaseSwallow_ = false;
+    ctrlVReleaseSwallow_ = false;
     ime_log::write(QStringLiteral("term focus-out state=%1")
                        .arg(QLatin1String(
                            imestate::stateName(ime_.state))));

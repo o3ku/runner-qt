@@ -157,15 +157,29 @@ const GUID IID_IToastNotification = {0x997E2675, 0x059E, 0x4E60,
 
 // ActivatedHandler implements the delegate ABI, which derives from
 // IUnknown: QueryInterface, AddRef, Release, then Invoke at slot 3.
-// The runtime QIs the handler for the parameterized IID; accepting
-// that IID returns this object. The callback runs on a WinRT thread;
-// the caller marshals to the GUI thread.
+// Only the parameterized handler IID and IUnknown are accepted by
+// QueryInterface, so the runtime never calls past the 4-slot table.
+// The callback runs on a WinRT thread; the caller marshals to the GUI
+// thread.
 struct ActivatedHandler {
     void **vt;
     std::atomic<long> refs{1};
     std::function<void()> cb;
-    static HRESULT WINAPI qi(void *self, const GUID &, void **out) {
+    // Only the parameterized Activated handler IID (from the SDK's
+    // windows.ui.notifications.h) and IUnknown reach our 4-slot table;
+    // any other IID must fail so the runtime never reads past it.
+    static HRESULT WINAPI qi(void *self, const GUID &iid, void **out) {
+        static const GUID iidActivated = {
+            0xab54de2d, 0x97d9, 0x5528,
+            {0xb6, 0xad, 0x10, 0x5a, 0xfe, 0x15, 0x65, 0x30}};
+        static const GUID iidIUnknown = {
+            0x00000000, 0x0000, 0x0000,
+            {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
         if (!out) return E_POINTER;
+        if (iid != iidActivated && iid != iidIUnknown) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
         *out = self;
         reinterpret_cast<ActivatedHandler *>(self)->refs++;
         return S_OK;

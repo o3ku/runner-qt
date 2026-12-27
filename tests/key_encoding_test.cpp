@@ -8,6 +8,7 @@
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <QKeyEvent>
+#include <QClipboard>
 #include <cstdio>
 
 #include "terminal.h"
@@ -99,6 +100,13 @@ int main(int argc, char **argv) {
     QApplication::sendEvent(&term, &pastePress);
     QKeyEvent pasteRelease(QEvent::KeyRelease, Qt::Key_V,
                            Qt::ControlModifier, "v");
+    // A single safe line avoids the multi-line paste confirmation
+    // dialog, which would block a headless run.
+    QGuiApplication::clipboard()->setText("pasted");
+    sent.clear();
+    QApplication::sendEvent(&term, &pastePress);
+    check(sent, "pasted", "ctrl+v pastes the clipboard");
+    sent.clear();
     QApplication::sendEvent(&term, &pasteRelease);
     check(sent, "", "locally handled ctrl+v swallows kitty release");
     if (failures == 0) std::printf("key_encoding_test: all ok\n");
