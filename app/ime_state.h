@@ -34,18 +34,29 @@
 //
 // Anchor samples are outlier-gated (boss 2026-12-25: candidate
 // occasionally jumped to the main window's right side during a
-// session): a streaming redraw split across feed chunks parks
-// the hardware cursor transiently at the end of a long line,
-// and an ungated sample moved the anchor there -- worse, a
-// composition starting in that instant froze it there. A far
-// jump (row change or >4 cols) is only a pending candidate
-// until the same cell is sampled again kConfirmMs later (the
-// caller re-samples on a timer); a sample back near the anchor
-// rejects it. Small moves (typing, backspace, commit echo)
-// and trusted samples (the latched fake-cursor parked cell,
-// which follows the input box through scroll) apply at once.
-// compositionStart freezes the CONFIRMED anchor, never a
-// pending candidate.
+// session; 2026-12-28: still jumped elsewhere during fast agent
+// streaming): a streaming redraw split across feed chunks parks
+// the hardware cursor transiently wherever the last write ended
+// -- with the cursor HIDDEN (pi), that parked cell is not the
+// input box mid-frame, however long the chunk gap lasts. The
+// previous gate trusted every hidden parked sample while a fake
+// cursor was latched, so one mid-frame feed sample moved the
+// anchor instantly and composition froze it there; trusted-far
+// accepts also produced no log event, hiding the path.
+//
+// Rules now: a far jump (row change or >4 cols from the anchor)
+// is only a pending candidate. It confirms by time only from a
+// VISIBLE hardware cursor re-sampled at the same cell after
+// kConfirmMs (shell prompt moves); a hidden parked sample never
+// time-confirms. The one immediate far accept is a trusted
+// sample, and the caller may only mark trusted when paint has
+// DETECTED the app-drawn (inverse) cursor at that exact cell --
+// the app explicitly drew its input cursor there. Explicit
+// confirmPending() (focus/scroll/resume) only confirms a
+// visible-cursor pending; tab show may force it. Small moves
+// (typing, backspace, commit echo) apply at once.
+// compositionStart freezes the CONFIRMED
+// anchor, never a pending candidate.
 //
 // TerminalWidget feeds events in (cursorSample from feed/paint,
 // composition* from QInputMethodEvent, suspend/resume from the
@@ -57,7 +68,7 @@
 namespace imestate {
 
 enum class State { Idle, Composing, Suspended };
-enum class SampleEvent { None, Pending, Confirmed, Rejected };
+enum class SampleEvent { None, Pending, Confirmed, Rejected, TrustedFar };
 inline constexpr qint64 kConfirmMs = 70;
 
 struct ImeState {
@@ -77,6 +88,7 @@ struct ImeState {
     // anchor* only ever hold confirmed cells.
     int pendingCol = 0, pendingRow = 0;
     bool pendingValid = false;
+    bool pendingConfirmable = false; // sampled visible
     qint64 pendingSinceMs = 0;
     SampleEvent lastSampleEvent = SampleEvent::None;
 
@@ -85,21 +97,30 @@ struct ImeState {
 
     // Cursor sample from render state. Returns true when the
     // anchor moved (caller may notify the IME if Idle+focused).
-    // nowMs/trusted drive the outlier gate (see header);
+    // trusted = paint detected the app-drawn cursor at this
+    // cell (immediate far accept, logged as TrustedFar).
+    // confirmable = visible hardware cursor: only those may
+    // time-confirm a pending far jump; hidden parked samples
+    // (confirmable=false) never do (see header).
     // lastSampleEvent tells the caller what to log/schedule.
     bool cursorSample(int col, int row, bool inViewport,
                       bool wrapPending, qint64 nowMs = 0,
-                      bool trusted = false) {
+                      bool trusted = false,
+                      bool confirmable = true) {
         lastSampleEvent = SampleEvent::None;
         if (!inViewport || wrapPending) return false;
         const bool hadPending = pendingValid;
-        if (!trusted && anchorValid && latestValid &&
-            (row != latestRow || qAbs(col - latestCol) > 4)) {
-            // Far jump: pending until re-sampled kConfirmMs
-            // later at the same cell.
+        const bool far = anchorValid &&
+                         (row != anchorRow ||
+                          qAbs(col - anchorCol) > 4);
+        if (!trusted && far) {
+            // Far jump: pending until a confirmable sample
+            // re-samples the same cell kConfirmMs later.
             if (pendingValid && pendingCol == col &&
                 pendingRow == row) {
-                if (nowMs - pendingSinceMs < kConfirmMs)
+                if (confirmable) pendingConfirmable = true;
+                if (!confirmable ||
+                    nowMs - pendingSinceMs < kConfirmMs)
                     return false;
                 pendingValid = false;
                 lastSampleEvent = SampleEvent::Confirmed;
@@ -108,21 +129,29 @@ struct ImeState {
             pendingCol = col;
             pendingRow = row;
             pendingValid = true;
+            pendingConfirmable = confirmable;
             pendingSinceMs = nowMs;
             lastSampleEvent = SampleEvent::Pending;
             return false;
         }
         pendingValid = false;
-        if (hadPending) lastSampleEvent = SampleEvent::Rejected;
+        if (trusted && far)
+            lastSampleEvent = SampleEvent::TrustedFar;
+        else if (hadPending)
+            lastSampleEvent = SampleEvent::Rejected;
         return acceptSample(col, row);
     }
 
-    // Explicit user-context transition (show / focus / overlay
-    // resume): the current sample is final, confirm any
-    // pending candidate immediately. Returns anchor-moved.
-    bool confirmPending() {
+    // Explicit user-context transition: confirm a pending
+    // candidate sampled from a VISIBLE cursor (shell prompt
+    // after scroll/focus/resume). A hidden parked pending is
+    // never confirmed this way -- those transitions fire
+    // mid-frame during streaming; only tab show, where the
+    // snapshot state is authoritative, may force it.
+    bool confirmPending(bool force = false) {
         lastSampleEvent = SampleEvent::None;
         if (!pendingValid) return false;
+        if (!force && !pendingConfirmable) return false;
         pendingValid = false;
         lastSampleEvent = SampleEvent::Confirmed;
         return acceptSample(pendingCol, pendingRow);
@@ -193,7 +222,7 @@ public:
     void resume() {
         if (state == State::Suspended) state = State::Idle;
         preedit.clear();
-        confirmPending();
+        confirmPending(); // visible-cursor pending only
         if (latestValid) {
             anchorCol = latestCol;
             anchorRow = latestRow;

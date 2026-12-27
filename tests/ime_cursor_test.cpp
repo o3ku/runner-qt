@@ -95,13 +95,44 @@ int main(int argc, char **argv) {
         CHECK(st.lastSampleEvent ==
               imestate::SampleEvent::Confirmed);
         CHECK(st.anchorCol == 2 && st.anchorRow == 23);
-        // Trusted sample (latched fake parked cell following
-        // scroll) applies at once despite the row jump.
+        // Trusted sample (paint-detected app-drawn cursor
+        // following scroll) applies at once despite the row
+        // jump, and is logged as TrustedFar.
         CHECK(st.cursorSample(2, 18, true, false, 400, true));
+        CHECK(st.lastSampleEvent ==
+              imestate::SampleEvent::TrustedFar);
         CHECK(st.anchorRow == 18);
         // Small typing moves apply at once.
         CHECK(st.cursorSample(4, 18, true, false, 410));
         CHECK(st.anchorCol == 4);
+    }
+
+    // Hidden parked far sample never time-confirms (boss
+    // 2026-12-28: candidate jumped elsewhere during fast
+    // agent streaming). Mid-frame the hidden cursor sits
+    // wherever the last write ended; however long the chunk
+    // gap, re-sampling it must not move the anchor. Only a
+    // visible sample confirms, or trusted detection.
+    {
+        imestate::ImeState st;
+        CHECK(st.cursorSample(2, 21, true, false, 0));
+        // Mid-frame parked at the streaming text, hidden.
+        CHECK(!st.cursorSample(60, 3, true, false, 100,
+                               false, false));
+        CHECK(st.pendingValid);
+        CHECK(!st.cursorSample(60, 3, true, false,
+                               100 + imestate::kConfirmMs + 500,
+                               false, false));
+        CHECK(st.anchorCol == 2 && st.anchorRow == 21);
+        // Composition starting now freezes the input anchor.
+        CHECK(st.compositionStart(QStringLiteral("ni")));
+        CHECK(st.anchorCol == 2 && st.anchorRow == 21);
+        CHECK(st.compositionEnd());
+        // Same cell from a visible cursor does confirm.
+        CHECK(st.cursorSample(60, 3, true, false,
+                              1000 + imestate::kConfirmMs + 10,
+                              false, true));
+        CHECK(st.anchorCol == 60 && st.anchorRow == 3);
     }
 
     QApplication app(argc, argv);
@@ -330,15 +361,81 @@ int main(int argc, char **argv) {
         QInputMethodEvent commit3;
         commit3.setCommitString(QStringLiteral("是"));
         QApplication::sendEvent(&t3, &commit3);
-        // Palette cycle: suspend, move hidden cursor, restore;
-        // anchor re-samples instead of keeping a stale rect.
+        // Palette cycle: suspend, input moves (inverse fake
+        // cursor at the new cell), restore; detection trusts
+        // the new input instead of keeping a stale rect.
         t3.setImeSuspended(true);
-        t3.feed("\x1b[?25l\x1b[23;5H");
+        t3.feed("\x1b[?25l\x1b[23;5H\x1b[7m \x1b[27m\x1b[23;5H");
         QApplication::processEvents();
         t3.setImeSuspended(false);
+        t3.repaint();
         r3 = t3.inputMethodQuery(Qt::ImCursorRectangle).toRect();
         CHECK(r3.x() == 4 * t3.cellWidthPx());
         CHECK(r3.y() == 22 * t3.cellHeightPx());
+    }
+
+    // Fast streaming mid-frame parked cursor (boss 2026-12-28
+    // recurrence): pi's fake cursor is latched at the bottom
+    // input; a feed chunk split mid-redraw parks the HIDDEN
+    // cursor up in the streaming text. That sample must not
+    // move the anchor -- not at feed time, not after the
+    // confirm window, and composition must freeze at the
+    // input. The frame completing (inverse cell back at the
+    // input, possibly scrolled) re-trusts via detection.
+    {
+        struct TestTerm5 : TerminalWidget {
+            using TerminalWidget::inputMethodQuery;
+        } t5;
+        t5.resize(720, 432);
+        t5.show();
+        t5.setFocus();
+        QApplication::processEvents();
+        // Input row 21, inverse fake cursor at col 2, hidden
+        // hardware cursor parked on it.
+        t5.feed("\x1b[?25l\x1b[22;3H\x1b[7m \x1b[27m\x1b[22;3H");
+        QApplication::processEvents();
+        t5.repaint();
+        QRect input = t5.inputMethodQuery(Qt::ImCursorRectangle)
+                          .toRect();
+        CHECK(input.x() == 2 * t5.cellWidthPx());
+        CHECK(input.y() == 21 * t5.cellHeightPx());
+        // Mid-frame chunk: streaming text written, hidden
+        // cursor parked at row 2 col 60, frame not complete.
+        t5.feed("\x1b[3;61Hstreaming tokens");
+        QApplication::processEvents();
+        t5.repaint();
+        CHECK(t5.inputMethodQuery(Qt::ImCursorRectangle)
+                  .toRect() == input);
+        // Chunk gap longer than the confirm window: still put.
+        {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 200)
+                QApplication::processEvents(
+                    QEventLoop::AllEvents, 20);
+        }
+        t5.repaint();
+        CHECK(t5.inputMethodQuery(Qt::ImCursorRectangle)
+                  .toRect() == input);
+        // Composition freezes at the input, not the parked cell.
+        QInputMethodEvent pre5(
+            QStringLiteral("ni"),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t5, &pre5);
+        CHECK(t5.inputMethodQuery(Qt::ImCursorRectangle)
+                  .toRect() == input);
+        QInputMethodEvent cancel5(
+            QStringLiteral(""),
+            QList<QInputMethodEvent::Attribute>());
+        QApplication::sendEvent(&t5, &cancel5);
+        // Frame completes with input scrolled to row 19:
+        // detected inverse cell is trusted immediately.
+        t5.feed("\x1b[22;3H\x1b[20;3H\x1b[7m \x1b[27m\x1b[20;3H");
+        QApplication::processEvents();
+        t5.repaint();
+        QRect moved = t5.inputMethodQuery(Qt::ImCursorRectangle)
+                          .toRect();
+        CHECK(moved.x() == 2 * t5.cellWidthPx());
+        CHECK(moved.y() == 19 * t5.cellHeightPx());
     }
 
     // Resize + tab switch (show/hide) during/after composition:

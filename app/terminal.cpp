@@ -957,14 +957,20 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
     cursorRow_ = qBound(0, y, qMax(0, rows_ - 1));
     // While a fake cursor is latched, a VISIBLE hardware
     // cursor is a mid-redraw excursion (or the first frames
-    // back at a prompt): never an IME anchor sample. A hidden
-    // parked sample is the input cell itself -- trusted, it
-    // follows the input box through streaming scroll.
+    // back at a prompt): never an IME anchor sample.
+    // A hidden parked sample is NOT trusted (2026-12-28
+    // recurrence): mid-frame, between feed chunks of a fast
+    // streaming redraw, the hidden cursor sits wherever the
+    // last write ended, not at the input box. Only paint's
+    // detected app-drawn cursor cell is trusted
+    // (noteDetectedFakeCursor); hidden samples here are
+    // unconfirmable far candidates, visible ones may
+    // time-confirm (shell prompt moves).
     if (cursorLatch_.latched && visible) return false;
-    const bool trusted = cursorLatch_.latched && !visible;
     const bool moved = ime_.cursorSample(
         cursorCol_, cursorRow_, true, x >= cols_,
-        animClock_.elapsed(), trusted);
+        animClock_.elapsed(), /*trusted=*/false,
+        /*confirmable=*/visible);
     if (ime_.lastSampleEvent != imestate::SampleEvent::None) {
         ime_log::write(QStringLiteral(
                            "term anchor-%1 sample=(%2,%3) "
@@ -976,6 +982,9 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
                                 : ime_.lastSampleEvent ==
                                         imestate::SampleEvent::Confirmed
                                     ? QStringLiteral("confirmed")
+                                : ime_.lastSampleEvent ==
+                                        imestate::SampleEvent::TrustedFar
+                                    ? QStringLiteral("trusted-far")
                                     : QStringLiteral("rejected"))
                            .arg(cursorCol_).arg(cursorRow_)
                            .arg(ime_.anchorCol).arg(ime_.anchorRow)
@@ -988,6 +997,32 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
         !cursorRecheckTimer_->isActive())
         cursorRecheckTimer_->start(int(imestate::kConfirmMs) + 10);
     return moved;
+}
+
+// Paint detected the app-drawn (inverse) cursor at this cell:
+// the app explicitly drew its input cursor there, so this is
+// the one trusted far sample (input box moved through scroll).
+// Called only on fresh detection, never on a held latch.
+void TerminalWidget::noteDetectedFakeCursor(int x, int y) {
+    const int col = qBound(0, x, qMax(0, cols_ - 1));
+    const int row = qBound(0, y, qMax(0, rows_ - 1));
+    const bool moved = ime_.cursorSample(
+        col, row, true, false, animClock_.elapsed(),
+        /*trusted=*/true, /*confirmable=*/false);
+    if (ime_.lastSampleEvent ==
+        imestate::SampleEvent::TrustedFar) {
+        ime_log::write(QStringLiteral(
+                           "term anchor-trusted-far sample=(%1,%2) "
+                           "anchor=(%3,%4) state=%5")
+                           .arg(col).arg(row)
+                           .arg(ime_.anchorCol).arg(ime_.anchorRow)
+                           .arg(QLatin1String(
+                               imestate::stateName(ime_.state))));
+    }
+    if (moved && hasFocus() && !ime_.composing() &&
+        !ime_.suspended())
+        QGuiApplication::inputMethod()->update(
+            Qt::ImCursorRectangle);
 }
 
 bool TerminalWidget::refreshCursorPosition() {
@@ -1028,7 +1063,7 @@ void TerminalWidget::showEvent(QShowEvent *event) {
     // Tab switch: re-sample + re-query so the next composition
     // anchors in THIS pane, not the previously shown one.
     refreshCursorPosition();
-    ime_.confirmPending();
+    ime_.confirmPending(/*force=*/true); // snapshot state
     if (!ime_.suspended()) imeNotify("show");
     update();
 }
@@ -1078,7 +1113,10 @@ void TerminalWidget::scrollToBottom() {
     v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
     ghostty_terminal_scroll_viewport(term_, v);
     refreshCursorPosition();
-    ime_.confirmPending(); // explicit pin: sample is final
+    // Visible-cursor pending only: this runs on every
+    // keypress/commit, and a hidden mid-frame parked pending
+    // must not be confirmed for the next composition.
+    ime_.confirmPending();
 }
 
 
@@ -2062,6 +2100,11 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     if (cursorDecision.recheckMs > 0 && cursorRecheckTimer_ &&
         !cursorRecheckTimer_->isActive())
         cursorRecheckTimer_->start(cursorDecision.recheckMs);
+    // Fresh detection only: a held latch re-rendering the old
+    // cell must not re-trust it as the input position.
+    if (!cursor.visible && detectedKnown && detectedFake)
+        noteDetectedFakeCursor(int(cursor.viewport_x),
+                               int(cursor.viewport_y));
     const bool blinkOff = effectiveBlink && !blinkPhase;
     if ((hasFocus() || isActiveWindow()) && !blinkOff &&
         cursorDecision.render == cursorstate::Render::Fake) {
@@ -2349,7 +2392,9 @@ void TerminalWidget::imeNotify(const char *why) {
                               height(), padX());
     ime_log::write(QStringLiteral(
                        "term %1 state=%2 anchor=(%3,%4) valid=%5 "
-                       "rect=(%6,%7,%8x%9) focus=%10 visible=%11")
+                       "rect=(%6,%7,%8x%9) focus=%10 visible=%11 "
+                       "latest=(%12,%13) pending=%14:(%15,%16) "
+                       "latched=%17")
                        .arg(QLatin1String(why),
                             QLatin1String(
                                 imestate::stateName(ime_.state)))
@@ -2359,7 +2404,13 @@ void TerminalWidget::imeNotify(const char *why) {
                        .arg(r.x()).arg(r.y()).arg(r.width())
                        .arg(r.height())
                        .arg(hasFocus())
-                       .arg(isVisible()));
+                       .arg(isVisible())
+                       .arg(ime_.latestCol)
+                       .arg(ime_.latestRow)
+                       .arg(ime_.pendingValid)
+                       .arg(ime_.pendingCol)
+                       .arg(ime_.pendingRow)
+                       .arg(cursorLatch_.latched));
     QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle);
 }
 
@@ -2389,7 +2440,7 @@ void TerminalWidget::focusInEvent(QFocusEvent *event) {
     QWidget::focusInEvent(event);
     sendFocus(true);
     refreshCursorPosition();
-    ime_.confirmPending();
+    ime_.confirmPending(); // visible-cursor pending only
     imeNotify("focus-in");
     update();
 }

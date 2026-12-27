@@ -431,6 +431,9 @@ private:
     // state machine (anchor rules live there).
     void imeNotify(const char *why); // log + IME re-query
     bool noteCursor(bool visible, bool inViewport, int x, int y);
+    // Paint-detected app-drawn cursor cell: the only trusted
+    // IME anchor sample (see ime_state.h header).
+    void noteDetectedFakeCursor(int x, int y);
     void setGestureWordBoundaries(void *event) const; // GhosttySelectionGestureEvent
     void gesturePress(const QPoint &pos);
     void gestureDrag(const QPoint &pos);
