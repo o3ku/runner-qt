@@ -110,10 +110,10 @@ struct ImeState {
         lastSampleEvent = SampleEvent::None;
         if (!inViewport || wrapPending) return false;
         const bool hadPending = pendingValid;
-        const bool far = anchorValid &&
+        const bool isFar = anchorValid &&
                          (row != anchorRow ||
                           qAbs(col - anchorCol) > 4);
-        if (!trusted && far) {
+        if (!trusted && isFar) {
             // Far jump: pending until a confirmable sample
             // re-samples the same cell kConfirmMs later.
             if (pendingValid && pendingCol == col &&
@@ -135,7 +135,7 @@ struct ImeState {
             return false;
         }
         pendingValid = false;
-        if (trusted && far)
+        if (trusted && isFar)
             lastSampleEvent = SampleEvent::TrustedFar;
         else if (hadPending)
             lastSampleEvent = SampleEvent::Rejected;
