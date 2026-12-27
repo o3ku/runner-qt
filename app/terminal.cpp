@@ -42,6 +42,7 @@
 #include "memory_guard_logic.h"
 #include "perf_log.h"
 #include "selection_geometry_logic.h"
+#include "scrollbar_logic.h"
 #include "url_detect.h"
 
 #ifndef GHOSTTY_STATIC
@@ -683,7 +684,7 @@ QRect TerminalWidget::scrollbarThumbRect() const {
     return QRect(width() - 8, thumbY, 8, thumbH);
 }
 
-void TerminalWidget::scrollbarScrollTo(int y) {
+void TerminalWidget::scrollbarScrollTo(int y, int grabOffset) {
     GhosttyTerminalScrollbar sb{};
     if (!term_ || ghostty_terminal_get(
             term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) !=
@@ -691,10 +692,14 @@ void TerminalWidget::scrollbarScrollTo(int y) {
         return;
     QRect thumb = scrollbarThumbRect();
     int track = qMax(1, height() - thumb.height());
-    double frac = qBound(0.0, double(y - thumb.height() / 2) / track, 1.0);
+    int grab = grabOffset < 0 ? thumb.height() / 2
+                              : qBound(0, grabOffset, thumb.height());
+    size_t row = scrollbar_logic::rowForPointer(
+        y, grab, track, sb.total, sb.len);
+    if (row == sb.offset) return;
     GhosttyTerminalScrollViewport v{};
     v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
-    v.value.row = size_t(frac * double(sb.total - sb.len) + 0.5);
+    v.value.row = row;
     ghostty_terminal_scroll_viewport(term_, v);
     invalidateFrameCache();
     update();
@@ -2257,6 +2262,7 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     // binding), SIGINT without one; Ctrl+Shift+C same.
     if (ctrl && event->key() == Qt::Key_C && hasSelection() &&
         !(event->modifiers() & (Qt::AltModifier | Qt::MetaModifier))) {
+        ctrlCReleaseSwallow_ = true;
         copySelection();
         return;
     }
@@ -2266,7 +2272,9 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     // encoding in pasteClipboard follows mode 2004.
     if (ctrl && event->key() == Qt::Key_V &&
         !(event->modifiers() & (Qt::AltModifier | Qt::MetaModifier))) {
-        pasteClipboard(); return;
+        ctrlVReleaseSwallow_ = true;
+        pasteClipboard();
+        return;
     }
     // Ctrl+F belongs to the VT; find is Ctrl+Shift+F.
     if (ctrl && shift && event->key() == Qt::Key_F) { openFind(); return; }
@@ -2302,6 +2310,14 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
 void TerminalWidget::keyReleaseEvent(QKeyEvent *event) {
     if (event->key() == Qt::Key_Escape && escReleaseSwallow_) {
         escReleaseSwallow_ = false;
+        return;
+    }
+    if (event->key() == Qt::Key_C && ctrlCReleaseSwallow_) {
+        ctrlCReleaseSwallow_ = false;
+        return;
+    }
+    if (event->key() == Qt::Key_V && ctrlVReleaseSwallow_) {
+        ctrlVReleaseSwallow_ = false;
         return;
     }
     // Only meaningful under the Kitty keyboard protocol (report
@@ -2381,6 +2397,11 @@ void TerminalWidget::focusInEvent(QFocusEvent *event) {
 void TerminalWidget::focusOutEvent(QFocusEvent *event) {
     QWidget::focusOutEvent(event);
     sendFocus(false);
+    // Key-ups for locally handled copy/paste arrive elsewhere now;
+    // forget them so a stale flag never eats a later real release.
+    escReleaseSwallow_ = false;
+    ctrlCReleaseSwallow_ = false;
+    ctrlVReleaseSwallow_ = false;
     ime_log::write(QStringLiteral("term focus-out state=%1")
                        .arg(QLatin1String(
                            imestate::stateName(ime_.state))));
@@ -2739,12 +2760,19 @@ void TerminalWidget::sendPasteText(const QString &text,
 void TerminalWidget::mousePressEvent(QMouseEvent *event) {
     setFocus();
     if (event->button() == Qt::LeftButton &&
-        settings_.showScrollbar &&
-        event->pos().x() >= width() - 8 &&
-        !scrollbarThumbRect().isEmpty()) {
-        scrollbarDrag_ = true;
-        scrollbarScrollTo(event->pos().y());
-        return;
+        settings_.showScrollbar && event->pos().x() >= width() - 8) {
+        QRect thumb = scrollbarThumbRect();
+        if (!thumb.isEmpty()) {
+            scrollbarDrag_ = true;
+            scrollbarGrabOffset_ = thumb.contains(event->pos())
+                                      ? scrollbar_logic::grabOffset(
+                                          event->pos().y(), thumb.top(),
+                                          thumb.height())
+                                      : thumb.height() / 2;
+            if (!thumb.contains(event->pos()))
+                scrollbarScrollTo(event->pos().y(), scrollbarGrabOffset_);
+            return;
+        }
     }
     // Click outside the selection cancels it (boss rule), even
     // when the click itself is forwarded to a mouse-tracking
@@ -2806,7 +2834,10 @@ void TerminalWidget::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
-    if (scrollbarDrag_) { scrollbarScrollTo(event->pos().y()); return; }
+    if (scrollbarDrag_) {
+        scrollbarScrollTo(event->pos().y(), scrollbarGrabOffset_);
+        return;
+    }
     ctrlHeld_ = event->modifiers() & Qt::ControlModifier;
     if (mouseForward_) {
         int button = 0;
@@ -2830,7 +2861,12 @@ void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void TerminalWidget::mouseReleaseEvent(QMouseEvent *event) {
-    if (scrollbarDrag_) { scrollbarDrag_ = false; update(); return; }
+    if (scrollbarDrag_) {
+        scrollbarDrag_ = false;
+        scrollbarGrabOffset_ = -1;
+        update();
+        return;
+    }
     if (mouseForward_) {
         QByteArray out;
         if (encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE,

@@ -528,6 +528,7 @@ inline constexpr int kPickerHintColorRole = Qt::UserRole + 22;
 inline constexpr int kPickerPinnedRole = Qt::UserRole + 23;
 inline constexpr int kPickerCountRole = Qt::UserRole + 24; // node session count
 inline constexpr int kPickerFirstNodeRole = Qt::UserRole + 25; // no top divider
+inline constexpr int kPickerOpenGroupRole = Qt::UserRole + 26; // duplicate row in 已打开 section
 
 class PickerDelegate : public QStyledItemDelegate {
 public:

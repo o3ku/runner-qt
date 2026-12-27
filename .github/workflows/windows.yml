@@ -77,6 +77,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
           .\build\notify-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "notify-logic-test failed" }
+          .\build\scrollbar-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "scrollbar-logic-test failed" }
+          .\build\controller-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "controller-logic-test failed" }
+          .\build\cwd-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "cwd-logic-test failed" }
+          .\build\selection-geometry-logic-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "selection-geometry-logic-test failed" }
           .\build\lazy-attach-logic-test.exe
           if ($LASTEXITCODE -ne 0) { throw "lazy-attach-logic-test failed" }
           .\build\perf-log-test.exe
@@ -110,8 +118,17 @@ jobs:
           .\build\path-detect-test.exe
           if ($LASTEXITCODE -ne 0) { throw "path-detect-test failed" }
           $env:QT_QPA_PLATFORM = "offscreen"
-          .\build\key-encoding-test.exe
-          if ($LASTEXITCODE -ne 0) { throw "key-encoding-test failed" }
+          # Bounded: a modal dialog (e.g. paste confirmation) must fail
+          # fast instead of blocking every later Qt test and packaging.
+          $proc = Start-Process .\build\key-encoding-test.exe -NoNewWindow -PassThru `
+            -RedirectStandardOutput key-encoding-test.log `
+            -RedirectStandardError key-encoding-test.err
+          $done = $proc.WaitForExit(60000)
+          if (-not $done) { $proc.Kill(); $proc.WaitForExit() }
+          Get-Content key-encoding-test.log -ErrorAction SilentlyContinue
+          Get-Content key-encoding-test.err -ErrorAction SilentlyContinue
+          if (-not $done) { throw "key-encoding-test timed out after 60s" }
+          if ($proc.ExitCode -ne 0) { throw "key-encoding-test failed" }
           .\build\terminal-path-test.exe
           if ($LASTEXITCODE -ne 0) { throw "terminal-path-test failed" }
           .\build\word-delimiters-test.exe

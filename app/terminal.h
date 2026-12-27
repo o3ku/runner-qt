@@ -339,10 +339,13 @@ private:
     // Mouse interaction state.
     bool selecting_ = false;     // local selection drag in progress
     bool escReleaseSwallow_ = false; // Esc press ate selection; eat its release too
+    bool ctrlCReleaseSwallow_ = false;
+    bool ctrlVReleaseSwallow_ = false;
     bool mouseForward_ = false;  // forwarding press/drag/release to the app
     bool scrollbarDrag_ = false;
+    int scrollbarGrabOffset_ = -1;
     QRect scrollbarThumbRect() const;
-    void scrollbarScrollTo(int y);
+    void scrollbarScrollTo(int y, int grabOffset = -1);
     int wheelAccum_ = 0;
     QTimer *autoscrollTimer_ = nullptr;
     // Feed-driven redraw coalescing (perf): at most ~60 fps while

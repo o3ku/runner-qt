@@ -180,7 +180,8 @@ void MainWindow::refreshPicker() {
                  cur.data(kPickerHostRole).toString() + "|" +
                  cur.data(kPickerSessionRole).toString() + "|" +
                  cur.data(kPickerMissionRole).toString() + "|" +
-                 cur.data(kPickerAskRole).toString();
+                 cur.data(kPickerAskRole).toString() + "|" +
+                 QString::number(cur.data(kPickerOpenGroupRole).toBool());
     pickerModel_->clear();
     auto matches = [&query](const QString &hay) {
         return query.isEmpty() ||
@@ -196,7 +197,8 @@ void MainWindow::refreshPicker() {
     int sessionCount = 0;
     bool firstNode = true;
     auto addChatRow = [&](const ChatInfo &chat, const QString &nodeName,
-                          const QString &hintOverride = QString()) {
+                          const QString &hintOverride = QString(),
+                          bool inOpenGroup = false) {
         ++sessionCount;
         bool open = paneFor(chat.host, chat.session) != nullptr;
         QColor color =
@@ -216,6 +218,7 @@ void MainWindow::refreshPicker() {
         row->setData(chat.session, kPickerSessionRole);
         row->setData(chat.missionId, kPickerMissionRole);
         row->setData(open, kPickerOpenRole);
+        row->setData(inOpenGroup, kPickerOpenGroupRole);
         row->setData(sessionPinned(chat.host, chat.session),
                      kPickerPinnedRole);
         if (!hintOverride.isEmpty())
@@ -277,7 +280,7 @@ void MainWindow::refreshPicker() {
             pickerModel_->appendRow(header);
             firstNode = false;
             for (const auto &entry : openRows)
-                addChatRow(entry.first, entry.second, entry.second);
+                addChatRow(entry.first, entry.second, entry.second, true);
         }
     }
     for (const QJsonObject &host : orderedHosts()) {
@@ -459,7 +462,8 @@ void MainWindow::refreshPicker() {
                       item->data(kPickerSessionRole).toString() +
                       "|" +
                       item->data(kPickerMissionRole).toString() +
-                      "|" + item->data(kPickerAskRole).toString();
+                      "|" + item->data(kPickerAskRole).toString() + "|" +
+                      QString::number(item->data(kPickerOpenGroupRole).toBool());
         if (!selKey.isEmpty() && key == selKey) select = r;
         if (firstChat < 0 &&
             item->data(kPickerKindRole).toString() == "chat")
@@ -685,7 +689,20 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
             chat = findArchived(host, session);
             archived = chat != nullptr;
         }
-        if (!chat) return;
+        if (!chat) {
+            // Restored tabs render placeholder rows before the
+            // host's overview arrives; the pane itself still exists.
+            SessionPane *pane = !archived && !pickerSplit_
+                                    ? paneFor(host, session) : nullptr;
+            QTimer::singleShot(0, this, [this, session, pane] {
+                closePicker(false);
+                if (pane)
+                    focusPane(pane, true);
+                else
+                    showToast("会话已不在列表中（节点离线或已归档）");
+            });
+            return;
+        }
         ChatInfo copy = *chat;
         bool split = pickerSplit_;
         Qt::Orientation orient = pickerSplitOrientation_;

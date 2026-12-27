@@ -871,7 +871,11 @@ impl Session {
         let call = json!({"id": id, "request": Value::Object(request)});
         self.pending.insert(id, (tag.to_string(), host.to_string(),
                                  Instant::now()));
-        self.send(&Frame::json(REQUEST, &call))
+        if let Err(err) = self.send(&Frame::json(REQUEST, &call)) {
+            self.pending.remove(&id);
+            return Err(err);
+        }
+        Ok(())
     }
 
     // ---- delegate (scheme A) ----
@@ -893,6 +897,18 @@ impl Session {
         self.delegate_nodes_wait |= 0b10;
         let _ = self.request_host("remote_computers", json!({}),
                                   "delegate:computers", "");
+    }
+
+    // Drop in-flight directory replies across a delegate mode switch.
+    // Pairing replies are kept: a PIN pairing that is still in flight
+    // must still report its result.
+    fn reset_delegate_directory(&mut self) {
+        self.pending.retain(|_, (tag, _, _)|
+            !(tag.starts_with("delegate:")
+                && tag != "delegate:pair"));
+        self.delegate_nodes_wait = 0;
+        self.delegate_status = None;
+        self.delegate_computers = None;
     }
 
     fn delegate_nodes_part_done(&mut self, bit: u8) {
@@ -919,10 +935,12 @@ impl Session {
         }
         emit_host_state_host(host, "connecting", "委托连接中…",
                              "delegate");
-        let _ = self.request_host(
+        if self.request_host(
             "remote_follow",
             json!({"computer": host, "follow": true}),
-            "delegate:follow", host);
+            "delegate:follow", host).is_err() {
+            self.followed.remove(host);
+        }
         self.delegate_overview(host);
     }
 
@@ -1151,6 +1169,9 @@ impl Session {
                     let message = err["message"].as_str()
                         .or_else(|| err.as_str())
                         .unwrap_or("本地 Runner 请求失败");
+                    if tag == "delegate:follow" {
+                        self.followed.remove(&host);
+                    }
                     match tag.as_str() {
                         "delegate:status" => {
                             emit_error_host("", "nodes", message);
@@ -1239,7 +1260,7 @@ impl Session {
                             self.delegate_computers = Some(value);
                             self.delegate_nodes_part_done(0b10);
                         }
-                        "follow" => {}
+                        "follow" | "unfollow" => {}
                         "overview" => {
                             // RemoteOverview is transparent:
                             // value IS the companion Overview.
@@ -1315,6 +1336,9 @@ impl Session {
                     self.pending.len()));
                 let id = err["id"].as_u64().unwrap_or(0);
                 if let Some((tag, host, sent_at)) = self.pending.remove(&id) {
+                    if tag == "delegate:follow" {
+                        self.followed.remove(&host);
+                    }
                     diag(&format!(
                         "request_error tag={tag} waited={:?}",
                         sent_at.elapsed()));
@@ -2063,6 +2087,8 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
             if let Some((s, d)) = coalescer.flush() {
                 session.send_input(&s, &d);
             }
+            // Drop replies from the previous mode before changing routes.
+            session.reset_delegate_directory();
             *delegate = on;
             if on {
                 session.delegate = true;
@@ -2077,7 +2103,7 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
                     let _ = session.request_host(
                         "remote_follow",
                         json!({"computer": host, "follow": false}),
-                        "delegate:follow", &host);
+                        "delegate:unfollow", &host);
                 }
                 let remote: Vec<(String, String)> = session
                     .attaches.values()
@@ -2477,6 +2503,53 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         assert!(Frame::read(&mut peer).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_follow_failure_allows_retry() {
+        use std::os::unix::net::UnixStream;
+        let (mut peer, mine) = UnixStream::pair().unwrap();
+        let mut session = Session::new(Arc::new(Mutex::new(mine)), true);
+        session.delegate_connect("host");
+        let follow = Frame::read(&mut peer).unwrap().decode_json().unwrap();
+        assert!(follow["request"].get("remote_follow").is_some());
+        let follow_id = follow["id"].as_u64().unwrap();
+        let overview = Frame::read(&mut peer).unwrap();
+        assert!(overview.decode_json().unwrap()["request"]
+            .get("remote_overview").is_some());
+        session.handle_frame(Frame::json(RESPONSE, &json!({
+            "id": follow_id,
+            "response": {"remote_follow": {"Err": {"message":"offline"}}}
+        }))).unwrap();
+        assert!(!session.followed.contains("host"));
+        session.delegate_connect("host");
+        let retry = Frame::read(&mut peer).unwrap().decode_json().unwrap();
+        assert!(retry["request"].get("remote_follow").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_mode_switch_drops_old_directory_replies() {
+        use std::os::unix::net::UnixStream;
+        let (mut peer, mine) = UnixStream::pair().unwrap();
+        let mut session = Session::new(Arc::new(Mutex::new(mine)), true);
+        session.delegate_nodes_wait = 0b11;
+        session.delegate_status = Some(json!({"old":true}));
+        session.delegate_computers = Some(json!([]));
+        session.pending.insert(7, ("delegate:computers".into(),
+                                   String::new(), Instant::now()));
+        session.reset_delegate_directory();
+        assert!(session.pending.is_empty());
+        assert_eq!(session.delegate_nodes_wait, 0);
+        assert!(session.delegate_status.is_none());
+        assert!(session.delegate_computers.is_none());
+        session.handle_frame(Frame::json(RESPONSE, &json!({
+            "id": 7,
+            "response": {"remote_computers": {"Ok": [{"id":"stale"}]}}
+        }))).unwrap();
+        assert!(session.delegate_computers.is_none());
+        drop(peer);
     }
 
     #[test]

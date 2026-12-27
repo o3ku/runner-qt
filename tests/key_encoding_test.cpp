@@ -8,6 +8,7 @@
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <QKeyEvent>
+#include <QClipboard>
 #include <cstdio>
 
 #include "terminal.h"
@@ -82,6 +83,32 @@ int main(int argc, char **argv) {
         ++failures;
     }
 
+    // Locally handled copy/paste must consume the matching key-up
+    // so Kitty report-events programs never receive an orphan release.
+    press(Qt::Key_A, Qt::ControlModifier | Qt::ShiftModifier, "");
+    sent.clear();
+    QKeyEvent copyPress(QEvent::KeyPress, Qt::Key_C,
+                        Qt::ControlModifier, "c");
+    QApplication::sendEvent(&term, &copyPress);
+    QKeyEvent copyRelease(QEvent::KeyRelease, Qt::Key_C,
+                          Qt::ControlModifier, "c");
+    QApplication::sendEvent(&term, &copyRelease);
+    check(sent, "", "locally handled ctrl+c swallows kitty release");
+    // A single safe line avoids the multi-line paste confirmation
+    // dialog, which would block a headless run. Set it before the
+    // first paste: the clipboard still holds the multi-line
+    // selection copied above.
+    QGuiApplication::clipboard()->setText("pasted");
+    sent.clear();
+    QKeyEvent pastePress(QEvent::KeyPress, Qt::Key_V,
+                         Qt::ControlModifier, "v");
+    QKeyEvent pasteRelease(QEvent::KeyRelease, Qt::Key_V,
+                           Qt::ControlModifier, "v");
+    QApplication::sendEvent(&term, &pastePress);
+    check(sent, "pasted", "ctrl+v pastes the clipboard");
+    sent.clear();
+    QApplication::sendEvent(&term, &pasteRelease);
+    check(sent, "", "locally handled ctrl+v swallows kitty release");
     if (failures == 0) std::printf("key_encoding_test: all ok\n");
     return failures ? 1 : 0;
 }

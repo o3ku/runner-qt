@@ -155,21 +155,31 @@ const GUID IID_IToastNotification = {0x997E2675, 0x059E, 0x4E60,
 //   IToastNotifier::Show @6
 //   IToastNotification::add_Activated @11 (see win_toast.h)
 
-// Activated event handler: ITypedEventHandler<ToastNotification,
-// IInspectable> is a parameterized interface; the runtime QIs the
-// handler for that IID, so QueryInterface accepts any IID and
-// returns this object. Vtable must be IInspectable-shaped:
-// IUnknown 0..2, GetIids 3, GetRuntimeClassName 4,
-// GetTrustLevel 5, Invoke 6. Invoke previously sat at slot 3,
-// so the runtime's slot-6 call never reached the callback and
-// clicking a toast did nothing (boss 2026-12-26). The callback
-// runs on a WinRT thread; the caller marshals to the GUI thread.
+// ActivatedHandler implements the delegate ABI, which derives from
+// IUnknown: QueryInterface, AddRef, Release, then Invoke at slot 3.
+// Only the parameterized handler IID and IUnknown are accepted by
+// QueryInterface, so the runtime never calls past the 4-slot table.
+// The callback runs on a WinRT thread; the caller marshals to the GUI
+// thread.
 struct ActivatedHandler {
     void **vt;
     std::atomic<long> refs{1};
     std::function<void()> cb;
-    static HRESULT WINAPI qi(void *self, const GUID &, void **out) {
+    // Only the parameterized Activated handler IID (from the SDK's
+    // windows.ui.notifications.h) and IUnknown reach our 4-slot table;
+    // any other IID must fail so the runtime never reads past it.
+    static HRESULT WINAPI qi(void *self, const GUID &iid, void **out) {
+        static const GUID iidActivated = {
+            0xab54de2d, 0x97d9, 0x5528,
+            {0xb6, 0xad, 0x10, 0x5a, 0xfe, 0x15, 0x65, 0x30}};
+        static const GUID iidIUnknown = {
+            0x00000000, 0x0000, 0x0000,
+            {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
         if (!out) return E_POINTER;
+        if (iid != iidActivated && iid != iidIUnknown) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
         *out = self;
         reinterpret_cast<ActivatedHandler *>(self)->refs++;
         return S_OK;
@@ -183,19 +193,6 @@ struct ActivatedHandler {
         if (n == 0) delete h;
         return ULONG(n);
     }
-    static HRESULT WINAPI getIids(void *, ULONG *count, GUID **out) {
-        if (count) *count = 0;
-        if (out) *out = nullptr;
-        return S_OK;
-    }
-    static HRESULT WINAPI getRuntimeClassName(void *, void **out) {
-        if (out) *out = nullptr;
-        return S_OK;
-    }
-    static HRESULT WINAPI getTrustLevel(void *, int *out) {
-        if (out) *out = 0; // BaseTrust
-        return S_OK;
-    }
     static HRESULT WINAPI invoke(void *self, void *, void *) {
         auto *h = reinterpret_cast<ActivatedHandler *>(self);
         if (h->cb) h->cb();
@@ -205,10 +202,6 @@ struct ActivatedHandler {
         static void *table[] = {reinterpret_cast<void *>(&qi),
                                 reinterpret_cast<void *>(&addRef),
                                 reinterpret_cast<void *>(&release),
-                                reinterpret_cast<void *>(&getIids),
-                                reinterpret_cast<void *>(
-                                    &getRuntimeClassName),
-                                reinterpret_cast<void *>(&getTrustLevel),
                                 reinterpret_cast<void *>(&invoke)};
         return table;
     }
