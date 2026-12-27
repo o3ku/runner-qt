@@ -94,16 +94,16 @@ int main(int argc, char **argv) {
                           Qt::ControlModifier, "c");
     QApplication::sendEvent(&term, &copyRelease);
     check(sent, "", "locally handled ctrl+c swallows kitty release");
+    // A single safe line avoids the multi-line paste confirmation
+    // dialog, which would block a headless run. Set it before the
+    // first paste: the clipboard still holds the multi-line
+    // selection copied above.
+    QGuiApplication::clipboard()->setText("pasted");
     sent.clear();
     QKeyEvent pastePress(QEvent::KeyPress, Qt::Key_V,
                          Qt::ControlModifier, "v");
-    QApplication::sendEvent(&term, &pastePress);
     QKeyEvent pasteRelease(QEvent::KeyRelease, Qt::Key_V,
                            Qt::ControlModifier, "v");
-    // A single safe line avoids the multi-line paste confirmation
-    // dialog, which would block a headless run.
-    QGuiApplication::clipboard()->setText("pasted");
-    sent.clear();
     QApplication::sendEvent(&term, &pastePress);
     check(sent, "pasted", "ctrl+v pastes the clipboard");
     sent.clear();
