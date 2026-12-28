@@ -367,10 +367,19 @@ int main(int argc, char **argv) {
         QImage withCursor = term.grab().toImage();
         int cw = term.cellWidthPx();
         bool same = true;
+        int diffX = -1, diffY = -1;
         for (int y = 0; y < 48 && y < plain.height(); ++y)
             for (int x = 7 * cw; x < plain.width(); ++x)
-                if (plain.pixel(x, y) != withCursor.pixel(x, y))
+                if (plain.pixel(x, y) != withCursor.pixel(x, y)) {
+                    if (same) { diffX = x; diffY = y; }
                     same = false;
+                }
+        if (!same)
+            std::printf("cjk segmentation diff at %d,%d cw=%d "
+                        "plain=%08x cursor=%08x\n",
+                        diffX, diffY, cw,
+                        plain.pixel(diffX, diffY),
+                        withCursor.pixel(diffX, diffY));
         CHECK(same);
     }
 
