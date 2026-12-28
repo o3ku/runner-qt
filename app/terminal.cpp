@@ -10,7 +10,6 @@
 #include <QDropEvent>
 #include <QFileInfo>
 #include <QMimeData>
-#include <QPointer>
 #include <QProcess>
 #include <QToolTip>
 #include <QDateTime>
@@ -1020,20 +1019,12 @@ void TerminalWidget::noteDetectedFakeCursor(int x, int y) {
                            .arg(QLatin1String(
                                imestate::stateName(ime_.state))));
     }
-    if (moved && hasFocus() && !ime_.composing() &&
-        !ime_.suspended()) {
-        // Deferred: this runs inside paintEvent (detection),
-        // and a synchronous IME update there re-enters paint
-        // scheduling mid-frame (cursor-blink pixel test).
-        QPointer<TerminalWidget> guard(this);
-        QTimer::singleShot(0, this, [guard] {
-            if (guard && guard->hasFocus() &&
-                !guard->ime_.composing() &&
-                !guard->ime_.suspended())
-                QGuiApplication::inputMethod()->update(
-                    Qt::ImCursorRectangle);
-        });
-    }
+    // No IME notify here: this runs inside paintEvent, and
+    // notifying (even deferred) disturbed paint scheduling
+    // (cursor-blink pixel test). Not needed for correctness:
+    // composition start imeNotify() re-queries the anchor
+    // before the candidate window opens.
+    Q_UNUSED(moved);
 }
 
 bool TerminalWidget::refreshCursorPosition() {
