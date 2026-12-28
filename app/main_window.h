@@ -1113,9 +1113,10 @@ private:
                       const QString &host, const QString &session);
 
     void sendTestNotification();
-    // Windows taskbar attention (FlashWindowEx) for
-    // needsYou/error while the window is background/minimized;
-    // stops when the window is activated. Setting:
+    // Windows taskbar attention (FlashWindowEx, bounded
+    // kTaskbarFlashCount flashes) for enabled notifications
+    // while the window is background/minimized; activation
+    // clears it. Setting:
     // notifications/taskbarFlash, default on.
     void flashTaskbarForAttention();
     void stopTaskbarFlash();

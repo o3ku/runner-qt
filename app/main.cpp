@@ -967,13 +967,15 @@ void MainWindow::flashTaskbarForAttention() {
 #ifdef Q_OS_WIN
     HWND hwnd = reinterpret_cast<HWND>(winId());
     if (!hwnd || !IsWindow(hwnd)) return;
-    // FLASHW_TIMERNOFG: keep flashing the taskbar button (and
-    // caption) until the window comes to the foreground; the
-    // count is ignored in this mode. Activation also sends
-    // FLASHW_STOP explicitly (changeEvent), so a flash started
-    // while minimized cannot outlive the user's return.
-    FLASHWINFO flash{sizeof(flash), hwnd,
-                     FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+    // Bounded flash matching Windows' ForegroundFlashCount
+    // default (7), after which the taskbar button stays
+    // highlighted until clicked. FLASHW_TIMERNOFG here flashed
+    // continuously until foreground (boss 2026-12-28), which
+    // bypasses the system setting and never settles.
+    // Activation also sends FLASHW_STOP explicitly
+    // (changeEvent), clearing the highlight on return.
+    FLASHWINFO flash{sizeof(flash), hwnd, FLASHW_ALL,
+                     notify_logic::kTaskbarFlashCount, 0};
     FlashWindowEx(&flash);
 #endif
 }
@@ -1039,9 +1041,10 @@ void MainWindow::bringToFront(QWidget *w) {
                     guard->raise();
                     guard->activateWindow();
                 } else if (last) {
+                    // Bounded: TIMERNOFG would ignore the
+                    // count and flash until foreground.
                     FLASHWINFO flash{sizeof(flash), hwnd,
-                                     FLASHW_ALL | FLASHW_TIMERNOFG,
-                                     3, 0};
+                                     FLASHW_ALL, 3, 0};
                     FlashWindowEx(&flash);
                 }
             });

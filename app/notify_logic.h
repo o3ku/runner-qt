@@ -53,8 +53,12 @@ inline Kind classify(const SessionState &prev, const SessionState &next) {
 
 // Taskbar attention follows enabled notifications. The caller supplies
 // window state: flashing an already-active window is noise (the orange
-// tab is visible), while minimized/background/hidden windows get the
-// OS taskbar flash until brought to the foreground.
+// tab is visible), while minimized/background/hidden windows get a
+// limited OS taskbar flash. Windows' own foreground-attention default
+// (ForegroundFlashCount) is 7 flashes, then the button stays
+// highlighted; FLASHW_TIMERNOFG would flash forever until foreground,
+// bypassing that system behaviour, so we flash a bounded count instead.
+inline constexpr unsigned kTaskbarFlashCount = 7;
 inline bool shouldFlashTaskbar(Kind kind, bool enabled,
                                bool windowVisible,
                                bool windowActive,

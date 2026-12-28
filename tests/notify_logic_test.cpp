@@ -118,6 +118,9 @@ int main() {
     CHECK(!shouldFlashTaskbar(Kind::NeedsYou, true, true, true, false));
     CHECK(!shouldFlashTaskbar(Kind::NeedsYou, false, true, false, false));
     CHECK(!shouldFlashTaskbar(Kind::None, true, true, false, false));
+    // Bounded flash count matching Windows ForegroundFlashCount
+    // default; 0/TIMERNOFG would flash until foreground.
+    CHECK(kTaskbarFlashCount == 7);
 
     if (failures == 0) std::printf("notify_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
