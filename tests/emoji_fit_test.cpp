@@ -54,12 +54,15 @@ int main(int argc, char **argv) {
     // The digit after ⚡ must sit at its grid column, the same
     // column a plain narrow char leaves it in. Before the fix
     // the merged run positioned it by the emoji font's advance.
+    TerminalWidget term;
+    term.resize(900, 500);
+    term.show();
+    QApplication::processEvents();
     auto grabLine = [&](const QString &line) {
-        TerminalWidget term;
-        term.resize(900, 500);
-        term.show();
-        QApplication::processEvents();
+        term.feed(QStringLiteral("\x1b[2J\x1b[H").toUtf8());
         term.feed((line + QStringLiteral("\r\n")).toUtf8());
+        QApplication::processEvents();
+        term.repaint();
         QApplication::processEvents();
         return term.grab().toImage();
     };
@@ -68,8 +71,7 @@ int main(int argc, char **argv) {
     auto digitLeft = [&](const QString &prefix) {
         QImage withDigit = grabLine(prefix + QStringLiteral("0"));
         QImage blank = grabLine(prefix + QStringLiteral(" "));
-        TerminalWidget probe;
-        const int ch = probe.cellHeightPx();
+        const int ch = term.cellHeightPx();
         for (int x = 0; x < withDigit.width(); ++x)
             for (int y = 0; y < ch; ++y)
                 if (withDigit.pixelColor(x, y) !=
@@ -85,8 +87,7 @@ int main(int argc, char **argv) {
     // table; the digit must start at that grid column, never
     // pulled left under the glyph or pushed right by the
     // emoji font's advance.
-    TerminalWidget probe;
-    const int cw = probe.cellWidthPx();
+    const int cw = term.cellWidthPx();
     CHECK(bolt >= plain - 1);
     CHECK(bolt <= plain + cw + 1);
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
