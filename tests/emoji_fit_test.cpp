@@ -79,9 +79,15 @@ int main(int argc, char **argv) {
                     return x;
         return -1;
     };
+    // Warm-up: the first grabs on Windows offscreen can come
+    // back blank before the frame cache settles.
+    (void)grabLine(QStringLiteral("warmup"));
+    (void)grabLine(QStringLiteral("warmup"));
     const int plain = digitLeft(QStringLiteral("X"));
     const int bolt = digitLeft(QStringLiteral("⚡"));
-    std::printf("digit ink left: plain=%d bolt=%d\n", plain, bolt);
+    std::printf("digit ink left: plain=%d bolt=%d cw=%d ch=%d\n",
+                plain, bolt, term.cellWidthPx(),
+                term.cellHeightPx());
     CHECK(plain > 0 && bolt > 0);
     // ⚡ may allocate 1 or 2 cells depending on the VT width
     // table; the digit must start at that grid column, never
