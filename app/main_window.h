@@ -22,6 +22,7 @@ Q_IMPORT_PLUGIN(QGifPlugin)
 Q_IMPORT_PLUGIN(QWebpPlugin)
 #endif
 #include <QClipboard>
+#include <QCompleter>
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1041,6 +1042,7 @@ private:
     // close; model rows are node headers + sessions).
     QFrame *picker_ = nullptr;
     QLineEdit *pickerEdit_ = nullptr;
+    QLineEdit *pickerCwdEdit_ = nullptr; // PickerNew only
     QListView *pickerList_ = nullptr;
     QStandardItemModel *pickerModel_ = nullptr;
     QLabel *pickerFooter_ = nullptr;
@@ -1379,10 +1381,12 @@ private:
                      int splitOrientation = -1);
 
     void createCustomAgent(const QString &host, const CustomAgent &agent,
-                           int splitOrientation = -1);
+                           int splitOrientation = -1,
+                           const QString &cwdOverride = QString());
 
     void createTerminal(const QString &host, const QString &command,
-                        int splitOrientation = -1);
+                        int splitOrientation = -1,
+                        const QString &cwd = QString());
 
     void queuePendingCreate(const QString &host, const char *kind,
                             int splitOrientation);

@@ -828,12 +828,14 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
                  ->preeditString()
                  .isEmpty();
     }
-    if (pickerEdit_ && watched == pickerEdit_ &&
-        event->type() == QEvent::InputMethod) {
-        pickerComposing_ =
-            !static_cast<QInputMethodEvent *>(event)
-                 ->preeditString()
-                 .isEmpty();
+    if ((pickerEdit_ && watched == pickerEdit_) ||
+        (pickerCwdEdit_ && watched == pickerCwdEdit_)) {
+        if (event->type() == QEvent::InputMethod) {
+            pickerComposing_ =
+                !static_cast<QInputMethodEvent *>(event)
+                     ->preeditString()
+                     .isEmpty();
+        }
     }
     if (event->type() == QEvent::KeyPress ||
         event->type() == QEvent::KeyRelease) {
@@ -842,7 +844,8 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
             event->type() == QEvent::KeyPress &&
             handleOverlayKey(key))
             return true;
-        if (pickerEdit_ && watched == pickerEdit_ &&
+        if (((pickerEdit_ && watched == pickerEdit_) ||
+             (pickerCwdEdit_ && watched == pickerCwdEdit_)) &&
             event->type() == QEvent::KeyPress &&
             handlePickerKey(key))
             return true;
@@ -2198,6 +2201,7 @@ int MainWindow::pickerHeight() {
                                         : 30;
         }
     int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
+    if (pickerCwdEdit_) edit += pickerCwdEdit_->sizeHint().height();
     int footer =
         pickerFooter_ ? pickerFooter_->sizeHint().height() : 24;
     int maxH = qMax(200, height() - 70);
@@ -2259,18 +2263,21 @@ void MainWindow::createAgent(const QString &host, const QString &runtime,
 
 void MainWindow::createCustomAgent(const QString &host,
                                    const CustomAgent &agent,
-                                   int splitOrientation) {
+                                   int splitOrientation,
+                                   const QString &cwdOverride) {
     create_log::write(QStringLiteral(
         "createCustomAgent host=%1 name=%2").arg(host, agent.name));
     QJsonObject extra;
-    if (!agent.workingDir.isEmpty()) extra["cwd"] = agent.workingDir;
+    QString cwd = cwdOverride.isEmpty() ? agent.workingDir : cwdOverride;
+    if (!cwd.isEmpty()) extra["cwd"] = cwd;
     if (!agent.model.isEmpty()) extra["model"] = agent.model;
     createAgent(host, agent.runtime, extra, splitOrientation);
 }
 
 void MainWindow::createTerminal(const QString &host,
                                 const QString &command,
-                                int splitOrientation) {
+                                int splitOrientation,
+                                const QString &cwd) {
     create_log::write(QStringLiteral(
         "createTerminal host=%1 command=%2")
                           .arg(host, command.isEmpty()
@@ -2290,8 +2297,11 @@ void MainWindow::createTerminal(const QString &host,
     pendingShellExpiry_ = QDateTime::currentMSecsSinceEpoch() + 30000;
     create_log::write(QStringLiteral("send createShell host=%1").arg(host));
     queuePendingCreate(host, "startShell", splitOrientation);
-    sendCommand({{"cmd", "createShell"}, {"host", host},
-                 {"cols", newSessionCols()}, {"rows", newSessionRows()}});
+    QJsonObject cmd{{"cmd", "createShell"}, {"host", host},
+                    {"cols", newSessionCols()},
+                    {"rows", newSessionRows()}};
+    if (!cwd.isEmpty()) cmd["cwd"] = cwd;
+    sendCommand(cmd);
 }
 
 void MainWindow::maybeSendPendingShellCommand(SessionPane *pane) {
