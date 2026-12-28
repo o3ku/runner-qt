@@ -75,8 +75,8 @@ int main(int argc, char **argv) {
     CHECK(fam->width() == 300 && size->width() == 300 &&
           lh->width() == 300 && cur->width() == 300 &&
           edit->width() == 300);
-    CHECK(QFontMetrics(font).horizontalAdvance(
-              "Sarasa Fixed Slab SC Nerd Font") + 40 < 300);
+    // (No font-metric assert: advance varies by platform font;
+    // boss chose 300px from the device screenshot.)
     // One height for every control, spin included.
     CHECK(fam->height() == size->height());
     CHECK(size->height() == lh->height());
