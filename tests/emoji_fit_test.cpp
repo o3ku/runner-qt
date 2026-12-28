@@ -66,25 +66,23 @@ int main(int argc, char **argv) {
         QApplication::processEvents();
         return term.grab().toImage();
     };
-    // Digit ink position = first column where "prefix+0"
-    // differs from "prefix+ " in row 0.
-    auto digitLeft = [&](const QString &prefix) {
-        QImage withDigit = grabLine(prefix + QStringLiteral("0"));
-        QImage blank = grabLine(prefix + QStringLiteral(" "));
+    // Digit ink position: first non-background column inside
+    // the digit's own cell in row 0. (Diffing against a blank
+    // line proved unreliable on Windows offscreen: trailing
+    // space vs digit produced identical grabs.)
+    auto digitLeft = [&](const QString &prefix, int digitCol) {
+        QImage img = grabLine(prefix + QStringLiteral("0"));
+        const int cw = term.cellWidthPx();
         const int ch = term.cellHeightPx();
-        for (int x = 0; x < withDigit.width(); ++x)
+        QColor bg = img.pixelColor(img.width() - 2, 4 * ch + 2);
+        for (int x = digitCol * cw; x < (digitCol + 1) * cw; ++x)
             for (int y = 0; y < ch; ++y)
-                if (withDigit.pixelColor(x, y) !=
-                    blank.pixelColor(x, y))
-                    return x;
+                if (img.pixelColor(x, y) != bg) return x;
         return -1;
     };
-    // Warm-up: the first grabs on Windows offscreen can come
-    // back blank before the frame cache settles.
-    (void)grabLine(QStringLiteral("warmup"));
-    (void)grabLine(QStringLiteral("warmup"));
-    const int plain = digitLeft(QStringLiteral("X"));
-    const int bolt = digitLeft(QStringLiteral("⚡"));
+    const int plain = digitLeft(QStringLiteral("X"), 1);
+    // ⚡ allocates two cells in the VT width table.
+    const int bolt = digitLeft(QStringLiteral("⚡"), 2);
     std::printf("digit ink left: plain=%d bolt=%d cw=%d ch=%d\n",
                 plain, bolt, term.cellWidthPx(),
                 term.cellHeightPx());
@@ -96,6 +94,20 @@ int main(int argc, char **argv) {
     const int cw = term.cellWidthPx();
     CHECK(bolt >= plain - 1);
     CHECK(bolt <= plain + cw + 1);
+    // No ⚡ ink inside the digit cell: it must pixel-match the
+    // plain digit cell (same glyph, one cell later).
+    {
+        QImage plainImg = grabLine(QStringLiteral("X0"));
+        QImage boltImg = grabLine(QStringLiteral("⚡0"));
+        const int ch = term.cellHeightPx();
+        bool same = true;
+        for (int y = 0; y < ch && same; ++y)
+            for (int dx = 0; dx < cw; ++dx)
+                if (plainImg.pixelColor(cw + dx, y) !=
+                    boltImg.pixelColor(2 * cw + dx, y))
+                    same = false;
+        CHECK(same);
+    }
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }
