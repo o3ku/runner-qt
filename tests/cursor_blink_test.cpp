@@ -359,7 +359,10 @@ int main(int argc, char **argv) {
         pump(450);
         term.feed("\x1b[?25l\x1b[2J\x1b[H"
                   "\xe4\xb8\xad\xe6\x96\x87" "abcdefghij");
-        pump(50);
+        // Plain cell under hidden cursor: let any held fake
+        // latch release (260ms) so plain has no cursor block
+        // at the parked cell (col 14, inside compared range).
+        pump(450);
         QImage plain = term.grab().toImage();
         term.feed("\x1b[H\xe4\xb8\xad\xe6\x96\x87"
                   "\x1b[7ma\x1b[27m" "bcdefghij\x1b[1;5H");
