@@ -139,6 +139,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ime-cursor-test failed" }
           .\build\box-drawing-test.exe
           if ($LASTEXITCODE -ne 0) { throw "box-drawing-test failed" }
+          .\build\emoji-fit-test.exe
+          if ($LASTEXITCODE -ne 0) { throw "emoji-fit-test failed" }
           .\build\settings-controls-test.exe
           if ($LASTEXITCODE -ne 0) { throw "settings-controls-test failed" }
           .\build\new-popup-lifetime-test.exe

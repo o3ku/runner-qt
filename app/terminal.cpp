@@ -38,6 +38,7 @@
 
 #include "box_drawing.h"
 #include "cwd_logic.h"
+#include "emoji_fit_logic.h"
 #include "glyph_cache.h"
 #include "memory_guard_logic.h"
 #include "perf_log.h"
@@ -1703,6 +1704,9 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QColor fg;
         QString text;
         bool wide = false; // wide glyph: never merge narrow after it
+        // Emoji/symbol grapheme (emoji_fit_logic.h): isolated run,
+        // scaled to its allocated cells at draw time.
+        bool fitSymbol = false;
     };
     struct LineSeg { QRect rect; QColor color; int kind = 0; int row = 0; }; // 1 ul, 2 ul2, 3 strike
     struct BoxDraw { QRect rect; uint32_t cp; QColor fg; bool bold; int row = 0; };
@@ -1820,11 +1824,20 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     QColor textFg = drawFg;
                     if (style.flags & GHOSTTY_STYLE_FLAG_FAINT)
                         textFg = faintBlend(textFg, drawBg);
+                    // Emoji/symbol graphemes never merge: the
+                    // fallback font's advance/ink can exceed the
+                    // allocated cells (⚡ overpainting the next
+                    // digit), and a merged run would shift every
+                    // following glyph off the grid. Isolated, it
+                    // is scaled to fit at draw time and the next
+                    // run starts exactly at its grid column.
+                    bool fitSymbol = emojifit::isSymbolGrapheme(
+                        graphemeBuf.data(), buf.len);
                     // Merge into the previous run when contiguous,
                     // same style, narrow cell. A space may extend a
                     // run regardless of its own fg (nothing drawn).
-                    bool merge = !runs.isEmpty() && cellCols == 1 &&
-                                 !runs.last().wide &&
+                    bool merge = !fitSymbol && !runs.isEmpty() &&
+                                 cellCols == 1 && !runs.last().wide &&
                                  runs.last().y == viewportY &&
                                  runs.last().endCol == x &&
                                  runs.last().fontKind == fontKind &&
@@ -1832,7 +1845,8 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                     if (!merge && !isSpace)
                         runs.append(TextRun{x, viewportY, x, fontKind,
                                             textFg, QString(),
-                                            cellCols == 2});
+                                            cellCols == 2 || fitSymbol,
+                                            fitSymbol});
                     if (merge || !isSpace) {
                         QString &runText = runs.last().text;
                         for (size_t i = 0;
@@ -1928,11 +1942,53 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                : kind == 2 ? italicFont
                            : font_;
     };
+    // Draw an isolated symbol grapheme fitted to its allocated
+    // cell box: measure advance and ink, scale uniformly down
+    // when either overflows, centred in the box. Unscaled when
+    // it already fits (ordinary ink overhang stays).
+    auto drawFittedSymbol = [&](QPainter &p, const QString &text,
+                                const QFont &font, qreal allocX,
+                                qreal allocW, qreal cellTop,
+                                qreal baselineY) {
+        QFontMetricsF fm2(font);
+        const qreal advance = fm2.horizontalAdvance(text);
+        const QRectF ink = fm2.boundingRect(text);
+        const qreal contentLeft = qMin<qreal>(0, ink.x());
+        const qreal contentRight =
+            qMax(advance, ink.x() + ink.width());
+        const qreal contentW = contentRight - contentLeft;
+        const double scale = emojifit::fitScale(
+            allocW, contentW, cellH_, ink.height());
+        p.setFont(font);
+        if (scale >= 0.999) {
+            p.drawText(QPointF(allocX, baselineY), text);
+            return;
+        }
+        const qreal originX = allocX +
+            (allocW - contentW * scale) / 2 - contentLeft * scale;
+        const qreal originY = cellTop +
+            (cellH_ - ink.height() * scale) / 2 - ink.y() * scale;
+        p.save();
+        p.translate(originX, originY);
+        p.scale(scale, scale);
+        p.drawText(QPointF(0, 0), text);
+        p.restore();
+    };
     for (const TextRun &run : runs) {
         clipForRow(run.y);
         if (run.fg != curPen) {
             curPen = run.fg;
             cachePainter.setPen(run.fg);
+        }
+        if (run.fitSymbol) {
+            // Bypass the glyph cache: the scale is per-geometry
+            // and these runs are single graphemes.
+            curFontKind = -1;
+            drawFittedSymbol(
+                cachePainter, run.text, fontForKind(run.fontKind),
+                xPxF(run.x), (run.endCol - run.x) * cellWf_,
+                run.y * cellH_, run.y * cellH_ + baseline);
+            continue;
         }
         // Glyph cache (glyph_cache.h): cached runs draw their
         // shaped glyphs directly, pixel-identical to drawText.
@@ -2052,11 +2108,22 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         if (text == QLatin1String("-")) {
             drawBoxOrBlock(painter, cellRect, '-', pen, false);
         } else if (!text.trimmed().isEmpty()) {
-            painter.setFont(font_);
             painter.setPen(pen);
-            painter.drawText(QPointF(xPxF(cx),
-                                     cellRect.y() + baseline),
-                             text);
+            // Same symbol fitting as the main paint, so a ⚡
+            // under the block cursor does not spill either.
+            const uint32_t cp =
+                text.isEmpty() ? 0 : text[0].unicode();
+            if (emojifit::isSymbolCodepoint(cp)) {
+                drawFittedSymbol(painter, text, font_,
+                                 xPxF(cx), cellRect.width(),
+                                 cellRect.y(),
+                                 cellRect.y() + baseline);
+            } else {
+                painter.setFont(font_);
+                painter.drawText(QPointF(xPxF(cx),
+                                         cellRect.y() + baseline),
+                                 text);
+            }
         }
     };
     auto drawStyleCursor = [&](QRect cellRect) {
