@@ -524,13 +524,17 @@ Working (pending device verification on Windows):
 - Auto-update via GitHub Releases (syrr/runner-qt): startup check
   at most once a day (toggle in Settings -> 关于， default on;
   offline/rate-limit fails silently) plus manual check there and
-  in the command palette. A newer release shows a banner (dismiss
-  per version) and a Settings badge; download goes through the
-  domestic mirrors (gh-proxy.com, gh-proxy.org, ghfast.top) with direct-GitHub fallback, progress +
-  cancel, and the zip must match the published SHA-256 (asset
-  digest / runner-qt-windows.zip.sha256 / release notes) or it is
-  discarded. Nothing installs silently: after download + verify
-  it asks, then replaces the exe (old kept as
+  in the command palette. A check that finds a newer release
+  downloads it immediately (a dismissed version is skipped by
+  the startup check; a manual check overrides) through the
+  domestic mirrors (gh-proxy.com, gh-proxy.org, ghfast.top) with direct-GitHub fallback, with the
+  progress bar + cancel inline in Settings -> 关于 (no download
+  button, no progress dialog) and a banner (dismiss per version)
+  plus Settings badge; the zip must match the published SHA-256
+  (asset digest / runner-qt-windows.zip.sha256 / release notes)
+  or it is discarded. Nothing installs silently: after download
+  + verify a 「重启」 button appears in Settings -> 关于 (banner:
+  重启更新); clicking it replaces the exe (old kept as
   runner-qt.exe.old-v<version> for manual rollback; any failure
   before the new exe runs renames it back) and restarts
 - Windows notifications (WinRT toast, no tray icon) on session transitions across

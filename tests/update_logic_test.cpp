@@ -75,6 +75,27 @@ int main() {
     CHECK(!sha256Matches(hash, std::string(64, '0')));
     CHECK(!sha256Matches("", hash));
 
+    // Check-found-newer auto-downloads (boss 2026-12-28): manual
+    // check always, startup check unless dismissed; never when
+    // already downloaded or a download is running.
+    CHECK(shouldAutoDownload(true, false, false, false));
+    CHECK(shouldAutoDownload(true, true, false, false));
+    CHECK(shouldAutoDownload(false, false, false, false));
+    CHECK(!shouldAutoDownload(false, true, false, false));
+    CHECK(!shouldAutoDownload(true, false, true, false));
+    CHECK(!shouldAutoDownload(true, false, false, true));
+
+    // Surface phase: progress while downloading, restart once
+    // downloaded+verified.
+    CHECK(updatePhase(false, false, false) == UpdatePhase::None);
+    CHECK(updatePhase(true, false, false) ==
+          UpdatePhase::Available);
+    CHECK(updatePhase(true, true, false) ==
+          UpdatePhase::Downloading);
+    CHECK(updatePhase(true, false, true) ==
+          UpdatePhase::Downloaded);
+    CHECK(updatePhase(false, false, true) == UpdatePhase::None);
+
     if (failures == 0) std::printf("update_logic_test: all ok\n");
     return failures ? 1 : 0;
 }

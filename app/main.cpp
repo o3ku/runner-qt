@@ -1182,6 +1182,11 @@ void MainWindow::checkForUpdates(bool manual) {
         if (manual) showToast("正在检查更新…");
         return;
     }
+    if (downloading_) {
+        // A fresh check would overwrite update_ mid-download.
+        if (manual) showToast("正在下载更新 v" + update_.version + "…");
+        return;
+    }
     updateCheckInFlight_ = true;
     if (settingsCheckBtn_) settingsCheckBtn_->setEnabled(false);
     if (settingsUpdateStatus_)
@@ -1197,7 +1202,7 @@ void MainWindow::checkForUpdates(bool manual) {
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, manual] {
         updateCheckInFlight_ = false;
-        if (settingsCheckBtn_) settingsCheckBtn_->setEnabled(true);
+        refreshUpdateUi();
         int status = reply->attribute(
             QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray body = reply->readAll();
@@ -1232,6 +1237,10 @@ void MainWindow::checkForUpdates(bool manual) {
         if (!update_logic::isNewer(tag.toStdString(),
                                    currentVersion().toStdString())) {
             updateAvailable_ = false;
+            if (!downloading_) {
+                downloadStatusText_.clear();
+                downloadPercent_ = -1;
+            }
             refreshUpdateUi();
             if (settingsUpdateStatus_)
                 settingsUpdateStatus_->setText(
@@ -1275,61 +1284,130 @@ void MainWindow::checkForUpdates(bool manual) {
         bool dismissed =
             s.value("update/dismissedVersion").toString() ==
             info.version;
+        // Boss 2026-12-28: no download button — a check that
+        // finds a newer release downloads it right away
+        // (progress inline in Settings → 关于）; a dismissed
+        // version is skipped by the startup check only.
+        bool autoDownload = update_logic::shouldAutoDownload(
+            manual, dismissed, updateDownloaded(), downloading_);
         if (manual || !dismissed) {
             if (updateBanner_) updateBanner_->show();
-            showToast("发现新版本 v" + info.version +
-                      "，点顶部横幅下载");
+            showToast(updateDownloaded()
+                          ? "新版本 v" + info.version +
+                                " 已下载，可重启更新"
+                          : autoDownload
+                                ? "发现新版本 v" + info.version +
+                                      "，正在下载…"
+                                : "发现新版本 v" + info.version);
         }
+        if (autoDownload) downloadOrRestartUpdate();
     });
 }
 
+bool MainWindow::updateDownloaded() const {
+    return updateAvailable_ &&
+           downloadedVersion_ == update_.version &&
+           QFile::exists(downloadZipPath_);
+}
+
 void MainWindow::refreshUpdateUi() {
+    using update_logic::UpdatePhase;
+    UpdatePhase phase = update_logic::updatePhase(
+        updateAvailable_, downloading_, updateDownloaded());
     if (settingsButton_)
         settingsButton_->setToolTip(
-            updateAvailable_
-                ? "设置（有新版本 v" + update_.version + "）"
-                : "设置 (Ctrl+,)");
+            phase == UpdatePhase::Downloaded
+                ? "设置（新版本 v" + update_.version +
+                      " 已下载，可重启更新）"
+                : updateAvailable_
+                      ? "设置（有新版本 v" + update_.version + "）"
+                      : "设置 (Ctrl+,)");
     if (updateBannerLabel_ && updateAvailable_)
         updateBannerLabel_->setText(
-            "RunnerQt v" + update_.version + " 已发布（当前 v" +
-            currentVersion() + "）");
-    if (updateBannerDownload_) {
-        updateBannerDownload_->setText(
-            downloadedVersion_ == update_.version && updateAvailable_
-                ? "立即更新"
-                : "下载更新");
-        updateBannerDownload_->setEnabled(!downloading_);
+            phase == UpdatePhase::Downloading
+                ? "正在下载 RunnerQt v" + update_.version + "…" +
+                      (downloadPercent_ >= 0
+                           ? " " +
+                                 QString::number(downloadPercent_) +
+                                 "%"
+                           : QString())
+                : phase == UpdatePhase::Downloaded
+                      ? "RunnerQt v" + update_.version +
+                            " 已下载（当前 v" + currentVersion() +
+                            "），重启后更新"
+                      : "RunnerQt v" + update_.version +
+                            " 已发布（当前 v" + currentVersion() +
+                            "）");
+    if (updateBannerBtn_) {
+        updateBannerBtn_->setText(
+            phase == UpdatePhase::Downloaded
+                ? "重启更新"
+                : phase == UpdatePhase::Downloading ? "正在下载…"
+                                                    : "下载更新");
+        updateBannerBtn_->setEnabled(
+            phase != UpdatePhase::Downloading);
     }
-    if (settingsUpdateStatus_ && updateAvailable_)
-        settingsUpdateStatus_->setText(
-            "发现新版本 v" + update_.version + "（当前 v" +
-            currentVersion() + "）");
-    if (settingsDownloadBtn_) {
-        settingsDownloadBtn_->setVisible(updateAvailable_);
-        settingsDownloadBtn_->setText(
-            downloadedVersion_ == update_.version
-                ? "立即更新到 v" + update_.version
-                : "下载更新 v" + update_.version);
-        settingsDownloadBtn_->setEnabled(!downloading_);
+    // Settings → 关于: status line precedence is downloading >
+    // checking > downloaded > failure/cancel > available; with
+    // none of those the page's own last-check line stays.
+    if (settingsUpdateStatus_) {
+        if (phase == UpdatePhase::Downloading)
+            settingsUpdateStatus_->setText(downloadStatusText_);
+        else if (updateCheckInFlight_)
+            settingsUpdateStatus_->setText("正在检查更新…");
+        else if (phase == UpdatePhase::Downloaded)
+            settingsUpdateStatus_->setText(
+                "新版本 v" + update_.version +
+                " 已下载并通过 SHA-256 校验，点击「重启」更新（当前 v" +
+                currentVersion() + "）");
+        else if (updateAvailable_ && !downloadStatusText_.isEmpty())
+            settingsUpdateStatus_->setText(downloadStatusText_);
+        else if (updateAvailable_)
+            settingsUpdateStatus_->setText(
+                "发现新版本 v" + update_.version + "（当前 v" +
+                currentVersion() + "）");
+    }
+    if (settingsUpdateProgress_)
+        settingsUpdateProgress_->setVisible(
+            phase == UpdatePhase::Downloading);
+    if (settingsUpdateBar_) {
+        if (downloadPercent_ >= 0) {
+            settingsUpdateBar_->setRange(0, 100);
+            settingsUpdateBar_->setValue(downloadPercent_);
+            settingsUpdateBar_->setTextVisible(true);
+        } else {
+            settingsUpdateBar_->setRange(0, 0); // busy bar
+            settingsUpdateBar_->setTextVisible(false);
+        }
+    }
+    if (settingsRestartBtn_) {
+        settingsRestartBtn_->setVisible(
+            phase == UpdatePhase::Downloaded);
+        settingsRestartBtn_->setToolTip(
+            "替换当前程序为 v" + update_.version +
+            " 并重启（会话仅分离，不会结束）；旧版保留为 "
+            "runner-qt.exe.old-v" +
+            currentVersion() + "，出问题可手动改名回滚");
     }
     if (settingsNotesBtn_)
         settingsNotesBtn_->setVisible(updateAvailable_ &&
                                       !update_.notesUrl.isEmpty());
     if (settingsCheckBtn_)
-        settingsCheckBtn_->setEnabled(!updateCheckInFlight_);
+        settingsCheckBtn_->setEnabled(!updateCheckInFlight_ &&
+                                      !downloading_);
 }
 
-void MainWindow::downloadUpdate() {
+void MainWindow::downloadOrRestartUpdate() {
     if (!updateAvailable_ || downloading_) return;
-    if (downloadedVersion_ == update_.version &&
-        QFile::exists(downloadZipPath_)) {
-        promptApplyUpdate(); // already downloaded + verified
+    if (updateDownloaded()) {
+        extractAndApply(); // already downloaded + verified
         return;
     }
     downloading_ = true;
     downloadCancelled_ = false;
+    downloadPercent_ = -1;
+    downloadStatusText_ = "准备下载 v" + update_.version + "…";
     refreshUpdateUi();
-    showDownloadDialog();
     if (!update_.sha256.isEmpty() || update_.sha256Url.isEmpty()) {
         startDownloadAttempt(0);
         return;
@@ -1373,60 +1451,32 @@ void MainWindow::fetchChecksum(int attempt) {
             fetchChecksum(attempt + 1);
         } else {
             downloading_ = false;
-            closeDownloadDialog();
-            refreshUpdateUi();
-            framelessMessage(
-                this, "更新",
+            reportDownloadFailure(
                 "无法获取 v" + update_.version +
-                    " 的 SHA-256 校验值，已停止下载（不应用未校验的"
-                    "文件）。可稍后重试，或打开发行说明手动下载。",
-                {"确定"});
+                " 的 SHA-256 校验值，已停止下载（不应用未校验的"
+                "文件）。再次检查更新可重试，或打开发行说明手动下载。");
         }
     });
 }
 
-void MainWindow::showDownloadDialog() {
-    auto *dialog = new frameless::Dialog(
-        this, "下载更新 v" + update_.version);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setMinimumWidth(420);
-    auto *body = new QWidget(dialog);
-    auto *layout = new QVBoxLayout(body);
-    layout->setContentsMargins(16, 14, 16, 14);
-    layout->setSpacing(10);
-    downloadStatus_ = new QLabel("准备下载…", body);
-    downloadStatus_->setWordWrap(true);
-    layout->addWidget(downloadStatus_);
-    downloadBar_ = new QProgressBar(body);
-    downloadBar_->setRange(0, 100);
-    downloadBar_->setValue(0);
-    layout->addWidget(downloadBar_);
-    auto *row = new QHBoxLayout;
-    row->addStretch();
-    auto *cancel = new QPushButton("取消", body);
-    connect(cancel, &QPushButton::clicked, this,
-            [this] { cancelDownload(); });
-    row->addWidget(cancel);
-    layout->addLayout(row);
-    dialog->contentLayout()->addWidget(body);
-    downloadDialog_ = dialog;
-    // Closing the dialog (X) cancels like the button.
-    connect(dialog, &QDialog::finished, this, [this](int) {
-        if (downloading_) cancelDownload();
-    });
-    dialog->show();
-}
-
 void MainWindow::setDownloadStatus(const QString &text) {
-    if (downloadStatus_) downloadStatus_->setText(text);
+    downloadStatusText_ = text;
+    refreshUpdateUi();
 }
 
-void MainWindow::closeDownloadDialog() {
-    if (downloadDialog_) {
-        auto *dialog = downloadDialog_.data();
-        downloadDialog_ = nullptr;
-        dialog->close();
-    }
+void MainWindow::setDownloadPercent(int percent) {
+    downloadPercent_ = percent;
+    refreshUpdateUi();
+}
+
+void MainWindow::reportDownloadFailure(const QString &text) {
+    downloadPercent_ = -1;
+    downloadStatusText_ = text;
+    refreshUpdateUi();
+    // Inline in Settings -> About when it is open; otherwise a
+    // dialog, so a background auto-download failure is not lost.
+    if (!settingsUpdateStatus_)
+        framelessMessage(this, "更新", text, {"确定"});
 }
 
 void MainWindow::cancelDownload() {
@@ -1446,7 +1496,9 @@ void MainWindow::finishDownloadCancelled() {
         delete downloadFile_;
         downloadFile_ = nullptr;
     }
-    closeDownloadDialog();
+    downloadPercent_ = -1;
+    downloadStatusText_ =
+        "已取消下载 v" + update_.version + "，再次检查更新可重试";
     refreshUpdateUi();
     showToast("已取消下载更新");
 }
@@ -1465,10 +1517,7 @@ void MainWindow::startDownloadAttempt(int attempt) {
         delete downloadFile_;
         downloadFile_ = nullptr;
         downloading_ = false;
-        closeDownloadDialog();
-        refreshUpdateUi();
-        framelessMessage(this, "更新",
-                         "无法写入临时目录：" + dir, {"确定"});
+        reportDownloadFailure("无法写入临时目录：" + dir);
         return;
     }
     QString url = QString::fromStdString(update_logic::mirrorUrl(
@@ -1477,7 +1526,7 @@ void MainWindow::startDownloadAttempt(int attempt) {
                       QString::fromStdString(
                           update_logic::attemptLabel(attempt)) +
                       " 下载 v" + update_.version + "…");
-    if (downloadBar_) downloadBar_->setValue(0);
+    setDownloadPercent(0);
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   "RunnerQt/" + currentVersion());
@@ -1492,8 +1541,10 @@ void MainWindow::startDownloadAttempt(int attempt) {
     connect(reply, &QNetworkReply::downloadProgress, this,
             [this](qint64 received, qint64 total) {
         if (total <= 0 && update_.size > 0) total = update_.size;
-        if (downloadBar_ && total > 0)
-            downloadBar_->setValue(int(received * 100 / total));
+        downloadPercent_ =
+            total > 0
+                ? qBound(0, int(received * 100 / total), 100)
+                : -1;
         setDownloadStatus(
             QString("正在下载 v%1（%2）：%3 / %4 MB")
                 .arg(update_.version,
@@ -1537,13 +1588,9 @@ void MainWindow::startDownloadAttempt(int attempt) {
                 return;
             }
             downloading_ = false;
-            closeDownloadDialog();
-            refreshUpdateUi();
-            framelessMessage(
-                this, "更新",
+            reportDownloadFailure(
                 "下载失败（全部镜像与直连均失败）：" + errorText +
-                    "\n可稍后重试，或打开发行说明手动下载。",
-                {"确定"});
+                "\n再次检查更新可重试，或打开发行说明手动下载。");
             return;
         }
         if (downloadFile_) {
@@ -1554,10 +1601,7 @@ void MainWindow::startDownloadAttempt(int attempt) {
         if (!QFile::rename(partPath, downloadZipPath_)) {
             QFile::remove(partPath);
             downloading_ = false;
-            closeDownloadDialog();
-            refreshUpdateUi();
-            framelessMessage(this, "更新",
-                             "下载文件落盘失败，已停止。", {"确定"});
+            reportDownloadFailure("下载文件落盘失败，已停止。");
             return;
         }
         verifyDownloadedZip(attempt);
@@ -1573,8 +1617,8 @@ QString MainWindow::fileSha256(const QString &path) {
 }
 
 void MainWindow::verifyDownloadedZip(int attempt) {
+    downloadPercent_ = 100;
     setDownloadStatus("下载完成，正在校验 SHA-256…");
-    if (downloadBar_) downloadBar_->setValue(100);
     QString actual = fileSha256(downloadZipPath_);
     if (update_.sha256.isEmpty() ||
         !update_logic::sha256Matches(update_.sha256.toStdString(),
@@ -1589,39 +1633,30 @@ void MainWindow::verifyDownloadedZip(int attempt) {
             return;
         }
         downloading_ = false;
-        closeDownloadDialog();
-        refreshUpdateUi();
-        framelessMessage(
-            this, "更新",
+        reportDownloadFailure(
             update_.sha256.isEmpty()
                 ? "该版本未发布 SHA-256 校验值，已删除下载文件，"
                   "不应用未校验的更新。"
                 : "SHA-256 校验不符，已删除下载文件，不应用该更新。\n"
-                  "期望：" + update_.sha256 + "\n实际：" + actual,
-            {"确定"});
+                  "期望：" + update_.sha256 + "\n实际：" + actual);
         return;
     }
     downloading_ = false;
     downloadedVersion_ = update_.version;
-    closeDownloadDialog();
+    downloadStatusText_.clear();
     refreshUpdateUi();
-    promptApplyUpdate();
-}
-
-void MainWindow::promptApplyUpdate() {
-    int choice = framelessMessage(
-        this, "更新到 v" + update_.version,
-        "已下载并通过 SHA-256 校验。\n\n"
-        "「立即重启更新」会替换当前程序并重启（会话仅分离，"
-        "不会结束）；旧版保留为 runner-qt.exe.old-v" +
-            currentVersion() + "，出问题可手动改名回滚。\n"
-        "也可以先打开下载文件夹手动处理。",
-        {"立即重启更新", "稍后", "打开下载文件夹"});
-    if (choice == 0)
-        extractAndApply();
-    else if (choice == 2)
-        QDesktopServices::openUrl(QUrl::fromLocalFile(
-            QFileInfo(downloadZipPath_).absolutePath()));
+    // Boss 2026-12-28: no completion dialog — the 「重启」
+    // button in Settings → 关于 (and 重启更新 on the banner)
+    // is the explicit apply step.
+    bool dismissed = QSettings()
+                         .value("update/dismissedVersion")
+                         .toString() == update_.version;
+    if (updateBanner_ && !dismissed) updateBanner_->show();
+    if (!settingsUpdateStatus_)
+        showToast("新版本 v" + update_.version + " 已下载，" +
+                  (dismissed
+                       ? "在设置 → 关于点「重启」更新"
+                       : "点顶部横幅或设置 → 关于的「重启」更新"));
 }
 
 void MainWindow::extractAndApply() {

@@ -1010,13 +1010,25 @@ private:
     int autoCheckAttempts_ = 0;
     QWidget *updateBanner_ = nullptr;
     QLabel *updateBannerLabel_ = nullptr;
-    QPushButton *updateBannerDownload_ = nullptr;
-    // Settings → 关于 widgets, valid only while the dialog is open.
+    QPushButton *updateBannerBtn_ = nullptr;
+    // Settings → 关于 widgets, valid only while the dialog is
+    // open. Boss 2026-12-28: no download button and no download
+    // progress dialog — a check that finds a newer release
+    // downloads immediately with the progress bar inline here,
+    // then a 「重启」 button appears once verified.
     QPointer<QLabel> settingsUpdateStatus_;
-    QPointer<QPushButton> settingsCheckBtn_, settingsDownloadBtn_,
+    QPointer<QPushButton> settingsCheckBtn_, settingsRestartBtn_,
         settingsNotesBtn_;
-    bool settingsDownloadRequested_ = false;
-    // Download state (one at a time; mirror first, direct fallback).
+    QPointer<QProgressBar> settingsUpdateBar_;
+    QPointer<QWidget> settingsUpdateProgress_; // bar + cancel row
+    // Restart clicked inside Settings: close the dialog first
+    // (saving the custom agent/terminal tables, which only
+    // persist on close), then apply + restart.
+    bool settingsRestartRequested_ = false;
+    // Download state (one at a time; mirror first, direct
+    // fallback). Status/percent live here, not in a dialog, so
+    // reopening Settings → 关于 mid-download (or after it
+    // finished) shows the current progress / restart button.
     bool downloading_ = false;
     bool downloadCancelled_ = false;
     int downloadAttempt_ = 0; // index into update_logic sources
@@ -1024,9 +1036,8 @@ private:
     QFile *downloadFile_ = nullptr;
     QString downloadZipPath_;   // final verified zip location
     QString downloadedVersion_; // version of downloadZipPath_, if verified
-    QPointer<frameless::Dialog> downloadDialog_;
-    QPointer<QLabel> downloadStatus_;
-    QPointer<QProgressBar> downloadBar_;
+    QString downloadStatusText_; // last progress / failure line
+    int downloadPercent_ = -1;   // -1 = indeterminate
     // Command palette / host switcher overlay (one at a time,
     // rebuilt per open, deleted on close).
     QFrame *overlay_ = nullptr;
@@ -1218,8 +1229,11 @@ private:
     // Download goes through domestic mirrors (gh-proxy.com,
     // gh-proxy.org, ghfast.top) with direct-GitHub fallback; the zip's SHA-256 (asset digest / .sha256 asset /
     // release notes) must verify before anything is applied, and
-    // applying always waits for an explicit confirmation. The old
-    // exe is kept as runner-qt.exe.old-v<version> for rollback.
+    // applying always waits for the explicit 「重启」 click (boss
+    // 2026-12-28; the download itself starts as soon as a check
+    // finds a newer release, progress inline in Settings →
+    // 关于）. The old exe is kept as runner-qt.exe.old-v<version>
+    // for rollback.
     static QString currentVersion();
 
     void maybeAutoCheckUpdate();
@@ -1229,15 +1243,24 @@ private:
     // Banner / settings-button badge / Settings → 关于 widgets.
     void refreshUpdateUi();
 
-    void downloadUpdate();
+    // Banner / palette / About-restart action: start the
+    // download, or apply + restart when it is already
+    // downloaded and verified.
+    void downloadOrRestartUpdate();
+
+    // True when update_ is downloaded, verified and on disk.
+    bool updateDownloaded() const;
 
     void fetchChecksum(int attempt);
 
-    void showDownloadDialog();
-
+    // Progress line / percent shown inline in Settings → 关于
+    // (and summarised on the banner); percent -1 = busy bar.
     void setDownloadStatus(const QString &text);
+    void setDownloadPercent(int percent);
 
-    void closeDownloadDialog();
+    // Terminal download failure: inline status in About, plus a
+    // message dialog only when Settings is not open.
+    void reportDownloadFailure(const QString &text);
 
     void cancelDownload();
 
@@ -1248,9 +1271,6 @@ private:
     static QString fileSha256(const QString &path);
 
     void verifyDownloadedZip(int attempt);
-
-    // Explicit confirmation before anything is replaced.
-    void promptApplyUpdate();
 
     void extractAndApply();
 

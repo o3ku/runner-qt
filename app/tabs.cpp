@@ -113,11 +113,14 @@ void MainWindow::buildTitleBar(QWidget *center) {
     bannerRow->setSpacing(8);
     updateBannerLabel_ = new QLabel(updateBanner_);
     bannerRow->addWidget(updateBannerLabel_, 1);
-    updateBannerDownload_ = new QPushButton("下载更新", updateBanner_);
-    updateBannerDownload_->setFocusPolicy(Qt::NoFocus);
-    connect(updateBannerDownload_, &QPushButton::clicked, this,
-            [this] { downloadUpdate(); });
-    bannerRow->addWidget(updateBannerDownload_);
+    // Label follows the phase (refreshUpdateUi): 下载更新 while
+    // merely available, 正在下载… (disabled) during the
+    // auto-download, 重启更新 once downloaded + verified.
+    updateBannerBtn_ = new QPushButton("下载更新", updateBanner_);
+    updateBannerBtn_->setFocusPolicy(Qt::NoFocus);
+    connect(updateBannerBtn_, &QPushButton::clicked, this,
+            [this] { downloadOrRestartUpdate(); });
+    bannerRow->addWidget(updateBannerBtn_);
     auto *bannerNotes = new QPushButton("发行说明", updateBanner_);
     bannerNotes->setFocusPolicy(Qt::NoFocus);
     connect(bannerNotes, &QPushButton::clicked, this, [this] {

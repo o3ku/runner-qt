@@ -169,4 +169,31 @@ inline bool sha256Matches(const std::string &expected,
     return !e.empty() && e == a;
 }
 
+// Update flow (boss 2026-12-28): a check that finds a newer
+// release starts downloading immediately — progress inline in
+// Settings → 关于, no download button and no progress dialog.
+// Applying still waits for an explicit 「重启」 click once the
+// download is verified. A version the user dismissed
+// （忽略此版本） is not auto-downloaded by the startup check,
+// but a manual check overrides the dismissal.
+inline bool shouldAutoDownload(bool manual, bool dismissed,
+                               bool alreadyDownloaded,
+                               bool downloading) {
+    return !alreadyDownloaded && !downloading &&
+           (manual || !dismissed);
+}
+
+// Which update surface state the banner / About page shows:
+// progress bar while Downloading, 「重启」 button once
+// Downloaded, plain availability otherwise.
+enum class UpdatePhase { None, Available, Downloading, Downloaded };
+
+inline UpdatePhase updatePhase(bool available, bool downloading,
+                               bool downloaded) {
+    if (downloading) return UpdatePhase::Downloading;
+    if (available && downloaded) return UpdatePhase::Downloaded;
+    if (available) return UpdatePhase::Available;
+    return UpdatePhase::None;
+}
+
 } // namespace update_logic

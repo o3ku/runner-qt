@@ -890,7 +890,9 @@ void MainWindow::openSettings(int page) {
     aboutLayout->addWidget(new QLabel(
         QString("RunnerQt v%1\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
             .arg(rq_core_version()).arg(rq_abi_version()), about));
-    // 更新：自动检查开关（即时保存）+ 手动检查 + 状态/下载。
+    // 更新：自动检查开关（即时保存）+ 手动检查。检查到新版本
+    // 立即下载，进度条内嵌本页（boss 2026-12-28：无下载按钮、
+    // 无进度对话框）；下载校验完成后出「重启」按钮。
     auto *updateTitle = new QLabel("更新", about);
     QFont updateFont = updateTitle->font();
     updateFont.setBold(true);
@@ -910,15 +912,15 @@ void MainWindow::openSettings(int page) {
     connect(settingsCheckBtn_, &QPushButton::clicked, this,
             [this] { checkForUpdates(true); });
     updateRow->addWidget(settingsCheckBtn_);
-    settingsDownloadBtn_ = new QPushButton(about);
-    connect(settingsDownloadBtn_, &QPushButton::clicked, this,
+    settingsRestartBtn_ = new QPushButton("重启", about);
+    connect(settingsRestartBtn_, &QPushButton::clicked, this,
             [this, &dialog] {
-        // Close Settings first (saving font edits via accept),
-        // then download with its own progress dialog.
-        settingsDownloadRequested_ = true;
+        // Close Settings first (accept saves the custom
+        // agent/terminal tables), then apply + restart.
+        settingsRestartRequested_ = true;
         dialog.accept();
     });
-    updateRow->addWidget(settingsDownloadBtn_);
+    updateRow->addWidget(settingsRestartBtn_);
     settingsNotesBtn_ = new QPushButton("发行说明", about);
     connect(settingsNotesBtn_, &QPushButton::clicked, this, [this] {
         if (!update_.notesUrl.isEmpty())
@@ -940,6 +942,19 @@ void MainWindow::openSettings(int page) {
                             .toString("yyyy-MM-dd HH:mm")
                   : "尚未检查过更新");
     aboutLayout->addWidget(settingsUpdateStatus_);
+    settingsUpdateProgress_ = new QWidget(about);
+    auto *progressRow = new QHBoxLayout(settingsUpdateProgress_);
+    progressRow->setContentsMargins(0, 0, 0, 0);
+    settingsUpdateBar_ = new QProgressBar(settingsUpdateProgress_);
+    settingsUpdateBar_->setRange(0, 100);
+    settingsUpdateBar_->setValue(0);
+    progressRow->addWidget(settingsUpdateBar_, 1);
+    auto *cancelDownloadBtn =
+        new QPushButton("取消下载", settingsUpdateProgress_);
+    connect(cancelDownloadBtn, &QPushButton::clicked, this,
+            [this] { cancelDownload(); });
+    progressRow->addWidget(cancelDownloadBtn);
+    aboutLayout->addWidget(settingsUpdateProgress_);
     refreshUpdateUi();
     auto *diagTitle = new QLabel("诊断", about);
     QFont diagFont = diagTitle->font();
@@ -1127,8 +1142,10 @@ void MainWindow::openSettings(int page) {
     rebuildDirectTable_ = nullptr;
     settingsUpdateStatus_ = nullptr;
     settingsCheckBtn_ = nullptr;
-    settingsDownloadBtn_ = nullptr;
+    settingsRestartBtn_ = nullptr;
     settingsNotesBtn_ = nullptr;
+    settingsUpdateBar_ = nullptr;
+    settingsUpdateProgress_ = nullptr;
     Q_UNUSED(dialogResult);
 
     auto cell = [](QTableWidget *t, int r, int c) {
@@ -1157,8 +1174,8 @@ void MainWindow::openSettings(int page) {
     if (!okAgents || !okTerminals)
         showError("自定义定义保存失败，重启后可能丢失。");
     if (SessionPane *pane = focusedPane()) pane->term->setFocus();
-    if (settingsDownloadRequested_) {
-        settingsDownloadRequested_ = false;
-        downloadUpdate();
+    if (settingsRestartRequested_) {
+        settingsRestartRequested_ = false;
+        downloadOrRestartUpdate();
     }
 }

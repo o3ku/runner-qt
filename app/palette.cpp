@@ -742,14 +742,24 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
         runnerIcon("message-square.svg"),
         "test notification 通知",
         [this] { sendTestNotification(); });
-    add(updateAvailable_ ? "下载更新 v" + update_.version
-                         : "检查更新",
-        "操作 · GitHub Releases", "",
-        runnerIcon("refresh-cw.svg"),
-        "update check download 更新 检查 下载",
+    add(downloading_
+            ? "正在下载更新 v" + update_.version + "…"
+            : updateDownloaded()
+                  ? "重启更新到 v" + update_.version
+                  : updateAvailable_
+                        ? "下载更新 v" + update_.version
+                        : "检查更新",
+        downloading_ ? "操作 · 设置 → 关于查看进度"
+                     : "操作 · GitHub Releases",
+        "", runnerIcon("refresh-cw.svg"),
+        "update check download restart 更新 检查 下载 重启",
         [this] {
-            if (updateAvailable_) downloadUpdate();
-            else checkForUpdates(true);
+            if (downloading_)
+                openSettings(settings_logic::kAboutPage);
+            else if (updateAvailable_)
+                downloadOrRestartUpdate();
+            else
+                checkForUpdates(true);
         });
     add("刷新节点列表", "操作", "", runnerIcon("refresh-cw.svg"),
         "refresh nodes 刷新节点", [this] {
