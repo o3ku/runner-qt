@@ -9,6 +9,9 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <QKeyEvent>
 #include <QClipboard>
+#include <QLineEdit>
+#include <QVBoxLayout>
+#include <QWidget>
 #include <cstdio>
 
 #include "terminal.h"
@@ -26,9 +29,22 @@ static void check(const QByteArray &got, const QByteArray &want,
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    TerminalWidget term;
-    term.resize(800, 480);
-    term.show();
+    // A focusable sibling (like the split pane / QTabWidget in
+    // the real window) must not steal Tab for focus traversal:
+    // in a shell, Tab is completion.
+    QWidget window;
+    auto *layout = new QVBoxLayout(&window);
+    TerminalWidget term(&window);
+    QLineEdit sibling(&window);
+    layout->addWidget(&term);
+    layout->addWidget(&sibling);
+    window.resize(800, 480);
+    window.show();
+    window.activateWindow();
+    term.setFocus();
+    QApplication::processEvents();
+    const bool termHadFocus =
+        QApplication::focusWidget() == &term;
     QByteArray sent;
     QObject::connect(&term, &TerminalWidget::inputBytes,
                      [&sent](const QByteArray &data) { sent += data; });
@@ -47,6 +63,16 @@ int main(int argc, char **argv) {
           "\x1b[27;2;13~", "legacy shift+enter");
     check(press(Qt::Key_Return, Qt::ControlModifier, ""), "\n",
           "legacy ctrl+enter is LF");
+    // Tab is shell completion, not Qt focus traversal: plain
+    // Tab must reach the program as HT, Shift+Tab as CSI Z.
+    check(press(Qt::Key_Tab, Qt::NoModifier, "\t"), "\t",
+          "legacy tab is HT (completion)");
+    check(press(Qt::Key_Backtab, Qt::ShiftModifier, "\t"),
+          "\x1b[Z", "legacy shift+tab is CSI Z");
+    if (termHadFocus && QApplication::focusWidget() != &term) {
+        std::printf("FAIL tab moved focus out of terminal\n");
+        ++failures;
+    }
 
     // pi pushes Kitty keyboard flags on start.
     term.feed("\x1b[>7u");
@@ -61,6 +87,10 @@ int main(int argc, char **argv) {
     // Shifted printable still sends the character itself.
     check(press(Qt::Key_A, Qt::ShiftModifier, "A"), "A",
           "kitty shift+a");
+    check(press(Qt::Key_Tab, Qt::NoModifier, "\t"), "\t",
+          "kitty tab is HT (completion)");
+    check(press(Qt::Key_Backtab, Qt::ShiftModifier, "\t"),
+          "\x1b[9;2u", "kitty shift+tab is CSI-u");
 
     // Esc vs selection (boss rule): with a selection, plain
     // Esc cancels it locally and sends nothing (release too);

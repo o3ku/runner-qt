@@ -2462,6 +2462,27 @@ void TerminalWidget::focusOutEvent(QFocusEvent *event) {
 }
 
 bool TerminalWidget::event(QEvent *e) {
+    // Tab / Shift+Tab are terminal input (shell completion),
+    // never Qt focus traversal. QWidget::event would consume
+    // them for focusNextPrevChild before keyPressEvent runs
+    // whenever another focusable widget exists in the window
+    // (QTabWidget container, split pane), so completion
+    // silently did nothing and focus left the terminal.
+    // Ctrl+Tab stays the app's next-tab shortcut (handled in
+    // MainWindow's event filter before this), Alt+Tab is the
+    // OS switcher and never arrives here.
+    if (e->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(e);
+        if ((key->key() == Qt::Key_Tab ||
+             key->key() == Qt::Key_Backtab) &&
+            !(key->modifiers() &
+              (Qt::ControlModifier | Qt::AltModifier |
+               Qt::MetaModifier))) {
+            keyPressEvent(key);
+            key->accept();
+            return true;
+        }
+    }
     if (e->type() == QEvent::InputMethod) {
         auto *ime = static_cast<QInputMethodEvent *>(e);
         if (ime_.suspended()) {
