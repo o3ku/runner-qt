@@ -2633,7 +2633,8 @@ bool MainWindow::handleShortcut(QKeyEvent *key) {
             closeTab(tabs_->currentIndex());
         break;
     case ShortcutClosePane:
-        if (SessionPane *pane = focusedPane()) closePane(pane);
+        if (SessionPane *pane = focusedPane())
+            if (confirmClosePanes({pane})) closePane(pane);
         break;
     case ShortcutSplitRight:
         splitCurrentWithChooser(Qt::Horizontal);

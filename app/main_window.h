@@ -58,6 +58,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QProgressBar>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QMessageBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QPlainTextEdit>
@@ -1663,6 +1664,11 @@ private:
     void closePane(SessionPane *pane);
 
     void closeTab(int index);
+    // Confirm before detaching panes whose session is still
+    // running (boss 2026-12-28); true = proceed. One dialog
+    // for the whole batch (close-other-tabs included).
+    bool confirmClosePanes(const QVector<SessionPane *> &panes);
+    void closeOtherTabs(int keep);
 
     void unsplitTab(int index);
 

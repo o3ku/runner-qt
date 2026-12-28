@@ -694,10 +694,7 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
         if (tabPages_.size() > 1) {
             add("关闭其他标签", "操作 · 仅分离，不结束会话", "",
                 QIcon(), "close other tabs 关闭其他标签", [this] {
-                    int keep = tabs_->currentIndex();
-                    for (int i = int(tabPages_.size()) - 1; i >= 0;
-                         --i)
-                        if (i != keep) closeTab(i);
+                    closeOtherTabs(tabs_->currentIndex());
                 });
             add("下一个标签", "操作", "Ctrl+Tab", QIcon(),
                 "next tab 下一个标签", [this] { cycleTab(1); });
@@ -711,7 +708,8 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
                 "Ctrl+Shift+W", QIcon(), "close pane 关闭分屏",
                 [this] {
                     if (SessionPane *pane = focusedPane())
-                        closePane(pane);
+                        if (confirmClosePanes({pane}))
+                            closePane(pane);
                 });
             add("取消分屏", "操作 · 保留聚焦分屏", "", QIcon(),
                 "unsplit pane 取消分屏", [this] {

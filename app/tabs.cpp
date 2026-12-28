@@ -538,10 +538,60 @@ void MainWindow::removePaneFromTab(SessionPane *pane, bool deletePane) {
     saveLayout();
 }
 
+bool MainWindow::confirmClosePanes(
+        const QVector<SessionPane *> &panes) {
+    if (!QSettings()
+             .value("window/confirmCloseRunning", true)
+             .toBool())
+        return true;
+    QStringList running;
+    for (auto *pane : panes)
+        if (pane && tabs_logic::needsCloseConfirm(
+                        pane->status.toStdString(),
+                        pane->isShell))
+            running << pane->title;
+    if (running.isEmpty()) return true;
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Question);
+    box.setWindowTitle("关闭标签");
+    box.setText(running.size() == 1
+                    ? QStringLiteral("「%1」仍在运行，确定关闭标签？")
+                          .arg(running.first())
+                    : QStringLiteral("%1 个会话仍在运行，确定关闭？")
+                          .arg(running.size()));
+    box.setInformativeText(
+        "关闭仅分离标签，会话在主机上继续运行，可从会话列表重新打开。");
+    if (running.size() > 1)
+        box.setDetailedText(running.join("\n"));
+    auto *dontAsk = new QCheckBox("不再询问", &box);
+    box.setCheckBox(dontAsk);
+    QPushButton *closeBtn =
+        box.addButton("关闭标签", QMessageBox::AcceptRole);
+    box.addButton("取消", QMessageBox::RejectRole);
+    box.setDefaultButton(closeBtn);
+    box.exec();
+    if (box.clickedButton() != closeBtn) return false;
+    if (dontAsk->isChecked()) {
+        QSettings settings;
+        settings.setValue("window/confirmCloseRunning", false);
+        syncSettings(settings);
+    }
+    return true;
+}
+
 void MainWindow::closeTab(int index) {
     if (index < 0 || index >= tabPages_.size()) return;
     // Copy: closePane mutates tabPages_ and may delete the tab.
     QVector<SessionPane *> panes = tabPages_[index]->panes;
+    if (!confirmClosePanes(panes)) return;
+    for (auto *pane : panes) closePane(pane);
+}
+
+void MainWindow::closeOtherTabs(int keep) {
+    QVector<SessionPane *> panes;
+    for (int i = 0; i < tabPages_.size(); ++i)
+        if (i != keep) panes += tabPages_[i]->panes;
+    if (!confirmClosePanes(panes)) return;
     for (auto *pane : panes) closePane(pane);
 }
 
@@ -549,7 +599,9 @@ void MainWindow::unsplitTab(int index) {
     if (index < 0 || index >= tabPages_.size()) return;
     TabPage *tab = tabPages_[index];
     if (tab->panes.size() < 2) return;
-    closePane(tab->panes[1 - tab->focused]);
+    SessionPane *pane = tab->panes[1 - tab->focused];
+    if (!confirmClosePanes({pane})) return;
+    closePane(pane);
 }
 
 void MainWindow::onTabContextMenu(int index, const QPoint &global) {
@@ -581,10 +633,8 @@ void MainWindow::onTabContextMenu(int index, const QPoint &global) {
     addDeferredAction(menu, "关闭标签 (Alt+F)",
                    [this, index] { closeTab(index); });
     if (tabPages_.size() > 1)
-        addDeferredAction(menu, "关闭其他标签", [this, index] {
-            for (int i = int(tabPages_.size()) - 1; i >= 0; --i)
-                if (i != index) closeTab(i);
-        });
+        addDeferredAction(menu, "关闭其他标签",
+                          [this, index] { closeOtherTabs(index); });
     execMenu(menu, global);
 }
 

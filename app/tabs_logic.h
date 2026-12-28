@@ -95,4 +95,16 @@ inline int statusPriority(const std::string &status, bool unread) {
     return 1; // idle / unknown
 }
 
+// Closing a tab only detaches; the session keeps running on
+// its host. Confirm first when a task may be in flight: an
+// agent working/starting/waiting on the user, or a live shell
+// (its foreground command is not observable, so any live
+// shell counts). Idle/stopped/error agents close silently.
+inline bool needsCloseConfirm(const std::string &status, bool isShell) {
+    if (status == "working" || status == "starting" ||
+        status == "needsYou")
+        return true;
+    return isShell && status != "stopped" && status != "error";
+}
+
 }  // namespace tabs_logic

@@ -65,6 +65,17 @@ int main() {
     CHECK(statusPriority("working", false) > statusPriority("idle", false));
     CHECK(statusPriority("idle", false) > statusPriority("stopped", false));
 
+    // Close confirmation: running agent / live shell only.
+    CHECK(needsCloseConfirm("working", false));
+    CHECK(needsCloseConfirm("starting", false));
+    CHECK(needsCloseConfirm("needsYou", false));
+    CHECK(!needsCloseConfirm("idle", false));
+    CHECK(!needsCloseConfirm("stopped", false));
+    CHECK(!needsCloseConfirm("error", false));
+    CHECK(needsCloseConfirm("idle", true));
+    CHECK(!needsCloseConfirm("stopped", true));
+    CHECK(!needsCloseConfirm("error", true));
+
     if (failures == 0) std::printf("tabs_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }
