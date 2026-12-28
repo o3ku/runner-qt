@@ -47,6 +47,7 @@ int main() {
     CHECK(resolvePage(kAboutPage) == kAboutPage);
     CHECK(resolvePage(7) == kAboutPage);
     CHECK(resolvePage(-1) == 0);
+    CHECK(kInputWidth == 300);
     // Shortcut page: full table, palette/settings present.
     auto shortcuts = fullShortcuts();
     CHECK(shortcuts.size() >= 20);
@@ -100,6 +101,10 @@ int main() {
         // 外观与启动 lives on 通用 page, not Terminal (2026-12-27).
         CHECK(code.find("kGeneralPage") != std::string::npos);
         CHECK(code.find("外观与启动") == std::string::npos);
+        // Every settings form input uses the shared 300px
+        // width; no stale 240px input remains (2026-12-28).
+        CHECK(code.find("setFixedWidth(240)") == std::string::npos);
+        CHECK(code.find("settings_logic::kInputWidth") != std::string::npos);
     }
 #endif
     if (failures == 0)

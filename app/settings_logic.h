@@ -25,6 +25,10 @@ inline constexpr int kNotifyPage = 4;
 inline constexpr int kShortcutsPage = 5;
 inline constexpr int kAboutPage = 6;
 
+// One width for every settings form input (boss 2026-12-28:
+// 240px truncated "Sarasa Fixed Slab SC Nerd Font").
+inline constexpr int kInputWidth = 300;
+
 inline std::vector<std::string> categories() {
     return {"通用", "终端", "智能体", "账户", "通知", "快捷键", "关于"};
 }

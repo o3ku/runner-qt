@@ -21,6 +21,7 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <cstdio>
 #include "light_style.h"
+#include "settings_logic.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                     \
@@ -46,28 +47,36 @@ int main(int argc, char **argv) {
     auto *form = new QFormLayout(&w);
     form->setContentsMargins(20, 16, 20, 16);
     auto *fam = new QFontComboBox(&w);
-    fam->setFixedWidth(240);
+    fam->setFixedWidth(settings_logic::kInputWidth);
     auto *size = new QSpinBox(&w);
-    size->setFixedWidth(240);
+    size->setFixedWidth(settings_logic::kInputWidth);
     size->setValue(11);
     auto *lh = new QDoubleSpinBox(&w);
-    lh->setFixedWidth(240);
+    lh->setFixedWidth(settings_logic::kInputWidth);
     lh->setDecimals(2);
     lh->setValue(1.0);
     auto *cur = new QComboBox(&w);
-    cur->setFixedWidth(240);
+    cur->setFixedWidth(settings_logic::kInputWidth);
     cur->addItems({"a", "b"});
     auto *edit = new QLineEdit(&w);
-    edit->setFixedWidth(240);
+    edit->setFixedWidth(settings_logic::kInputWidth);
     form->addRow("font", fam);
     form->addRow("size", size);
     form->addRow("line", lh);
     form->addRow("cursor", cur);
     form->addRow("edit", edit);
-    w.resize(460, 300);
+    w.resize(520, 300);
     w.show();
     QApplication::processEvents();
 
+    // One width (300px, boss 2026-12-28) for every input,
+    // wide enough for long font family names.
+    CHECK(settings_logic::kInputWidth == 300);
+    CHECK(fam->width() == 300 && size->width() == 300 &&
+          lh->width() == 300 && cur->width() == 300 &&
+          edit->width() == 300);
+    CHECK(QFontMetrics(font).horizontalAdvance(
+              "Sarasa Fixed Slab SC Nerd Font") + 40 < 300);
     // One height for every control, spin included.
     CHECK(fam->height() == size->height());
     CHECK(size->height() == lh->height());

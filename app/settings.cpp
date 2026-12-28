@@ -221,10 +221,10 @@ void MainWindow::openSettings(int page) {
     aForm->setContentsMargins(0, 0, 0, 0);
     aForm->setVerticalSpacing(8);
     auto *uiFamily = new QFontComboBox(generalContent);
-    uiFamily->setFixedWidth(240);
+    uiFamily->setFixedWidth(settings_logic::kInputWidth);
     uiFamily->setCurrentFont(QFont(settings.value("font/uiFamily", QApplication::font().family()).toString()));
     auto *uiSize = new QSpinBox(generalContent);
-    uiSize->setFixedWidth(240);
+    uiSize->setFixedWidth(settings_logic::kInputWidth);
     uiSize->setRange(8, 24);
     uiSize->setValue(settings.value("font/uiSize", QApplication::font().pointSize()).toInt());
     auto applyUiFont = [this, uiFamily, uiSize, saveSetting] {
@@ -240,7 +240,7 @@ void MainWindow::openSettings(int page) {
     connect(uiSize, &QSpinBox::valueChanged, this,
             [applyUiFont](int) { applyUiFont(); });
     auto *themeCombo = new QComboBox(generalContent);
-    themeCombo->setFixedWidth(240);
+    themeCombo->setFixedWidth(settings_logic::kInputWidth);
     themeCombo->addItems({"跟随系统", "浅色", "深色（One Half Dark）"});
     themeCombo->setCurrentIndex(themeMode_);
     connect(themeCombo, &QComboBox::currentIndexChanged, this,
@@ -314,11 +314,11 @@ void MainWindow::openSettings(int page) {
     };
     groupHeading("字体与配色", true);
     auto *termFamily = new QFontComboBox(termPage);
-    termFamily->setFixedWidth(240);
+    termFamily->setFixedWidth(settings_logic::kInputWidth);
     termFamily->setFontFilters(QFontComboBox::MonospacedFonts);
     termFamily->setCurrentFont(QFont(settings.value("font/termFamily", termFont_.family()).toString()));
     auto *termSize = new QSpinBox(termPage);
-    termSize->setFixedWidth(240);
+    termSize->setFixedWidth(settings_logic::kInputWidth);
     termSize->setRange(8, 32);
     termSize->setValue(settings.value("font/termSize", termFont_.pointSize()).toInt());
     auto applyTermFont = [this, termFamily, termSize, saveSetting] {
@@ -334,7 +334,7 @@ void MainWindow::openSettings(int page) {
     tForm->addRow("终端字体", termFamily);
     tForm->addRow("终端字号", termSize);
     auto *lineHeight = new QDoubleSpinBox(termPage);
-    lineHeight->setFixedWidth(240);
+    lineHeight->setFixedWidth(settings_logic::kInputWidth);
     lineHeight->setRange(1.0, 1.6);
     lineHeight->setSingleStep(0.05);
     lineHeight->setDecimals(2);
@@ -354,7 +354,7 @@ void MainWindow::openSettings(int page) {
         "关闭时所有节点跟随 qt 主题；开启时远程节点用主机配色");
     groupHeading("光标");
     auto *cursorStyle = new QComboBox(termPage);
-    cursorStyle->setFixedWidth(240);
+    cursorStyle->setFixedWidth(settings_logic::kInputWidth);
     cursorStyle->addItems({"方块", "下划线", "竖线"});
     cursorStyle->setCurrentIndex(termSettings_.cursorStyle);
     connect(cursorStyle, &QComboBox::currentIndexChanged, this,
@@ -372,7 +372,7 @@ void MainWindow::openSettings(int page) {
     auto *delimLayout = new QHBoxLayout(delimRow);
     delimLayout->setContentsMargins(0, 0, 0, 0);
     auto *delimiters = new QLineEdit(termPage);
-    delimiters->setFixedWidth(240);
+    delimiters->setFixedWidth(settings_logic::kInputWidth);
     delimiters->setText(termSettings_.wordDelimiters);
     auto *delimReset = new QPushButton("恢复默认", termPage);
     delimLayout->addWidget(delimiters);
@@ -401,7 +401,7 @@ void MainWindow::openSettings(int page) {
                  [this](bool on) { termSettings_.pasteConfirm = on; });
     groupHeading("其他");
     auto *scrollback = new QSpinBox(termPage);
-    scrollback->setFixedWidth(240);
+    scrollback->setFixedWidth(settings_logic::kInputWidth);
     scrollback->setRange(100, 200000);
     scrollback->setSingleStep(1000);
     scrollback->setValue(termSettings_.scrollbackLines);
@@ -416,7 +416,7 @@ void MainWindow::openSettings(int page) {
                  "terminal/showScrollbar",
                  [this](bool on) { termSettings_.showScrollbar = on; });
     auto *bell = new QComboBox(termPage);
-    bell->setFixedWidth(240);
+    bell->setFixedWidth(settings_logic::kInputWidth);
     bell->addItems({"响铃", "视觉闪烁", "关闭"});
     bell->setCurrentIndex(termSettings_.bell);
     connect(bell, &QComboBox::currentIndexChanged, this,
