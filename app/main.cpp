@@ -62,7 +62,8 @@ MainWindow::MainWindow() {
     auto *emptyHint = new QLabel(
         "Ctrl+Shift+K 切换会话 · Ctrl+N / + 新建会话\n"
         "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
-        "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+F 关闭标签\n"
+        "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+F 关闭标签 · "
+        "Ctrl+Shift+Z 恢复关闭标签\n"
         "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
         empty);
     emptyHint->setObjectName("emptyHint");
@@ -2532,6 +2533,9 @@ MainWindow::Shortcut MainWindow::classifyShortcut(QKeyEvent *key) const {
     case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
     case Qt::Key_Backtab: return ShortcutPrevTab;
     case Qt::Key_W: return shift ? ShortcutClosePane : ShortcutNone;
+    // Ctrl+Shift+Z: restore recently closed tab (boss
+    // 2026-12-28). Plain Ctrl+Z still reaches the VT (suspend).
+    case Qt::Key_Z: return shift ? ShortcutRestoreTab : ShortcutNone;
     case Qt::Key_Backslash:
         return shift ? ShortcutSplitRight : ShortcutNone;
     case Qt::Key_Minus: return shift ? ShortcutSplitDown : ShortcutNone;
@@ -2667,9 +2671,15 @@ bool MainWindow::handleShortcut(QKeyEvent *key) {
         if (!key->isAutoRepeat() && tabs_->currentIndex() >= 0)
             closeTab(tabs_->currentIndex());
         break;
+    case ShortcutRestoreTab:
+        if (!key->isAutoRepeat()) restoreClosedTab();
+        break;
     case ShortcutClosePane:
         if (SessionPane *pane = focusedPane())
-            if (confirmClosePanes({pane})) closePane(pane);
+            if (confirmClosePanes({pane})) {
+                recordClosedPane(pane);
+                closePane(pane);
+            }
         break;
     case ShortcutSplitRight:
         splitCurrentWithChooser(Qt::Horizontal);
@@ -2823,7 +2833,10 @@ SessionPane *MainWindow::makePane(const QString &host, const QString &session,
     pane->term->applySettings(termSettings_);
     // Pane FocusIn tracking: application event filter.
     connect(pane->closeButton, &QToolButton::clicked, this,
-            [this, pane] { closePane(pane); });
+            [this, pane] {
+                recordClosedPane(pane);
+                closePane(pane);
+            });
     connect(pane->takeControlButton, &QPushButton::clicked, this,
             [this, pane] {
                 sendCommand({{"cmd", "takeControl"},

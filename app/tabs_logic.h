@@ -95,6 +95,80 @@ inline int statusPriority(const std::string &status, bool unread) {
     return 1; // idle / unknown
 }
 
+// Recently-closed tabs (Ctrl+Shift+Z, boss 2026-12-28):
+// closing only detaches, so a closed tab is just its pane
+// refs + arrangement. The stack is in-memory only (a restart
+// restores the persisted open layout, not close history).
+struct ClosedPane {
+    std::string host, session, title, status;
+    bool isShell = false;
+    bool unread = false;
+};
+
+struct ClosedTab {
+    std::vector<ClosedPane> panes;
+    bool vertical = false;
+    int focused = 0;
+    bool pinned = false;
+    int index = 0; // tab position when closed
+    std::vector<int> sizes; // splitter sizes, split tabs only
+};
+
+inline constexpr int kMaxClosedTabs = 20;
+
+// Push a just-closed tab. The same session may not sit in
+// two entries (reopen + close again would otherwise restore
+// a duplicate of an already-open pane): older entries lose
+// panes the new entry carries, and entries left empty drop.
+// Stack is capped, oldest first out.
+inline void pushClosedTab(std::vector<ClosedTab> &stack,
+                          ClosedTab tab) {
+    if (tab.panes.empty()) return;
+    if (int(tab.panes.size()) > kMaxPanesPerTab)
+        tab.panes.resize(kMaxPanesPerTab);
+    tab.focused = clampIndex(tab.focused, int(tab.panes.size()));
+    if (tab.panes.size() == 1) tab.vertical = false;
+    std::vector<ClosedTab> kept;
+    for (auto &old : stack) {
+        std::vector<ClosedPane> panes;
+        for (const auto &pane : old.panes) {
+            bool dup = false;
+            for (const auto &fresh : tab.panes)
+                if (fresh.host == pane.host &&
+                    fresh.session == pane.session)
+                    dup = true;
+            if (!dup) panes.push_back(pane);
+        }
+        if (panes.empty()) continue;
+        old.panes = std::move(panes);
+        old.focused =
+            clampIndex(old.focused, int(old.panes.size()));
+        if (old.panes.size() == 1) old.vertical = false;
+        kept.push_back(std::move(old));
+    }
+    kept.push_back(std::move(tab));
+    while (int(kept.size()) > kMaxClosedTabs)
+        kept.erase(kept.begin());
+    stack = std::move(kept);
+}
+
+// Panes of a closed tab that are not already open (the user
+// may have reopened one half of a split by hand meanwhile).
+inline std::vector<ClosedPane>
+restorablePanes(const ClosedTab &tab,
+                const std::vector<PaneRef> &open) {
+    std::vector<ClosedPane> out;
+    for (const auto &pane : tab.panes) {
+        bool isOpen = false;
+        for (const auto &ref : open)
+            if (ref.host == pane.host &&
+                ref.session == pane.session)
+                isOpen = true;
+        if (!isOpen) out.push_back(pane);
+    }
+    return out;
+}
+
 // Closing a tab only detaches; the session keeps running on
 // its host. Confirm first when a task may be in flight: an
 // agent working/starting/waiting on the user, or a live shell

@@ -76,6 +76,50 @@ int main() {
     CHECK(!needsCloseConfirm("stopped", true));
     CHECK(!needsCloseConfirm("error", true));
 
+    // Recently-closed stack: dedup across entries, split
+    // halves, cap, restorable filter.
+    {
+        std::vector<ClosedTab> stack;
+        ClosedTab a; a.index = 0;
+        a.panes = {{"h", "s1", "one", "idle", false, false}};
+        ClosedTab split; split.vertical = true; split.focused = 1;
+        split.index = 2; split.sizes = {300, 500};
+        split.panes = {{"h", "s2", "two", "working", false, true},
+                       {"h2", "s3", "three", "idle", true, false}};
+        pushClosedTab(stack, a);
+        pushClosedTab(stack, split);
+        CHECK(stack.size() == 2);
+        CHECK(stack.back().panes.size() == 2 &&
+              stack.back().vertical && stack.back().focused == 1);
+        // Reopen s2 by hand, close it again alone: the older
+        // split entry keeps only s3, no duplicate s2 anywhere.
+        ClosedTab again; again.index = 1;
+        again.panes = {{"h", "s2", "two", "idle", false, false}};
+        pushClosedTab(stack, again);
+        CHECK(stack.size() == 3);
+        CHECK(stack[1].panes.size() == 1 &&
+              stack[1].panes[0].session == "s3" &&
+              !stack[1].vertical);
+        CHECK(stack.back().panes[0].session == "s2");
+        // Restorable: already-open panes filtered out.
+        auto rest = restorablePanes(stack[1], {{"h2", "s3"}});
+        CHECK(rest.empty());
+        rest = restorablePanes(stack.back(), {{"h", "other"}});
+        CHECK(rest.size() == 1);
+        // Empty tab never recorded; cap drops oldest.
+        pushClosedTab(stack, ClosedTab{});
+        CHECK(stack.size() == 3);
+        for (int i = 0; i < kMaxClosedTabs + 5; ++i) {
+            ClosedTab t;
+            t.panes = {{"h", "x" + std::to_string(i), "", "idle",
+                        false, false}};
+            pushClosedTab(stack, t);
+        }
+        CHECK(int(stack.size()) == kMaxClosedTabs);
+        CHECK(stack.back().panes[0].session ==
+              "x" + std::to_string(kMaxClosedTabs + 4));
+    }
+
     if (failures == 0) std::printf("tabs_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

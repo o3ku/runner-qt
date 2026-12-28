@@ -41,6 +41,8 @@ int main() {
                                     custom).empty());
     CHECK(!shortcut_logic::conflict("newAgent", "Ctrl+Shift+P",
                                     custom).empty());
+    CHECK(!shortcut_logic::conflict("newAgent", "Ctrl+Shift+Z",
+                                    custom).empty());
     CHECK(!shortcut_logic::conflict("newAgent", "Alt+3",
                                     custom).empty());
     CHECK(!shortcut_logic::conflict("newAgent", "Ctrl+9",

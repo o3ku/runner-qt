@@ -563,7 +563,7 @@ bool MainWindow::confirmClosePanes(
                     : QStringLiteral("%1 个会话仍在运行，确定关闭？")
                           .arg(running.size()));
     box.setInformativeText(
-        "关闭仅分离标签，会话在主机上继续运行，可从会话列表重新打开。");
+        "关闭仅分离标签，会话在主机上继续运行，可用 Ctrl+Shift+Z 恢复或从会话列表重新打开。");
     if (running.size() > 1)
         box.setDetailedText(running.join("\n"));
     auto *dontAsk = new QCheckBox("不再询问", &box);
@@ -582,11 +582,139 @@ bool MainWindow::confirmClosePanes(
     return true;
 }
 
+static tabs_logic::ClosedPane closedPaneOf(SessionPane *pane) {
+    tabs_logic::ClosedPane out;
+    out.host = pane->host.toStdString();
+    out.session = pane->session.toStdString();
+    out.title = pane->agentTitle.toStdString();
+    out.status = pane->status.toStdString();
+    out.isShell = pane->isShell;
+    out.unread = pane->unread;
+    return out;
+}
+
+void MainWindow::recordClosedTab(TabPage *tab, int index) {
+    tabs_logic::ClosedTab closed;
+    for (auto *pane : tab->panes)
+        closed.panes.push_back(closedPaneOf(pane));
+    closed.vertical = tab->orientation == Qt::Vertical;
+    closed.focused = tab->focused;
+    closed.pinned = tab->pinned;
+    closed.index = index;
+    if (tab->splitter)
+        for (int s : tab->splitter->sizes())
+            closed.sizes.push_back(s);
+    tabs_logic::pushClosedTab(closedTabs_, std::move(closed));
+}
+
+void MainWindow::recordClosedPane(SessionPane *pane) {
+    if (!pane) return;
+    tabs_logic::ClosedTab closed;
+    closed.panes.push_back(closedPaneOf(pane));
+    closed.index = qMax(0, tabIndexOfPane(pane));
+    tabs_logic::pushClosedTab(closedTabs_, std::move(closed));
+}
+
+void MainWindow::restoreClosedTab() {
+    if (closedTabs_.empty()) {
+        showToast("没有最近关闭的标签");
+        return;
+    }
+    if (int(tabPages_.size()) >= tabs_logic::kMaxTabs) {
+        showToast(QString("标签已达上限 %1，先关闭一些标签")
+                      .arg(tabs_logic::kMaxTabs));
+        return; // entry kept for a later press
+    }
+    tabs_logic::ClosedTab closed = closedTabs_.back();
+    std::vector<tabs_logic::PaneRef> open;
+    for (auto *tab : tabPages_)
+        for (auto *pane : tab->panes)
+            open.push_back({pane->host.toStdString(),
+                            pane->session.toStdString()});
+    auto panes = tabs_logic::restorablePanes(closed, open);
+    closedTabs_.pop_back();
+    if (panes.empty()) {
+        // Reopened by hand meanwhile: just focus it.
+        if (!closed.panes.empty())
+            if (SessionPane *pane = paneFor(
+                    QString::fromStdString(closed.panes[0].host),
+                    QString::fromStdString(
+                        closed.panes[0].session)))
+                focusPane(pane, true);
+        return;
+    }
+    TabPage *tab = nullptr;
+    QVector<SessionPane *> made;
+    for (const auto &ref : panes) {
+        QString host = QString::fromStdString(ref.host);
+        QString session = QString::fromStdString(ref.session);
+        // Fresh overview data wins over the close-time copy
+        // (title/status/cwd may have moved on); the copy is
+        // the fallback for offline / not-yet-synced hosts.
+        ChatInfo chat;
+        bool known = false;
+        if (const ChatInfo *found = findChat(host, session)) {
+            chat = *found; // copy before any event-loop turn
+            known = true;
+        }
+        QString title = known ? chat.title
+                              : QString::fromStdString(ref.title);
+        if (title.isEmpty()) title = session.left(8);
+        SessionPane *pane = makePane(host, session, title);
+        pane->status = known ? chat.status
+                             : QString::fromStdString(ref.status);
+        pane->unread = known ? chat.unread : ref.unread;
+        pane->isShell = known ? chat.isShell() : ref.isShell;
+        pane->term->setSuppressBold(pane->isShell);
+        if (known)
+            pane->term->setPathContext(host == "local", chat.cwd,
+                                       chat.title, chat.runtime,
+                                       chat.isShell());
+        pane->showPlaceholder(lazyPlaceholderNote());
+        made.append(pane);
+        if (!tab)
+            tab = addTab(pane);
+        else
+            tab->panes.append(pane);
+    }
+    tab->pinned = closed.pinned;
+    tab->orientation =
+        closed.vertical ? Qt::Vertical : Qt::Horizontal;
+    tab->focused = tabs_logic::clampIndex(
+        closed.focused, int(made.size()));
+    QList<int> sizes;
+    for (int s : closed.sizes) sizes.append(s);
+    rebuildTabPage(tab, sizes);
+    // Back to its old position, inside its pin partition.
+    int pinnedCount = 0;
+    for (auto *t : tabPages_)
+        if (t->pinned) ++pinnedCount;
+    int lo = tab->pinned ? 0 : pinnedCount;
+    int hi = tab->pinned ? pinnedCount - 1
+                         : int(tabPages_.size()) - 1;
+    int at = qBound(lo, closed.index, qMax(lo, hi));
+    int from = int(tabPages_.indexOf(tab));
+    if (from >= 0 && at != from) {
+        tabPages_.move(from, at);
+        QWidget *page = tabs_->widget(from);
+        QString text = tabs_->tabText(from);
+        QSignalBlocker blocker(tabs_);
+        tabs_->removeTab(from);
+        tabs_->insertTab(at, page, text);
+    }
+    refreshTitleTabs();
+    focusPane(made[tab->focused], true); // attaches snapshot
+    if (made[tab->focused]->status == "stopped")
+        showToast("会话已停止，右键标签可恢复");
+    saveLayout();
+}
+
 void MainWindow::closeTab(int index) {
     if (index < 0 || index >= tabPages_.size()) return;
     // Copy: closePane mutates tabPages_ and may delete the tab.
     QVector<SessionPane *> panes = tabPages_[index]->panes;
     if (!confirmClosePanes(panes)) return;
+    recordClosedTab(tabPages_[index], index);
     for (auto *pane : panes) closePane(pane);
 }
 
@@ -595,6 +723,10 @@ void MainWindow::closeOtherTabs(int keep) {
     for (int i = 0; i < tabPages_.size(); ++i)
         if (i != keep) panes += tabPages_[i]->panes;
     if (!confirmClosePanes(panes)) return;
+    // Record in tab order: Ctrl+Shift+Z then restores the
+    // rightmost closed tab first, walking left per press.
+    for (int i = 0; i < tabPages_.size(); ++i)
+        if (i != keep) recordClosedTab(tabPages_[i], i);
     for (auto *pane : panes) closePane(pane);
 }
 
@@ -604,6 +736,7 @@ void MainWindow::unsplitTab(int index) {
     if (tab->panes.size() < 2) return;
     SessionPane *pane = tab->panes[1 - tab->focused];
     if (!confirmClosePanes({pane})) return;
+    recordClosedPane(pane); // restores as its own tab
     closePane(pane);
 }
 
@@ -638,6 +771,9 @@ void MainWindow::onTabContextMenu(int index, const QPoint &global) {
     if (tabPages_.size() > 1)
         addDeferredAction(menu, "关闭其他标签",
                           [this, index] { closeOtherTabs(index); });
+    if (!closedTabs_.empty())
+        addDeferredAction(menu, "恢复最近关闭的标签 (Ctrl+Shift+Z)",
+                          [this] { restoreClosedTab(); });
     execMenu(menu, global);
 }
 

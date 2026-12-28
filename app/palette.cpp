@@ -676,6 +676,11 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
                                  ? QString()
                                  : " " + term.args));
     }
+    if (!closedTabs_.empty())
+        add("恢复最近关闭的标签", "操作 · 连按逐个恢复，含分屏",
+            "Ctrl+Shift+Z", QIcon(),
+            "restore reopen closed tab 恢复关闭标签",
+            [this] { restoreClosedTab(); });
     // Tabs and splits (only what currently applies).
     if (!tabPages_.isEmpty()) {
         add("向右分屏…", "操作 · 选择会话放入右侧分屏",
@@ -708,8 +713,10 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
                 "Ctrl+Shift+W", QIcon(), "close pane 关闭分屏",
                 [this] {
                     if (SessionPane *pane = focusedPane())
-                        if (confirmClosePanes({pane}))
+                        if (confirmClosePanes({pane})) {
+                            recordClosedPane(pane);
                             closePane(pane);
+                        }
                 });
             add("取消分屏", "操作 · 保留聚焦分屏", "", QIcon(),
                 "unsplit pane 取消分屏", [this] {

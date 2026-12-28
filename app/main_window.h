@@ -908,6 +908,10 @@ private:
     QStackedWidget *centerStack_ = nullptr;
     QTabWidget *tabs_ = nullptr;
     QVector<TabPage *> tabPages_;
+    // Recently-closed tabs for Ctrl+Shift+Z (in-memory only;
+    // user-initiated closes record here, overview prunes and
+    // split replacements do not).
+    std::vector<tabs_logic::ClosedTab> closedTabs_;
     // Per-session tab prefs (pin + manual title), keyed
     // "host|session", persisted in QSettings "tabs/prefs" so
     // they survive tab close and restart (v0.22.0).
@@ -1488,6 +1492,7 @@ private:
         ShortcutNextTab,
         ShortcutPrevTab,
         ShortcutCloseTab,
+        ShortcutRestoreTab,
         ShortcutClosePane,
         ShortcutSplitRight,
         ShortcutSplitDown,
@@ -1684,6 +1689,14 @@ private:
     void closePane(SessionPane *pane);
 
     void closeTab(int index);
+    // Record a user-closed tab / pane on the Ctrl+Shift+Z
+    // stack (tabs_logic::pushClosedTab dedups + caps).
+    void recordClosedTab(TabPage *tab, int index);
+    void recordClosedPane(SessionPane *pane);
+    // Ctrl+Shift+Z: reopen the most recently closed tab at
+    // its old position (split arrangement included), one
+    // entry per press. Toasts when the stack is empty.
+    void restoreClosedTab();
     // Confirm before detaching panes whose session is still
     // running (boss 2026-12-28); true = proceed. One dialog
     // for the whole batch (close-other-tabs included).

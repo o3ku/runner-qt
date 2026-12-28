@@ -30,7 +30,7 @@ inline std::vector<Action> actions() {
 inline std::vector<std::string> reserved() {
     std::vector<std::string> out = {
         "Ctrl+Shift+P", "Ctrl+Shift+K", "Ctrl+Shift+H", "Ctrl+N",
-        "Ctrl+Shift+W", "Ctrl+Shift+F", "Ctrl+Shift+A",
+        "Ctrl+Shift+W", "Ctrl+Shift+Z", "Ctrl+Shift+F", "Ctrl+Shift+A",
         "Ctrl+Shift+C", "Ctrl+C", "Ctrl+Shift+V", "Ctrl+V", "Ctrl+,",
         "Ctrl+Tab", "Ctrl+Shift+Tab", "Alt+F",
         "Ctrl+Shift+\\", "Ctrl+Shift+-",
