@@ -2847,6 +2847,11 @@ MainWindow::Shortcut MainWindow::classifyShortcut(QKeyEvent *key) const {
     // Ctrl+Shift+Z: restore recently closed tab (boss
     // 2026-12-28). Plain Ctrl+Z still reaches the VT (suspend).
     case Qt::Key_Z: return shift ? ShortcutRestoreTab : ShortcutNone;
+    // Ctrl+Shift+X stop / Ctrl+Shift+R resume focused session
+    // (official Runner parity, boss 2026-12-29). Plain
+    // Ctrl+X / Ctrl+R still reach the VT.
+    case Qt::Key_X: return shift ? ShortcutStopSession : ShortcutNone;
+    case Qt::Key_R: return shift ? ShortcutResumeSession : ShortcutNone;
     case Qt::Key_Backslash:
         return shift ? ShortcutSplitRight : ShortcutNone;
     case Qt::Key_Minus: return shift ? ShortcutSplitDown : ShortcutNone;
@@ -2984,6 +2989,12 @@ bool MainWindow::handleShortcut(QKeyEvent *key) {
         break;
     case ShortcutRestoreTab:
         if (!key->isAutoRepeat()) restoreClosedTab();
+        break;
+    case ShortcutStopSession:
+        if (!key->isAutoRepeat()) stopFocusedSession();
+        break;
+    case ShortcutResumeSession:
+        if (!key->isAutoRepeat()) resumeFocusedSession();
         break;
     case ShortcutClosePane:
         if (SessionPane *pane = focusedPane())
@@ -3846,6 +3857,63 @@ void MainWindow::stopSession(const ChatInfo &chat) {
                  {"session", chat.session}});
 }
 
+void MainWindow::resumeSession(const ChatInfo &chat) {
+    if (!ensureConnected(chat.host)) return;
+    if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+        pane->status = "starting";
+        pane->clearPlaceholder();
+        refreshSessionUi();
+    }
+    sendCommand({{"cmd", "resumeSession"}, {"host", chat.host},
+                 {"session", chat.session},
+                 {"cols", newSessionCols()},
+                 {"rows", newSessionRows()}});
+}
+
+void MainWindow::stopFocusedSession() {
+    SessionPane *pane = focusedPane();
+    if (!pane) {
+        showToast("没有当前会话");
+        return;
+    }
+    const ChatInfo *found = findChat(pane->host, pane->session);
+    ChatInfo chat = found ? *found : ChatInfo{};
+    if (!found) {
+        chat.host = pane->host;
+        chat.session = pane->session;
+        chat.title = pane->title;
+        chat.status = pane->status;
+        chat.kind = pane->isShell ? "shell" : "chat";
+    }
+    if (!actionsFor(chat).stop) {
+        showToast("「" + chat.title + "」已停止");
+        return;
+    }
+    stopSession(chat);
+}
+
+void MainWindow::resumeFocusedSession() {
+    SessionPane *pane = focusedPane();
+    if (!pane) {
+        showToast("没有当前会话");
+        return;
+    }
+    const ChatInfo *found = findChat(pane->host, pane->session);
+    ChatInfo chat = found ? *found : ChatInfo{};
+    if (!found) {
+        chat.host = pane->host;
+        chat.session = pane->session;
+        chat.title = pane->title;
+        chat.status = pane->status;
+        chat.kind = pane->isShell ? "shell" : "chat";
+    }
+    if (!actionsFor(chat).resume) {
+        showToast("「" + chat.title + "」未停止，无需恢复");
+        return;
+    }
+    resumeSession(chat);
+}
+
 void MainWindow::restoreArchived(const ChatInfo &chat,
                                  int splitOrientation) {
     if (!ensureConnected(chat.host)) return;
@@ -3912,18 +3980,7 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
         addDeferredAction(menu, runnerIcon("play.svg"), "恢复会话",
                        [this, chat] {
             closePicker(false);
-            if (!ensureConnected(chat.host)) return;
-            if (SessionPane *pane =
-                    paneFor(chat.host, chat.session)) {
-                pane->status = "starting";
-                pane->clearPlaceholder();
-                refreshSessionUi();
-            }
-            sendCommand({{"cmd", "resumeSession"},
-                         {"host", chat.host},
-                         {"session", chat.session},
-                         {"cols", newSessionCols()},
-                         {"rows", newSessionRows()}});
+            resumeSession(chat);
         });
     if (actions.fork)
         addDeferredAction(menu, "Fork（派生新会话）",

@@ -725,6 +725,12 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
             add("切换分屏焦点", "操作", "Ctrl+Shift+[ / ]", QIcon(),
                 "focus pane 分屏焦点", [this] { cyclePane(1); });
         }
+        add("停止当前会话…", "操作 · 停止前确认", "Ctrl+Shift+X",
+            QIcon(), "stop session 停止会话",
+            [this] { stopFocusedSession(); });
+        add("恢复当前会话", "操作 · 已停止时恢复", "Ctrl+Shift+R",
+            runnerIcon("play.svg"), "resume session 恢复会话",
+            [this] { resumeFocusedSession(); });
         add("终端查找", "操作 · 在当前终端中查找", "Ctrl+Shift+F",
             runnerIcon("terminal.svg"), "find search 查找",
             [this] {

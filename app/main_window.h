@@ -1522,6 +1522,8 @@ private:
         ShortcutPrevTab,
         ShortcutCloseTab,
         ShortcutRestoreTab,
+        ShortcutStopSession,
+        ShortcutResumeSession,
         ShortcutClosePane,
         ShortcutSplitRight,
         ShortcutSplitDown,
@@ -1764,6 +1766,12 @@ private:
     void forkSession(const ChatInfo &chat);
     void restartSession(const ChatInfo &chat);
     void stopSession(const ChatInfo &chat);
+    void resumeSession(const ChatInfo &chat);
+    // Ctrl+Shift+X / Ctrl+Shift+R (official Runner parity,
+    // boss 2026-12-29): stop / resume the focused pane's
+    // session. Stop keeps the existing confirmation.
+    void stopFocusedSession();
+    void resumeFocusedSession();
     void restoreArchived(const ChatInfo &chat,
                          int splitOrientation = -1);
     // Shared action block for picker + tab context menus.
