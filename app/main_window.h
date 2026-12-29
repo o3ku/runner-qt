@@ -307,6 +307,7 @@ struct SessionPane : QWidget {
     QLabel *controlLabel = nullptr;
     QPushButton *takeControlButton = nullptr;
     QString controllerKind; // you/desktop/browser/none/""
+    qint64 lastAutoTakeMs = 0; // none-controller auto-take cooldown
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;
 
@@ -1606,6 +1607,9 @@ private:
 
     // ---- lazy attach (v0.17.0) ----
     bool paneInCurrentTab(SessionPane *pane);
+    // Controller became "none" on a visible pane: take the
+    // size automatically instead of showing 接管尺寸.
+    void maybeAutoTakeControl(SessionPane *pane);
     // Adaptive scrollback (v0.19.0, scrollback_budget.h):
     // current-tab live panes get the full user setting;
     // background panes and stopped placeholders share the

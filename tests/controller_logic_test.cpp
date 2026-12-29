@@ -5,8 +5,14 @@ int main() {
     using namespace controller_logic;
     assert(!showBanner("you"));
     assert(!showBanner(""));
-    assert(showBanner("desktop") && showBanner("browser") &&
-           showBanner("none"));
+    assert(showBanner("desktop") && showBanner("browser"));
+    assert(!showBanner("none")); // auto-takes, no banner
+    assert(shouldAutoTakeControl("none", true, 10000, 0));
+    assert(!shouldAutoTakeControl("none", false, 10000, 0));
+    assert(!shouldAutoTakeControl("browser", true, 10000, 0));
+    assert(!shouldAutoTakeControl("you", true, 10000, 0));
+    assert(!shouldAutoTakeControl("none", true, 12000, 10000));
+    assert(shouldAutoTakeControl("none", true, 13000, 10000));
     assert(bannerText("desktop", "") == "终端尺寸由主机桌面控制");
     assert(bannerText("browser", "iPhone") ==
            "终端尺寸由 iPhone 控制");

@@ -437,6 +437,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 pane->setController(ctl["kind"].toString(),
                                     ctl["name"].toString());
             }
+            maybeAutoTakeControl(pane);
             if (perf_log::enabled()) {
                 ++perfSnapshotCount_;
                 perf_log::write(QStringLiteral(
@@ -530,6 +531,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             const QJsonObject ctl = ev["controller"].toObject();
             pane->setController(ctl["kind"].toString(),
                                 ctl["name"].toString());
+            maybeAutoTakeControl(pane);
             if (paneInCurrentTab(pane) && ev["cols"].toInt() > 0)
                 pane->term->setGridSize(ev["cols"].toInt(),
                                         ev["rows"].toInt());
@@ -3283,6 +3285,21 @@ void MainWindow::detachBackgroundPanes() {
             showPanePlaceholder(pane);
         }
     }
+}
+
+void MainWindow::maybeAutoTakeControl(SessionPane *pane) {
+    if (!pane) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!controller_logic::shouldAutoTakeControl(
+            pane->controllerKind.toStdString(),
+            paneInCurrentTab(pane), now, pane->lastAutoTakeMs))
+        return;
+    pane->lastAutoTakeMs = now;
+    sendCommand({{"cmd", "takeControl"},
+                 {"host", pane->host},
+                 {"session", pane->session},
+                 {"cols", pane->term->desiredCols()},
+                 {"rows", pane->term->desiredRows()}});
 }
 
 bool MainWindow::attachPane(SessionPane *pane) {
