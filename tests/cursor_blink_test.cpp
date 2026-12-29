@@ -415,10 +415,12 @@ int main(int argc, char **argv) {
         // Sustained visible (back at shell prompt): releases.
         d = latch.observe(200, true, true, 5, 20, false, false, 1);
         CHECK(d.render == Render::Fake);
-        d = latch.observe(200 + kHoldMs + 10, true, true, 5, 20,
-                          false, false, 1);
+        d = latch.observe(200 + kVisibleHoldMs + 10, true, true,
+                          5, 20, false, false, 1);
         CHECK(d.render == Render::Hardware && !latch.latched);
-        // Sustained plain hidden cell (pager): releases to None.
+        CHECK(QString(d.releaseReason) == "visible");
+        // Sustained plain hidden cell AT the latch (pager):
+        // releases to None.
         latch.observe(1000, false, true, 5, 20, true, true, 1);
         for (int i = 1; i <= kMissLimit; ++i)
             d = latch.observe(1000 + i * 80, false, true, 5, 20,
@@ -427,6 +429,44 @@ int main(int argc, char **argv) {
         // Unlatched hardware cursor is immediate (shell).
         d = latch.observe(2000, true, true, 3, 4, false, false, 1);
         CHECK(d.render == Render::Hardware && d.x == 3);
+
+        // Recurrence 2026-12-29: mid-frame hidden parked
+        // samples inside streamed text must NOT move the
+        // latched cell, however fast they arrive.
+        latch.observe(3000, false, true, 5, 20, true, true, 1);
+        for (int i = 1; i <= 30; ++i) {
+            d = latch.observe(3000 + i * 16, false, true,
+                              10 + i, i % 10, true, false, 1);
+            CHECK(d.render == Render::Fake && d.x == 5 && d.y == 20);
+        }
+        // A transient coloured cell far away is only a
+        // candidate; the stable cell keeps rendering and the
+        // detection is not accepted (IME must not trust it).
+        d = latch.observe(3600, false, true, 40, 3, true, true, 1);
+        CHECK(d.event == Event::Candidate && !d.acceptedDetection);
+        CHECK(d.render == Render::Fake && d.x == 5 && d.y == 20);
+        d = latch.observe(3630, false, true, 41, 4, true, true, 1);
+        CHECK(d.event == Event::Candidate && d.x == 5);
+        // Genuine far move: same cell sustained confirms.
+        d = latch.observe(3700, false, true, 40, 3, true, true, 1);
+        CHECK(d.event == Event::Candidate && d.x == 5);
+        d = latch.observe(3700 + kCandidateMs + 10, false, true,
+                          40, 3, true, true, 1);
+        CHECK(d.event == Event::MovedFar && d.acceptedDetection);
+        CHECK(d.render == Render::Fake && d.x == 40 && d.y == 3);
+        // Near move (typing) is immediate.
+        d = latch.observe(3900, false, true, 41, 3, true, true, 1);
+        CHECK(d.render == Render::Fake && d.x == 41 &&
+              d.acceptedDetection);
+        // Mere absence (parked elsewhere, no detection) holds
+        // far longer than a plain-at-latch miss, then releases.
+        d = latch.observe(3900 + kAbsentHoldMs - 100, false, true,
+                          0, 0, true, false, 1);
+        CHECK(d.render == Render::Fake && latch.latched);
+        d = latch.observe(3900 + kAbsentHoldMs + 10, false, true,
+                          0, 0, true, false, 1);
+        CHECK(d.render == Render::None && !latch.latched);
+        CHECK(QString(d.releaseReason) == "absent");
     }
 
     // Widget streaming flicker: bar style + fake cursor, then
@@ -463,6 +503,32 @@ int main(int argc, char **argv) {
         term.repaint();
         img = term.grab().toImage();
         CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        // Recurrence 2026-12-29: mid-frame chunk leaves the
+        // hidden cursor parked inside streamed text (plain
+        // cell, far from input). The bar must stay at the
+        // input cell and the inverse block stay erased --
+        // the old latch followed the parked position.
+        for (int i = 0; i < 5; ++i) {
+            term.feed(QString("\x1b[3;%1Hstreaming text")
+                          .arg(5 + i).toUtf8());
+            term.repaint();
+            img = term.grab().toImage();
+            CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+            CHECK(img.pixelColor(2 * cw, 4) != bgc);
+        }
+        // Transient inverse cell far away (coloured streamed
+        // cell under the parked cursor): candidate only.
+        term.feed("\x1b[4;30H\x1b[7mX\x1b[27m\x1b[4;30H");
+        term.repaint();
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        CHECK(img.pixelColor(2 * cw, 4) != bgc);
+        // Frame completes back at the input cell.
+        term.feed("\x1b[1;3H\x1b[7m \x1b[27m\x1b[?25l\x1b[1;3H");
+        term.repaint();
+        img = term.grab().toImage();
+        CHECK(img.pixelColor(2 * cw + cw / 2, 4) == bgc);
+        CHECK(img.pixelColor(2 * cw, 4) != bgc);
     }
 
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);

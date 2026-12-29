@@ -2152,26 +2152,40 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
                              detectedFake, detectedCols);
     const bool heldEvent =
         cursorDecision.event == cursorstate::Event::HeldMiss ||
-        cursorDecision.event == cursorstate::Event::HeldVisible;
+        cursorDecision.event == cursorstate::Event::HeldVisible ||
+        cursorDecision.event == cursorstate::Event::Candidate;
     if (cursorDecision.event != cursorstate::Event::None &&
         (!heldEvent ||
          animClock_.elapsed() - lastCursorHeldLogMs_ >= 1000)) {
         if (heldEvent) lastCursorHeldLogMs_ = animClock_.elapsed();
+        // Discriminator for the streaming-flicker recurrence:
+        // latched cell vs live parked cell vs candidate, and
+        // the release reason/since-seen, so one ime.log tail
+        // separates latch churn from blink-phase issues.
         ime_log::write(QStringLiteral(
-                           "term cursor-%1 at=(%2,%3) visible=%4 "
-                           "detected=%5/%6")
+                           "term cursor-%1 render=(%2,%3) "
+                           "parked=(%4,%5) visible=%6 "
+                           "detected=%7/%8 reason=%9 sinceSeen=%10")
                            .arg(QLatin1String(cursorstate::eventName(
                                cursorDecision.event)))
                            .arg(cursorDecision.x).arg(cursorDecision.y)
+                           .arg(int(cursor.viewport_x))
+                           .arg(int(cursor.viewport_y))
                            .arg(cursor.visible).arg(detectedKnown)
-                           .arg(detectedFake));
+                           .arg(detectedFake)
+                           .arg(QLatin1String(
+                               cursorDecision.releaseReason))
+                           .arg(cursorDecision.sinceSeenMs));
     }
     if (cursorDecision.recheckMs > 0 && cursorRecheckTimer_ &&
-        !cursorRecheckTimer_->isActive())
+        (!cursorRecheckTimer_->isActive() ||
+         cursorRecheckTimer_->remainingTime() >
+             cursorDecision.recheckMs))
         cursorRecheckTimer_->start(cursorDecision.recheckMs);
-    // Fresh detection only: a held latch re-rendering the old
-    // cell must not re-trust it as the input position.
-    if (!cursor.visible && detectedKnown && detectedFake)
+    // Accepted detection only: a far candidate (transient
+    // coloured cell in streamed text) and a held latch must
+    // not re-trust a cell as the IME input position.
+    if (cursorDecision.acceptedDetection)
         noteDetectedFakeCursor(int(cursor.viewport_x),
                                int(cursor.viewport_y));
     const bool blinkOff = effectiveBlink && !blinkPhase;

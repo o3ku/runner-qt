@@ -1,47 +1,69 @@
 #pragma once
 #include <QtGlobal>
 
-// Cursor render latch (boss 2026-12-25: during agent streaming
-// the input cursor flickered between the user's bar style and
-// pi's inverse block, faster than the idle blink).
+// Cursor render latch (boss 2026-12-25 bar<->block flicker;
+// recurrence 2026-12-29: cursor still flickered at the agent
+// streaming update rate).
 //
-// Root shape: the fake (app-drawn) cursor was re-detected from
-// scratch on every paint, and any paint that missed it -- a
-// mid-redraw frame split across feed chunks (cell momentarily
-// plain, hardware cursor momentarily visible elsewhere), a
-// dirty band that collected the cursor row without painting it,
-// a scroll that moved the parked position before re-detection
-// -- skipped the style overlay and exposed the inverse block
-// baked into the frame cache. Idle frames detect cleanly, so
-// the flicker rate tracked the streaming redraw rate, not the
-// blink timer.
+// Merged audit root shape: pi hides the hardware cursor and
+// paints its own inverse cell at the input position, but a
+// redraw split across feed chunks leaves the HIDDEN cursor
+// parked wherever the last write ended -- inside the streamed
+// text, not at the input box (same mid-frame parked sample
+// that poisoned the IME anchor, 2026-12-28). The previous
+// latch followed that parked position on every paint, so the
+// style overlay jumped to transient cells and exposed pi's
+// inverse block at the real input cell; a parked cell that
+// happened to be inverse/bg-coloured even re-latched there.
+// Flicker frequency therefore tracked the update rate, not
+// the 530ms blink timer (blink phase is time-derived and
+// timer-aligned; it was not the moving part).
 //
-// This latch is the one owner of "an app-drawn cursor lives
-// here": once detected it holds through transient misses and
-// transient hardware-cursor excursions, following the parked
-// hidden-cursor position, and only releases on sustained
-// evidence (plain cell / visible cursor for kHoldMs across
-// kMissLimit collected frames) -- a real transition to a pager
-// or back to the shell prompt. Release is time-boxed and the
-// caller schedules a recheck paint at the deadline, so a
-// genuine transition settles within ~kHoldMs even if output
-// stops. DECSCUSR never enters: style/blink are the user's
-// settings alone (paint applies them to whichever render this
-// state machine picks).
+// Rules now, mirroring the IME anchor gating:
+// - A latched fake-cursor cell is STABLE. A hidden parked
+//   sample never moves it.
+// - Only a freshly paint-detected inverse/bg cell moves the
+//   latch: immediately when near the latched cell (typing,
+//   small scroll/layout shifts), or after the same far cell
+//   is detected sustained for kCandidateMs (input box really
+//   moved vs a transient coloured cell in streamed text).
+//   The first latch is immediate: it comes from a coherent
+//   snapshot/final frame whose parked cell is the input.
+// - Release needs sustained contrary evidence, tiered by
+//   strength: plain cell AT the latched position (pager took
+//   over the cell) kHoldMs; visible hardware cursor (back at
+//   a shell prompt) kVisibleHoldMs; mere absence of detection
+//   while parked elsewhere (mid-redraw) kAbsentHoldMs, so a
+//   slow chunk gap cannot release/re-latch cycle.
+// - DECSCUSR never enters: style/blink are the user's
+//   settings alone.
 namespace cursorstate {
 
 inline constexpr qint64 kHoldMs = 260;
+inline constexpr qint64 kVisibleHoldMs = 400;
+inline constexpr qint64 kAbsentHoldMs = 1200;
+inline constexpr qint64 kCandidateMs = 80;
 inline constexpr int kMissLimit = 4;
 
 enum class Render { None, Hardware, Fake };
-enum class Event { None, Latched, HeldMiss, HeldVisible, Released };
+enum class Event {
+    None, Latched, MovedFar, Candidate,
+    HeldMiss, HeldVisible, Released
+};
 
 struct Decision {
     Render render = Render::None;
     int x = 0, y = 0, cols = 1;
     Event event = Event::None;
-    // Caller should repaint after this many ms to re-evaluate
-    // a held latch (0 = no recheck needed).
+    // True when this paint's detected fake cell was accepted
+    // as the input position (only then may the IME anchor
+    // trust it; a far candidate is not trusted yet).
+    bool acceptedDetection = false;
+    // Release diagnostics: why, and how long since the fake
+    // cursor was last actually detected.
+    const char *releaseReason = "";
+    int releasedX = 0, releasedY = 0;
+    qint64 sinceSeenMs = 0;
     int recheckMs = 0;
 };
 
@@ -51,29 +73,87 @@ struct CursorLatch {
     qint64 lastSeenMs = 0;
     int misses = 0;
     qint64 visibleSinceMs = -1;
+    // Far/initial detection candidate awaiting confirmation.
+    bool candidateValid = false;
+    int candX = 0, candY = 0, candCols = 1;
+    qint64 candSinceMs = 0;
+    int candSeen = 0;
 
     void reset() { *this = CursorLatch(); }
 
-    // One paint's observation. detectedKnown=false when the
-    // cursor cell was not collected this paint (detection
-    // unknown, not negative evidence).
+    static bool nearCell(int ax, int ay, int bx, int by) {
+        return qAbs(ay - by) <= 2 && qAbs(ax - bx) <= 16;
+    }
+
     Decision observe(qint64 nowMs, bool visible, bool inViewport,
                      int curX, int curY, bool detectedKnown,
                      bool detectedFake, int detectedCols) {
         Decision d;
-        if (!visible && inViewport && detectedKnown && detectedFake) {
-            d.event = latched ? Event::None : Event::Latched;
-            latched = true;
-            x = curX;
-            y = curY;
-            cols = qMax(1, detectedCols);
-            lastSeenMs = nowMs;
-            misses = 0;
-            visibleSinceMs = -1;
-            d.render = Render::Fake;
-            d.x = x; d.y = y; d.cols = cols;
+        const bool detected =
+            !visible && inViewport && detectedKnown && detectedFake;
+        if (detected) {
+            if (!latched) {
+                latched = true;
+                x = curX; y = curY;
+                cols = qMax(1, detectedCols);
+                lastSeenMs = nowMs;
+                d.event = Event::Latched;
+                d.render = Render::Fake;
+                d.x = x; d.y = y; d.cols = cols;
+                d.acceptedDetection = true;
+                return d;
+            }
+            const bool near = nearCell(x, y, curX, curY);
+            if (near) {
+                candidateValid = false;
+                x = curX; y = curY;
+                cols = qMax(1, detectedCols);
+                lastSeenMs = nowMs;
+                misses = 0;
+                visibleSinceMs = -1;
+                d.render = Render::Fake;
+                d.x = x; d.y = y; d.cols = cols;
+                d.acceptedDetection = true;
+                return d;
+            }
+            // Far move or first latch: confirm the same cell
+            // sustained before trusting it.
+            if (!candidateValid || candX != curX || candY != curY) {
+                candidateValid = true;
+                candX = curX; candY = curY;
+                candCols = qMax(1, detectedCols);
+                candSinceMs = nowMs;
+                candSeen = 1;
+            } else {
+                ++candSeen;
+                candCols = qMax(1, detectedCols);
+            }
+            if (candSeen >= 2 && nowMs - candSinceMs >= kCandidateMs) {
+                const bool wasLatched = latched;
+                latched = true;
+                x = candX; y = candY; cols = candCols;
+                candidateValid = false;
+                lastSeenMs = nowMs;
+                misses = 0;
+                visibleSinceMs = -1;
+                d.event = wasLatched ? Event::MovedFar
+                                     : Event::Latched;
+                d.render = Render::Fake;
+                d.x = x; d.y = y; d.cols = cols;
+                d.acceptedDetection = true;
+                return d;
+            }
+            d.event = Event::Candidate;
+            d.recheckMs = int(kCandidateMs - (nowMs - candSinceMs)) + 10;
+            if (latched) { // keep rendering the stable cell
+                d.render = Render::Fake;
+                d.x = x; d.y = y; d.cols = cols;
+            }
             return d;
         }
+        // No accepted detection this paint. A candidate that
+        // stops being detected was transient: drop it.
+        if (candidateValid && !visible) candidateValid = false;
         if (!latched) {
             if (visible && inViewport) {
                 d.render = Render::Hardware;
@@ -81,50 +161,55 @@ struct CursorLatch {
             }
             return d;
         }
-        // Latched from here.
-        if (!inViewport) {
-            // Scrolled away: draw nothing, keep the latch for
-            // the return to the bottom (re-detection refreshes
-            // it; a stale latch releases on the next in-viewport
-            // sustained miss/visible run).
-            return d;
-        }
+        if (!inViewport) return d; // scrolled away: keep latch
+        d.sinceSeenMs = nowMs - lastSeenMs;
         if (visible) {
             if (visibleSinceMs < 0) visibleSinceMs = nowMs;
             const qint64 heldFor = nowMs - visibleSinceMs;
-            if (heldFor >= kHoldMs) {
-                reset();
+            if (heldFor >= kVisibleHoldMs) {
                 d.event = Event::Released;
+                d.releaseReason = "visible";
+                d.releasedX = x; d.releasedY = y;
+                reset();
                 d.render = Render::Hardware;
                 d.x = curX; d.y = curY;
                 return d;
             }
-            // Transient excursion (mid-redraw) or the first
-            // frames back at a shell prompt: keep rendering
-            // the fake cursor at its latched cell, suppress
-            // the hardware cursor wherever it is.
             d.event = Event::HeldVisible;
             d.render = Render::Fake;
             d.x = x; d.y = y; d.cols = cols;
-            d.recheckMs = int(kHoldMs - heldFor) + 10;
+            d.recheckMs = int(kVisibleHoldMs - heldFor) + 10;
             return d;
         }
         visibleSinceMs = -1;
-        // Follow the parked hidden-cursor position: typing and
-        // streaming scroll move the input cell before the next
-        // clean detection, and the style must move with it.
-        x = curX;
-        y = curY;
-        if (detectedKnown && !detectedFake) {
+        // Hidden parked sample: NEVER moves the latched cell.
+        const bool plainAtLatch =
+            detectedKnown && !detectedFake &&
+            curX == x && curY == y;
+        if (plainAtLatch) {
             ++misses;
-            const qint64 sinceSeen = nowMs - lastSeenMs;
-            if (misses >= kMissLimit && sinceSeen >= kHoldMs) {
-                reset();
+            if (misses >= kMissLimit && d.sinceSeenMs >= kHoldMs) {
                 d.event = Event::Released;
-                return d; // plain cell, no cursor (pager)
+                d.releaseReason = "plain-at-latch";
+                d.releasedX = x; d.releasedY = y;
+                d.x = x; d.y = y;
+                reset();
+                return d;
             }
             d.event = Event::HeldMiss;
-            d.recheckMs = int(qMax<qint64>(10, kHoldMs - sinceSeen)) + 10;
+            d.recheckMs =
+                int(qMax<qint64>(10, kHoldMs - d.sinceSeenMs)) + 10;
+        } else if (d.sinceSeenMs >= kAbsentHoldMs) {
+            d.event = Event::Released;
+            d.releaseReason = "absent";
+            d.releasedX = x; d.releasedY = y;
+            d.x = x; d.y = y;
+            reset();
+            return d;
+        } else {
+            d.event = Event::HeldMiss;
+            d.recheckMs =
+                int(qMax<qint64>(10, kAbsentHoldMs - d.sinceSeenMs)) + 10;
         }
         d.render = Render::Fake;
         d.x = x; d.y = y; d.cols = cols;
@@ -136,6 +221,8 @@ inline const char *eventName(Event e) {
     switch (e) {
     case Event::None: return "none";
     case Event::Latched: return "latched";
+    case Event::MovedFar: return "moved-far";
+    case Event::Candidate: return "candidate";
     case Event::HeldMiss: return "held-miss";
     case Event::HeldVisible: return "held-visible";
     case Event::Released: return "released";
