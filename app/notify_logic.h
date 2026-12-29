@@ -84,6 +84,23 @@ public:
     Kind observe(const std::string &host, const std::string &session,
                  const SessionState &next, bool suppress = false) {
         std::string key = host + '\x1f' + session;
+        // A busy report from the host identity that delivered
+        // the last notification ends that episode, so the next
+        // completion is a new one. A busy report under another
+        // identity (the same machine via hub-self "HP" vs
+        // "local", lagging behind) must not end it: that is
+        // exactly the flap that re-fired the same completion
+        // minutes later (boss 2026-12-29).
+        if (next.status == "working" || next.status == "starting") {
+            for (auto it = notifiedEpisode_.begin();
+                 it != notifiedEpisode_.end();) {
+                if (it->second == host &&
+                    it->first.rfind(session + '\x1f', 0) == 0)
+                    it = notifiedEpisode_.erase(it);
+                else
+                    ++it;
+            }
+        }
         auto it = states_.find(key);
         if (it == states_.end()) {
             states_.emplace(key, next);
@@ -91,7 +108,14 @@ public:
         }
         Kind kind = classify(it->second, next);
         it->second = next;
-        return suppress ? Kind::None : kind;
+        if (suppress || kind == Kind::None) return Kind::None;
+        // One toast per episode+kind across identities: the
+        // duplicate path classifying the same transition again
+        // (even after the cooldown) is not a new episode.
+        if (notifiedEpisode_.count(
+                session + '\x1f' + std::to_string(int(kind))))
+            return Kind::None;
+        return kind;
     }
 
     // Called only after global and per-kind notification settings
@@ -101,13 +125,30 @@ public:
                            const std::string &session,
                            Kind kind, long long nowMs) {
         if (kind == Kind::None) return false;
-        std::string key = host + '\x1f' + session + '\x1f' +
+        // Cooldown is keyed by session+kind only, not host:
+        // session ids are globally unique, and the same
+        // session reported under two identities (local vs
+        // hub-self node name) must share one cooldown even
+        // when canonicalisation has not recognised the
+        // duplicate yet (nodes event still in flight).
+        std::string key = session + '\x1f' +
                           std::to_string(int(kind));
         auto it = lastNotified_.find(key);
         if (it != lastNotified_.end() &&
             nowMs - it->second < kCooldownMs)
             return false;
         lastNotified_[key] = nowMs;
+        notifiedEpisode_[key] = host;
+        // Prune stale cooldown entries so the map stays
+        // bounded now that retainOnly no longer erases them.
+        for (auto e = lastNotified_.begin();
+             e != lastNotified_.end();) {
+            if (e->first != key &&
+                nowMs - e->second >= kCooldownMs)
+                e = lastNotified_.erase(e);
+            else
+                ++e;
+        }
         return true;
     }
 
@@ -117,21 +158,15 @@ public:
     void retainOnly(const std::string &host,
                     const std::set<std::string> &sessions) {
         const std::string prefix = host + '\x1f';
-        for (auto it = lastNotified_.begin();
-             it != lastNotified_.end();) {
-            // key = host US session US kind
-            bool mine = it->first.rfind(prefix, 0) == 0;
-            std::string session;
-            if (mine) {
-                std::string rest =
-                    it->first.substr(prefix.size());
-                session = rest.substr(0, rest.rfind('\x1f'));
-            }
-            if (mine && sessions.count(session) == 0)
-                it = lastNotified_.erase(it);
-            else
-                ++it;
-        }
+        // Cooldown and episode entries survive a session
+        // vanishing from one overview: a momentary drop
+        // (reconnect, archive race) followed by reappearance
+        // must not reset them and re-fire the same toast.
+        // Stale cooldown entries are pruned in
+        // allowNotification; an episode ends on the next
+        // busy report from the delivering identity, and
+        // session ids are not reused.
+        (void)host;
         for (auto it = states_.begin(); it != states_.end();) {
             if (it->first.rfind(prefix, 0) == 0 &&
                 sessions.count(it->first.substr(prefix.size())) == 0)
@@ -143,7 +178,12 @@ public:
 
 private:
     std::map<std::string, SessionState> states_;
+    // session US kind -> last delivered toast time (cooldown,
+    // identity-independent).
     std::map<std::string, long long> lastNotified_;
+    // session US kind -> host identity that delivered it;
+    // cleared by a busy report from that same identity.
+    std::map<std::string, std::string> notifiedEpisode_;
 };
 
 } // namespace notify_logic

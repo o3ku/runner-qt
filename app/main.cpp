@@ -1184,6 +1184,7 @@ void MainWindow::collectNotification(const ChatInfo &chat,
         canonicalHostId(chat.host, chat.session);
     const bool localKnows =
         findChat("local", chat.session) != nullptr ||
+        findArchived("local", chat.session) != nullptr ||
         paneFor("local", chat.session) != nullptr;
     if (palette_logic::skipDuplicateNotification(duplicate,
                                                  localKnows))
@@ -2703,12 +2704,23 @@ bool MainWindow::hostIdIsSelf(const QString &id) const {
 bool MainWindow::hostIdIsLocalDuplicate(
         const QString &id, const QString &session) const {
     bool sessionKnownLocally = false;
-    if (!session.isEmpty())
+    if (!session.isEmpty()) {
+        // Archived counts too: during an archive race the
+        // session may only be in the local archived list
+        // while the hub path still reports it live.
         for (const ChatInfo &chat : chatsByHost_.value("local"))
             if (chat.session == session) {
                 sessionKnownLocally = true;
                 break;
             }
+        if (!sessionKnownLocally)
+            for (const ChatInfo &chat :
+                 archivedByHost_.value("local"))
+                if (chat.session == session) {
+                    sessionKnownLocally = true;
+                    break;
+                }
+    }
     bool shares = false;
     for (const auto &value : hosts_) {
         QJsonObject host = value.toObject();

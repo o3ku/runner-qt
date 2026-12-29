@@ -101,6 +101,35 @@ int main() {
     CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
     CHECK(c.allowNotification("h", "s", Kind::Completed, 132000));
 
+    // Same session under two identities (local vs hub-self
+    // node name "HP", boss 2026-12-29): one completion toast.
+    // The lagging duplicate path replays working -> idle
+    // minutes later; neither the shared cooldown nor the
+    // episode latch may let it fire again. A busy report
+    // from the delivering identity starts a new episode.
+    Tracker dup;
+    CHECK(dup.observe("local", "s", st("working")) == Kind::None);
+    CHECK(dup.observe("HP", "s", st("working")) == Kind::None);
+    CHECK(dup.observe("local", "s", st("idle", true)) ==
+          Kind::Completed);
+    CHECK(dup.allowNotification("local", "s", Kind::Completed, 1000));
+    // Duplicate path catches up within the cooldown.
+    CHECK(dup.observe("HP", "s", st("idle", true)) == Kind::None);
+    CHECK(!dup.allowNotification("HP", "s", Kind::Completed, 2000));
+    // Lagging flap after the cooldown: HP working must not
+    // end the episode local delivered.
+    CHECK(dup.observe("HP", "s", st("working")) == Kind::None);
+    CHECK(dup.observe("HP", "s", st("idle", true)) == Kind::None);
+    // Session vanishing from one overview keeps the cooldown.
+    dup.retainOnly("local", std::set<std::string>{});
+    CHECK(!dup.allowNotification("HP", "s", Kind::Completed, 60000));
+    // Genuine new cycle on the delivering identity re-fires.
+    CHECK(dup.observe("local", "s", st("working")) == Kind::None);
+    CHECK(dup.observe("local", "s", st("idle", true)) ==
+          Kind::Completed);
+    CHECK(dup.allowNotification("local", "s", Kind::Completed,
+                                300000));
+
     Tracker disabled;
     CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
     CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
