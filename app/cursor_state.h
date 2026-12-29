@@ -103,8 +103,8 @@ struct CursorLatch {
                 d.acceptedDetection = true;
                 return d;
             }
-            const bool near = nearCell(x, y, curX, curY);
-            if (near) {
+            const bool isNear = nearCell(x, y, curX, curY);
+            if (isNear) {
                 candidateValid = false;
                 x = curX; y = curY;
                 cols = qMax(1, detectedCols);
