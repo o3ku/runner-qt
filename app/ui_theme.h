@@ -21,6 +21,9 @@ inline QColor muted() { return dark() ? QColor(0x8b, 0x91, 0x9d) : QColor(0x8a, 
 inline QColor faint() { return dark() ? QColor(0x6e, 0x74, 0x80) : QColor(0xc3, 0xc6, 0xcf); }
 inline QColor selBg() { return dark() ? QColor(0x4b, 0x4f, 0x59) : QColor(0xd6, 0xd9, 0xe0); }
 inline QColor hoverBg() { return dark() ? QColor(0x45, 0x49, 0x54) : QColor(0xee, 0xf0, 0xf3); }
+// H/K/P panel row highlight: K's colour for both selected
+// and hovered rows (boss 2026-12-29).
+inline QColor panelHighlightBg() { return hoverBg(); }
 inline QColor titleBg() { return dark() ? QColor(0x40, 0x43, 0x4b) : QColor(0xf3, 0xe7, 0xd7); }
 inline QColor titleLine() { return dark() ? QColor(0x55, 0x58, 0x61) : QColor(0xe3, 0xc9, 0xa8); }
 inline QColor activeTabBg() { return dark() ? QColor(0x4b, 0x4f, 0x59) : QColor(0xff, 0xfa, 0xf2); }

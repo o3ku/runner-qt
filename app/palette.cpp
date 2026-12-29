@@ -157,10 +157,10 @@ void MainWindow::showOverlay(const QString &kind) {
     // No per-widget event filter on the input: the application
     // filter already sees its keys (a second filter on the
     // same object would double-handle them).
-    int width = qBound(360, kind == "host" ? 520 : 640,
-                       qMax(360, this->width() - 48));
+    int width = palette_logic::panelWidthFor(this->width());
     frame->resize(width, overlayHeight());
-    frame->move((this->width() - width) / 2, 56);
+    frame->move(palette_logic::panelXFor(this->width()),
+                palette_logic::kPanelTop);
     setTerminalImeSuspended(true);
     frame->show();
     frame->raise();

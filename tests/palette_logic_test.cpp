@@ -88,6 +88,16 @@ int main() {
     CHECK(!skipDuplicateNotification(true, false));
     CHECK(!skipDuplicateNotification(false, true));
 
+    // H/K/P share P geometry: 640 wide, centred, top 56;
+    // narrow windows shrink with a 360 floor.
+    CHECK(kPanelWidth == 640 && kPanelTop == 56);
+    CHECK(panelWidthFor(1280) == 640);
+    CHECK(panelXFor(1280) == 320);
+    CHECK(panelWidthFor(600) == 552);
+    CHECK(panelXFor(600) == 24);
+    CHECK(panelWidthFor(320) == 360);
+    CHECK(panelXFor(320) == 0);
+
     if (failures == 0) std::printf("palette_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

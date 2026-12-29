@@ -147,21 +147,24 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
         });
     });
     refreshPicker();
-    int width = mode == PickerNew ? 380 : 430;
-    width = qBound(340, width, qMax(340, this->width() - 24));
+    // K shares H/P panel geometry (640 wide, centred,
+    // top 56; boss 2026-12-29); new-session (+ / Ctrl+N)
+    // and split pickers stay compact/anchored.
+    bool centred = mode == PickerSessions && !split;
+    int width = centred
+        ? palette_logic::panelWidthFor(this->width())
+        : qBound(340, mode == PickerNew ? 380 : 430,
+                 qMax(340, this->width() - 24));
     frame->resize(width, pickerHeight());
     QPoint anchor = plusButton_
         ? plusButton_->mapTo(
               this, QPoint(plusButton_->width(),
                            plusButton_->height()))
         : QPoint(this->width(), 38);
-    // Ctrl+Shift+K grouped panel is horizontally centred
-    // (boss 2026-12-26); the new-session (+ / Ctrl+N) and
-    // split pickers stay anchored under the + button.
-    bool centred = mode == PickerSessions && !split;
-    int x = centred ? qMax(0, (this->width() - width) / 2)
+    int x = centred ? palette_logic::panelXFor(this->width())
                     : qMax(0, anchor.x() - width);
-    frame->move(x, anchor.y());
+    frame->move(x, centred ? palette_logic::kPanelTop
+                           : anchor.y());
     setTerminalImeSuspended(true);
     frame->show();
     frame->raise();

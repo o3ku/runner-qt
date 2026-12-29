@@ -13,6 +13,20 @@
 
 namespace palette_logic {
 
+// H (host) / K (sessions) / P (palette) share one panel
+// geometry: P's width and top offset, horizontally centred
+// (boss 2026-12-29). The compact new-session and split
+// pickers keep their anchored geometry.
+inline constexpr int kPanelWidth = 640;
+inline constexpr int kPanelTop = 56;
+inline int panelWidthFor(int windowWidth) {
+    return std::clamp(kPanelWidth, 360,
+                      std::max(360, windowWidth - 48));
+}
+inline int panelXFor(int windowWidth) {
+    return std::max(0, (windowWidth - panelWidthFor(windowWidth)) / 2);
+}
+
 inline std::vector<uint32_t> decodeUtf8(const std::string &s) {
     std::vector<uint32_t> out;
     for (size_t i = 0; i < s.size();) {

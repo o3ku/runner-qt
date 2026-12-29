@@ -909,17 +909,27 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
     if (toast_ && toast_->isVisible())
         toast_->move((width() - toast_->width()) / 2,
                      height() - toast_->height() - 16);
-    if (overlay_)
-        overlay_->move((width() - overlay_->width()) / 2, 56);
+    if (overlay_) {
+        overlay_->resize(palette_logic::panelWidthFor(width()),
+                         overlay_->height());
+        overlay_->move(palette_logic::panelXFor(width()),
+                       palette_logic::kPanelTop);
+    }
     if (picker_) {
-        // Keep the Ctrl+Shift+K panel centred on resize;
-        // new/split pickers stay right-anchored.
+        // K keeps H/P geometry on resize; new/split pickers
+        // stay right-anchored under the titlebar.
         bool centred = pickerMode_ == PickerSessions &&
                        !pickerSplit_;
-        picker_->move(centred
-                          ? qMax(0, (width() - picker_->width()) / 2)
-                          : qMax(0, width() - picker_->width() - 8),
-                      38);
+        if (centred) {
+            picker_->resize(
+                palette_logic::panelWidthFor(width()),
+                picker_->height());
+            picker_->move(palette_logic::panelXFor(width()),
+                          palette_logic::kPanelTop);
+        } else {
+            picker_->move(qMax(0, width() - picker_->width() - 8),
+                          38);
+        }
     }
 }
 

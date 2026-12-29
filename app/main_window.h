@@ -468,10 +468,9 @@ public:
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, idx);
         const QRect r = opt.rect;
-        if (opt.state & QStyle::State_Selected)
-            p->fillRect(r, uitheme::selBg());
-        else if (opt.state & QStyle::State_MouseOver)
-            p->fillRect(r, uitheme::hoverBg());
+        if (opt.state & (QStyle::State_Selected |
+                         QStyle::State_MouseOver))
+            p->fillRect(r, uitheme::panelHighlightBg());
         p->save();
         QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
         if (!icon.isNull())
@@ -566,7 +565,7 @@ public:
         // 2026-12-26 band too prominent); hover fill remains
         // as the interaction affordance.
         if (hovered)
-            p->fillRect(r, uitheme::hoverBg());
+            p->fillRect(r, uitheme::panelHighlightBg());
         p->save();
         QFont smallFont = opt.font;
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
