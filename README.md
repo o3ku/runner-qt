@@ -523,8 +523,13 @@ Working (pending device verification on Windows):
   full list lives in Settings -> 关于
 - Auto-update via GitHub Releases (syrr/runner-qt): startup check
   at most once a day (toggle in Settings -> 关于， default on;
-  offline/rate-limit fails silently) plus manual check there and
-  in the command palette. A check that finds a newer release
+  offline fails silently) plus manual check there and
+  in the command palette. A rate-limited (403/429) or unreachable
+  direct GitHub API check automatically falls through the mirrors
+  prefixing the same API URL (gh-proxy.com, gh-proxy.org,
+  ghfast.top); mirror responses must carry the canonical official
+  asset URLs and their hash is re-fetched from the published
+  .sha256 asset (direct first). A check that finds a newer release
   downloads it immediately (a dismissed version is skipped by
   the startup check; a manual check overrides) through the
   domestic mirrors (gh-proxy.com, gh-proxy.org, ghfast.top) with direct-GitHub fallback, with the

@@ -1288,24 +1288,70 @@ void MainWindow::checkForUpdates(bool manual) {
     }
     updateCheckInFlight_ = true;
     if (settingsCheckBtn_) settingsCheckBtn_->setEnabled(false);
+    checkForUpdatesAttempt(manual, 0, QString());
+}
+
+void MainWindow::checkForUpdatesAttempt(bool manual, int attempt,
+                                        const QString &firstFailure) {
+    QString source = QString::fromStdString(
+        update_logic::checkAttemptLabel(attempt));
+    updateCheckStatusText_ =
+        attempt == 0 ? QString("正在检查更新…")
+                     : "正在经 " + source + " 检查更新…";
     if (settingsUpdateStatus_)
-        settingsUpdateStatus_->setText("正在检查更新…");
-    QNetworkRequest req(QUrl(
-        "https://api.github.com/repos/syrr/runner-qt/releases/latest"));
+        settingsUpdateStatus_->setText(updateCheckStatusText_);
+    QNetworkRequest req(QUrl(QString::fromStdString(
+        update_logic::checkUrl(attempt))));
     req.setRawHeader("Accept", "application/vnd.github+json");
     req.setRawHeader("X-GitHub-Api-Version", "2022-11-28");
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   "RunnerQt/" + currentVersion());
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(15000);
     QNetworkReply *reply = ensureNet()->get(req);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, manual] {
-        updateCheckInFlight_ = false;
-        refreshUpdateUi();
+            [this, reply, manual, attempt, firstFailure] {
         int status = reply->attribute(
             QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray body = reply->readAll();
         reply->deleteLater();
+        QJsonObject rel = QJsonDocument::fromJson(body).object();
+        QString tag = rel["tag_name"].toString();
+        bool parseOk = status == 200 && !tag.isEmpty() &&
+                       !update_logic::parseVersion(
+                            tag.toStdString())
+                            .empty();
+        auto reason = [status, parseOk] {
+            if (status == 403 || status == 429)
+                return QString("GitHub API 限流");
+            if (status != 200)
+                return status
+                           ? QString("GitHub 返回 HTTP %1").arg(status)
+                           : QString("网络不可用");
+            return QString("响应无法解析");
+        };
+        // Rate limit / network / bad body: switch check source
+        // (direct -> gh-proxy.com -> gh-proxy.org -> ghfast.top)
+        // instead of failing the check outright (boss
+        // 2026-12-29).
+        if (update_logic::shouldFallbackCheck(status, parseOk) &&
+            attempt + 1 < update_logic::checkAttemptCount()) {
+            QString why = firstFailure.isEmpty() ? reason()
+                                                 : firstFailure;
+            updateCheckStatusText_ =
+                why + "，切换 " +
+                QString::fromStdString(
+                    update_logic::checkAttemptLabel(attempt + 1)) +
+                " 检查…";
+            if (settingsUpdateStatus_)
+                settingsUpdateStatus_->setText(updateCheckStatusText_);
+            checkForUpdatesAttempt(manual, attempt + 1, why);
+            return;
+        }
+        updateCheckInFlight_ = false;
+        updateCheckStatusText_.clear();
+        refreshUpdateUi();
         auto fail = [this, manual](const QString &why) {
             // Auto check fails silently (offline, rate limit).
             if (settingsUpdateStatus_)
@@ -1314,19 +1360,11 @@ void MainWindow::checkForUpdates(bool manual) {
                 framelessMessage(this, "检查更新",
                                  "检查失败：" + why, {"确定"});
         };
-        if (status == 403 || status == 429) {
-            fail("GitHub API 限流，稍后再试");
-            return;
-        }
-        if (status != 200) {
-            fail(status ? QString("GitHub 返回 HTTP %1").arg(status)
-                        : QString("网络不可用"));
-            return;
-        }
-        QJsonObject rel = QJsonDocument::fromJson(body).object();
-        QString tag = rel["tag_name"].toString();
-        if (tag.isEmpty()) {
-            fail("响应无法解析");
+        if (update_logic::shouldFallbackCheck(status, parseOk)) {
+            fail(firstFailure.isEmpty()
+                     ? reason() + "，稍后再试"
+                     : firstFailure + "，镜像检查也失败（" + reason() +
+                           "），稍后再试");
             return;
         }
         QSettings s;
@@ -1373,6 +1411,39 @@ void MainWindow::checkForUpdates(bool manual) {
             info.sha256 = QString::fromStdString(
                 update_logic::extractSha256(
                     rel["body"].toString().toStdString()));
+        if (!update_logic::isDirectCheckAttempt(attempt)) {
+            // Mirror discovery is untrusted: asset URLs must be
+            // the canonical official ones, and the hash is not
+            // taken from the mirror response — it is fetched
+            // from the published .sha256 asset instead (direct
+            // first, see fetchChecksum), so a bad mirror cannot
+            // pair fake bytes with a matching fake hash while
+            // direct GitHub is reachable.
+            if (!update_logic::isCanonicalAssetUrl(
+                    info.assetUrl.toStdString(), tag.toStdString(),
+                    "runner-qt-windows.zip")) {
+                if (attempt + 1 < update_logic::checkAttemptCount()) {
+                    updateCheckInFlight_ = true;
+                    if (settingsCheckBtn_)
+                        settingsCheckBtn_->setEnabled(false);
+                    checkForUpdatesAttempt(
+                        manual, attempt + 1,
+                        firstFailure.isEmpty()
+                            ? QString("镜像响应不可信")
+                            : firstFailure);
+                    return;
+                }
+                fail("镜像返回的下载地址不可信，稍后再试");
+                return;
+            }
+            info.notesUrl =
+                "https://github.com/syrr/runner-qt/releases/tag/" + tag;
+            info.sha256.clear();
+            info.sha256Url = QString::fromStdString(
+                update_logic::canonicalAssetUrl(
+                    tag.toStdString(),
+                    "runner-qt-windows.zip.sha256"));
+        }
         update_ = info;
         updateAvailable_ = !info.assetUrl.isEmpty();
         refreshUpdateUi();
@@ -1453,7 +1524,10 @@ void MainWindow::refreshUpdateUi() {
         if (phase == UpdatePhase::Downloading)
             settingsUpdateStatus_->setText(downloadStatusText_);
         else if (updateCheckInFlight_)
-            settingsUpdateStatus_->setText("正在检查更新…");
+            settingsUpdateStatus_->setText(
+                updateCheckStatusText_.isEmpty()
+                    ? QString("正在检查更新…")
+                    : updateCheckStatusText_);
         else if (phase == UpdatePhase::Downloaded)
             settingsUpdateStatus_->setText(
                 "新版本 v" + update_.version +
@@ -1512,15 +1586,21 @@ void MainWindow::downloadOrRestartUpdate() {
         return;
     }
     // No digest/notes hash: fetch the published .sha256 asset
-    // first (mirror, then direct); without a hash we refuse to
+    // first (direct, then mirrors — direct first so a
+    // mirror-discovered update still anchors its hash on
+    // GitHub when reachable); without a hash we refuse to
     // download at all rather than apply unverified bytes.
     setDownloadStatus("正在获取 SHA-256 校验文件…");
     fetchChecksum(0);
 }
 
 void MainWindow::fetchChecksum(int attempt) {
-    QString url = QString::fromStdString(update_logic::mirrorUrl(
-        update_.sha256Url.toStdString(), attempt));
+    // attempt 0 = direct, 1.. = mirrors (check-source order).
+    QString url =
+        attempt == 0
+            ? update_.sha256Url
+            : QString::fromStdString(update_logic::mirrorUrl(
+                  update_.sha256Url.toStdString(), attempt - 1));
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   "RunnerQt/" + currentVersion());
@@ -1546,7 +1626,7 @@ void MainWindow::fetchChecksum(int attempt) {
             update_.sha256 = hash;
             startDownloadAttempt(0);
         } else if (attempt + 1 <
-                   update_logic::downloadAttemptCount()) {
+                   update_logic::checkAttemptCount()) {
             fetchChecksum(attempt + 1);
         } else {
             downloading_ = false;

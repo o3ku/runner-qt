@@ -1016,6 +1016,7 @@ private:
     UpdateInfo update_;
     bool updateAvailable_ = false;
     bool updateCheckInFlight_ = false;
+    QString updateCheckStatusText_; // e.g. switching to a mirror
     int autoCheckAttempts_ = 0;
     QWidget *updateBanner_ = nullptr;
     QLabel *updateBannerLabel_ = nullptr;
@@ -1235,8 +1236,11 @@ private:
 
     // ---- auto-update: GitHub Releases check / download / apply ----
     // Check api.github.com/repos/syrr/runner-qt/releases/latest on
-    // startup (once a day, toggle in Settings → 关于） and manually.
-    // Download goes through domestic mirrors (gh-proxy.com,
+    // startup (once a day, toggle in Settings → 关于） and manually;
+    // a rate-limited (403/429) or unreachable direct check falls
+    // through the mirrors prefixing the same API URL (boss
+    // 2026-12-29), with canonical-URL validation on mirror
+    // responses. Download goes through domestic mirrors (gh-proxy.com,
     // gh-proxy.org, ghfast.top) with direct-GitHub fallback; the zip's SHA-256 (asset digest / .sha256 asset /
     // release notes) must verify before anything is applied, and
     // applying always waits for the explicit 「重启」 click (boss
@@ -1249,6 +1253,11 @@ private:
     void maybeAutoCheckUpdate();
 
     void checkForUpdates(bool manual);
+    // One check source (0 = direct API, 1.. = mirrors, see
+    // update_logic::checkUrl); firstFailure carries the direct
+    // failure reason for the final message.
+    void checkForUpdatesAttempt(bool manual, int attempt,
+                                const QString &firstFailure);
 
     // Banner / settings-button badge / Settings → 关于 widgets.
     void refreshUpdateUi();

@@ -57,6 +57,36 @@ int main() {
     CHECK(attemptLabel(0) == "gh-proxy.com 镜像");
     CHECK(attemptLabel(3) == "GitHub 直连");
 
+    // Check sources: direct API first, mirrors prefix the API
+    // URL after; rate limit / network / bad body fall through.
+    CHECK(checkAttemptCount() == 4);
+    CHECK(checkUrl(0) == latestReleaseApiUrl());
+    CHECK(checkUrl(1) ==
+          "https://gh-proxy.com/" + latestReleaseApiUrl());
+    CHECK(checkUrl(2) ==
+          "https://gh-proxy.org/" + latestReleaseApiUrl());
+    CHECK(checkUrl(3) == "https://ghfast.top/" + latestReleaseApiUrl());
+    CHECK(isDirectCheckAttempt(0) && !isDirectCheckAttempt(1));
+    CHECK(checkAttemptLabel(0) == "GitHub 直连");
+    CHECK(checkAttemptLabel(1) == "gh-proxy.com 镜像");
+    CHECK(shouldFallbackCheck(403, true));  // rate limited
+    CHECK(shouldFallbackCheck(429, true));
+    CHECK(shouldFallbackCheck(0, false));   // network error
+    CHECK(shouldFallbackCheck(502, false));
+    CHECK(shouldFallbackCheck(200, false)); // unparseable body
+    CHECK(!shouldFallbackCheck(200, true));
+    // Mirror discovery cannot redirect the download elsewhere.
+    CHECK(isCanonicalAssetUrl(asset, "v0.10.0",
+                              "runner-qt-windows.zip"));
+    CHECK(!isCanonicalAssetUrl(
+        "https://evil.example/runner-qt-windows.zip", "v0.10.0",
+        "runner-qt-windows.zip"));
+    CHECK(!isCanonicalAssetUrl(asset, "v0.10.1",
+                               "runner-qt-windows.zip"));
+    CHECK(canonicalAssetUrl("v0.10.0",
+                            "runner-qt-windows.zip.sha256") ==
+          asset + ".sha256");
+
     // SHA-256 extraction: notes line, sha256sum file, API digest.
     const std::string hash =
         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";

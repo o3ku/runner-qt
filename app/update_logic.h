@@ -133,6 +133,59 @@ inline std::string mirrorUrl(const std::string &assetUrl, int attempt) {
     return mirrorPrefixes()[attempt] + assetUrl;
 }
 
+// Update-check sources, in order: direct GitHub API first (its
+// asset digest is the trusted hash anchor), then the same
+// mirrors prefixing the API URL. Unauthenticated api.github.com
+// is rate-limited per IP (403/429, boss hit it 2026-12-29) and
+// the mirrors proxy + cache the API JSON, so a limited or
+// unreachable direct check falls through instead of failing.
+// Verified live 2026-12-29: gh-proxy.com/.org return the
+// releases/latest JSON for the prefixed API URL.
+inline const std::string &latestReleaseApiUrl() {
+    static const std::string url =
+        "https://api.github.com/repos/syrr/runner-qt/releases/latest";
+    return url;
+}
+
+inline int checkAttemptCount() {
+    return static_cast<int>(mirrorPrefixes().size()) + 1;
+}
+
+inline bool isDirectCheckAttempt(int attempt) { return attempt <= 0; }
+
+inline std::string checkUrl(int attempt) {
+    if (isDirectCheckAttempt(attempt)) return latestReleaseApiUrl();
+    return mirrorPrefixes()[attempt - 1] + latestReleaseApiUrl();
+}
+
+inline std::string checkAttemptLabel(int attempt) {
+    if (isDirectCheckAttempt(attempt)) return "GitHub 直连";
+    return attemptLabel(attempt - 1);
+}
+
+// Any non-200 (403/429 rate limit, 5xx, 0 = network error) or an
+// unparseable 200 body moves to the next check source.
+inline bool shouldFallbackCheck(int httpStatus, bool parseOk) {
+    return httpStatus != 200 || !parseOk;
+}
+
+// Canonical release-asset URL for this repo. A mirror-supplied
+// check response is only trusted for discovery: asset URLs must
+// be exactly the official ones (the download then re-prefixes
+// mirrors itself), so a bad mirror cannot point the download at
+// arbitrary bytes.
+inline std::string canonicalAssetUrl(const std::string &tag,
+                                     const std::string &name) {
+    return "https://github.com/syrr/runner-qt/releases/download/" +
+           tag + "/" + name;
+}
+
+inline bool isCanonicalAssetUrl(const std::string &url,
+                                const std::string &tag,
+                                const std::string &name) {
+    return url == canonicalAssetUrl(tag, name);
+}
+
 inline bool isHexDigit(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
            (c >= 'A' && c <= 'F');
