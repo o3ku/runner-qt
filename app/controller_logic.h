@@ -15,6 +15,21 @@ inline bool showBanner(const std::string &kind) {
            kind == "none";
 }
 
+// Input rejected because another controller holds the
+// terminal: the banner (who + 接管尺寸) already says it, so
+// the raw daemon message must not also toast -- automatic
+// DA/focus replies during snapshot load would surface it
+// before the user typed anything. Only suppress when the
+// pane's known controller explains it; unknown state still
+// surfaces (translated by the caller).
+inline bool suppressControlledElsewhereError(
+        const std::string &tag, const std::string &message,
+        const std::string &kind) {
+    return tag == "input" &&
+           message == "terminal is controlled elsewhere" &&
+           showBanner(kind);
+}
+
 inline std::string bannerText(const std::string &kind,
                               const std::string &name) {
     if (kind == "desktop")

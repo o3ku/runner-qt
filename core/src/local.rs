@@ -101,6 +101,42 @@ pub fn normalize_controller(v: &Value) -> Value {
     }
 }
 
+/// Local attach parity with companion (`control:"take"`) and
+/// delegate (`take_control:true`): opening/switching back to a
+/// local session must reclaim the desktop control group.
+/// A plain local RESIZE does not: upstream ResizeControl::Desktop
+/// only applies when the controller already is Desktop, and
+/// desktop_input rejects every byte (including automatic DA /
+/// focus replies generated while the snapshot loads) with
+/// "terminal is controlled elsewhere" when a browser device or
+/// nobody holds control. The snapshot header is the first place
+/// the controller is known, and it reaches this thread before
+/// the snapshot is emitted to Qt, so terminal_take_back written
+/// here is ordered on the pipe ahead of any input Qt generates
+/// from that snapshot. Unknown/absent controller (old daemon)
+/// does not steal; delegate hosts already take via attach config.
+pub fn local_snapshot_needs_take_back(host: &str,
+                                      controller: &Value) -> bool {
+    host == LOCAL_HOST
+        && matches!(controller["kind"].as_str(),
+                    Some("browser") | Some("none"))
+}
+
+/// session/input-error payload session_id: plain locally,
+/// `remote:<computer>:<session>` for delegate sessions
+/// (upstream remote::terminal_address). Map back to the
+/// (host, session) Qt panes are keyed by.
+pub fn input_error_target(session_id: &str) -> (String, String) {
+    if let Some(rest) = session_id.strip_prefix("remote:") {
+        if let Some((computer, session)) = rest.split_once(':') {
+            if !computer.is_empty() && !session.is_empty() {
+                return (computer.to_string(), session.to_string());
+            }
+        }
+    }
+    (LOCAL_HOST.to_string(), session_id.to_string())
+}
+
 pub fn remote_address(host: &str, session: &str) -> String {
     format!("remote:{host}:{session}")
 }
@@ -693,10 +729,6 @@ fn emit_host_state_host(host: &str, state: &str, message: &str,
                        } else { String::new() }}));
 }
 
-fn emit_error(tag: &str, message: &str) {
-    emit_error_host(LOCAL_HOST, tag, message);
-}
-
 fn emit_error_host(host: &str, tag: &str, message: &str) {
     crate::emit(json!({"event":"error","host":host,"tag":tag,
                        "code":if host == LOCAL_HOST { "local" }
@@ -1173,6 +1205,13 @@ impl Session {
                         self.followed.remove(&host);
                     }
                     match tag.as_str() {
+                        // Auto take-back is best-effort: the
+                        // controller banner + 接管尺寸 button is
+                        // the visible fallback, not a toast.
+                        "autoTakeControl" => {
+                            diag(&format!(
+                                "auto take_back failed: {message}"));
+                        }
                         "delegate:status" => {
                             emit_error_host("", "nodes", message);
                             self.delegate_nodes_part_done(0b01);
@@ -1315,6 +1354,9 @@ impl Session {
                     "setPalette" => {
                         diag("terminal_palette written to local daemon");
                     }
+                    "autoTakeControl" => {
+                        diag("auto take_back ok");
+                    }
                     _ => {
                         if !tag.is_empty() {
                             crate::emit(json!({"event":"result","host":LOCAL_HOST,
@@ -1360,7 +1402,8 @@ impl Session {
                         self.delegate_nodes_part_done(0b10);
                         emit_error_host("", "nodes",
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
-                    } else if tag != "appVersion" {
+                    } else if tag != "appVersion"
+                        && tag != "autoTakeControl" {
                         emit_error_host(&host, &tag,
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
                     }
@@ -1381,7 +1424,22 @@ impl Session {
                         "session/input-error" => {
                             let message = payload["message"]
                                 .as_str().unwrap_or("输入被拒绝");
-                            emit_error("input", message);
+                            // Carry the session so Qt can match
+                            // the pane: when its controller
+                            // banner already explains the
+                            // rejection, no raw English toast.
+                            let (host, session) =
+                                input_error_target(
+                                    payload["session_id"]
+                                        .as_str().unwrap_or(""));
+                            crate::emit(json!({
+                                "event":"error","host":host,
+                                "tag":"input",
+                                "code":if host == LOCAL_HOST {
+                                    "local"
+                                } else { "delegate" },
+                                "session":session,
+                                "message":message}));
                         }
                         "remote/overview" if self.delegate => {
                             if let Some(computer) =
@@ -1481,9 +1539,24 @@ impl Session {
                     .map(|m| normalize_controller(&m["controller"]))
                     .unwrap_or(Value::Null);
                 let mut flush = None;
+                let mut auto_take_back = None;
                 if let Some(attach) = self.attaches.get_mut(&id) {
                     attach.subscriber = subscriber;
-                    if (attach.pending_cols, attach.pending_rows)
+                    if local_snapshot_needs_take_back(
+                        &attach.host, &controller) {
+                        // Desired size, never the foreign grid:
+                        // pending is what Qt asked for on attach.
+                        let c = if attach.pending_cols > 0 {
+                            attach.pending_cols
+                        } else { cols as u64 };
+                        let r = if attach.pending_rows > 0 {
+                            attach.pending_rows
+                        } else { rows as u64 };
+                        auto_take_back = Some((
+                            attach.session.clone(), c, r,
+                            controller["kind"].as_str()
+                                .unwrap_or("").to_string()));
+                    } else if (attach.pending_cols, attach.pending_rows)
                         != (cols as u64, rows as u64) {
                         flush = Some((attach.host.clone(),
                                       attach.session.clone(),
@@ -1502,6 +1575,15 @@ impl Session {
                 }
                 if let Some((host, session, c, r)) = flush {
                     self.send_resize(&host, &session, subscriber, c, r);
+                }
+                if let Some((session, c, r, kind)) = auto_take_back {
+                    diag(&format!(
+                        "auto take_back local session={session} controller={kind} cols={c} rows={r}"));
+                    let _ = self.request("terminal_take_back", json!({
+                        "session_id": session, "cols": c,
+                        "rows": r, "cell_width": 9,
+                        "cell_height": 18,
+                    }), "autoTakeControl");
                 }
                 if !self.attaches.contains_key(&id) {
                     // Snapshot for an attach we no longer track
@@ -2272,6 +2354,38 @@ mod tests {
     /// for the next frame. Synchronous pipe handles hung
     /// here for the whole observation window.
     #[test]
+    fn local_snapshot_auto_take_back_only_when_not_desktop() {
+        // Browser/none local snapshot: reclaim on attach
+        // (companion/delegate parity), else input is rejected
+        // "terminal is controlled elsewhere" during load.
+        assert!(local_snapshot_needs_take_back(
+            LOCAL_HOST, &json!({"kind":"browser","name":"iPhone"})));
+        assert!(local_snapshot_needs_take_back(
+            LOCAL_HOST, &json!({"kind":"none"})));
+        // Already ours, unknown (old daemon), and delegate
+        // hosts (attach config carries take_control) do not.
+        assert!(!local_snapshot_needs_take_back(
+            LOCAL_HOST, &json!({"kind":"you"})));
+        assert!(!local_snapshot_needs_take_back(
+            LOCAL_HOST, &Value::Null));
+        assert!(!local_snapshot_needs_take_back(
+            "computer-1", &json!({"kind":"browser","name":"x"})));
+    }
+
+    #[test]
+    fn input_error_target_maps_delegate_address() {
+        assert_eq!(input_error_target("s1"),
+                   (LOCAL_HOST.to_string(), "s1".to_string()));
+        assert_eq!(input_error_target("remote:pc-1:s1"),
+                   ("pc-1".to_string(), "s1".to_string()));
+        assert_eq!(input_error_target("remote:pc-1:a:b"),
+                   ("pc-1".to_string(), "a:b".to_string()));
+        assert_eq!(input_error_target("remote::s1"),
+                   (LOCAL_HOST.to_string(),
+                    "remote::s1".to_string()));
+    }
+
+    #[test]
     fn memory_guard_caps_are_bounded() {
         // 60G incident: accumulation buffers must stay capped
         // well below frame size multiples.
@@ -2744,6 +2858,7 @@ mod tests {
             stream.write_all(&welcome.encode().unwrap()).unwrap();
             let mut attach_id = 0u64;
             let mut received: Vec<u8> = Vec::new();
+            let mut take_back: Option<Value> = None;
             loop {
                 let frame = match Frame::read(&mut stream) {
                     Ok(f) => f,
@@ -2757,6 +2872,10 @@ mod tests {
                             .unwrap().iter().next().unwrap();
                         assert!(!name.starts_with("remote_"),
                                 "must never call remote_* ops");
+                        if name == "terminal_take_back" {
+                            take_back = Some(
+                                call["request"][name].clone());
+                        }
                         let value = match name.as_str() {
                             "app_version" => json!("0.22.0"),
                             "project_list" => json!([{
@@ -2819,8 +2938,11 @@ mod tests {
                         header.payload.extend_from_slice(&18u16.to_le_bytes());
                         header.payload.extend_from_slice(&0u64.to_le_bytes());
                         header.payload.extend_from_slice(&u32::MAX.to_le_bytes());
+                        // Browser-held control: attach must
+                        // auto take_back (else load-time input
+                        // is rejected controlled-elsewhere).
                         header.payload.extend_from_slice(
-                            br#"{"controller":"none"}"#);
+                            br#"{"controller":{"kind":"browser","channel":3,"name":"iPhone"}}"#);
                         stream.write_all(&header.encode().unwrap()).unwrap();
                         let mut data = numbered(SNAPSHOT_DATA, attach_id);
                         data.payload.push(1);
@@ -2844,7 +2966,7 @@ mod tests {
                     _ => {}
                 }
             }
-            (attach_id, received)
+            (attach_id, received, take_back)
         });
 
         // Wait for overview, then open the session.
@@ -2901,8 +3023,13 @@ mod tests {
         }
         let _ = cmd_tx;
         let _ = cmd_rx;
-        let (_attach, received) = daemon.join().unwrap();
+        let (_attach, received, take_back) = daemon.join().unwrap();
         assert_eq!(received, b"ls\r\x1b[A");
+        let take_back = take_back.expect(
+            "browser-controlled local snapshot must auto take_back");
+        assert_eq!(take_back["session_id"], "s1");
+        assert_eq!(take_back["cols"], 80);
+        assert_eq!(take_back["rows"], 24);
         assert!(sent_at.elapsed() < Duration::from_millis(200),
                 "local input took {:?} (250 ms poll is back?)",
                 sent_at.elapsed());

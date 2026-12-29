@@ -765,6 +765,26 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             pendingCreates_.take(
                 host.toStdString(), tag.toStdString(),
                 QDateTime::currentMSecsSinceEpoch());
+        // Controlled-elsewhere input rejection: if the pane's
+        // controller banner already explains it, stay silent
+        // (automatic replies during load must not toast);
+        // otherwise say it in Chinese with the remedy.
+        if (tag == "input" &&
+            ev["message"].toString() ==
+                "terminal is controlled elsewhere") {
+            SessionPane *pane = paneFor(
+                host, ev["session"].toString());
+            if (pane && controller_logic::
+                    suppressControlledElsewhereError(
+                        tag.toStdString(),
+                        ev["message"].toString().toStdString(),
+                        pane->controllerKind.toStdString()))
+                return;
+            if (isVisible())
+                showError("终端由其他设备控制，"
+                          "请点击「接管尺寸」后输入");
+            return;
+        }
         // Benign races (resume -> switch tab) must not
         // toast; see lazy_attach::suppressHostError.
         bool awaitingCurrentAttach = false;
