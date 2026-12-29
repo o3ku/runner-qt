@@ -124,6 +124,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "overview_diff.h"
 #include "single_instance.h"
 #include "settings_logic.h"
+#include "dpi_logic.h"
 #include "session_title_logic.h"
 #include "tab_prefs_logic.h"
 #include <QThread>
@@ -844,6 +845,15 @@ public:
     int daemonPaletteDark_ = -1; // -1 unsent, 0 light, 1 dark
     void applyTheme();
     void applyTerminalSettings();
+    // Display scale changed (e.g. returning from a 200%
+    // remote session): re-resolve UI/toast/terminal fonts
+    // and metrics at the new DPR instead of keeping the
+    // enlarged 200% rendering (boss 2026-12-29).
+    void scheduleDpiRefresh();
+    void refreshAfterDpiChange();
+    qreal lastDpr_ = 0;
+    bool dpiRefreshPending_ = false;
+    bool dpiScreenHooked_ = false;
 
     // Agents offered for new sessions on `host`: enabled ones,
     // filtered to locally-detected when the host is this machine
@@ -891,6 +901,7 @@ protected:
                 return frameless::Zone::Caption;
             });
     }
+    bool event(QEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void changeEvent(QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;

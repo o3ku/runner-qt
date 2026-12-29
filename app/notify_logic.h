@@ -19,6 +19,11 @@
 //   baseline, so it does not fire later when the user switches away.
 // - Sessions that vanish are forgotten; if they reappear they are a
 //   fresh baseline, not a transition.
+// - Episode latch: a delivered notification stays latched while
+//   unhandled. Busy/idle flapping (or a lagging duplicate path)
+//   must not clear it and re-fire/re-flash minutes later; only
+//   handling (viewing, or unread clearing while idle) followed
+//   by a new busy cycle / unread rise starts a new episode.
 #include <map>
 #include <set>
 #include <string>
@@ -82,40 +87,99 @@ public:
     static constexpr long long kCooldownMs = 120000;
 
     Kind observe(const std::string &host, const std::string &session,
-                 const SessionState &next, bool suppress = false) {
+                 const SessionState &next, bool suppress = false,
+                 Kind *suppressedKind = nullptr) {
         std::string key = host + '\x1f' + session;
-        // A busy report from the host identity that delivered
-        // the last notification ends that episode, so the next
-        // completion is a new one. A busy report under another
-        // identity (the same machine via self-node "HP" vs
-        // "local", lagging behind) must not end it: that is
-        // exactly the flap that re-fired the same completion
-        // minutes later (boss 2026-12-29).
+        auto it = states_.find(key);
+        const bool firstSight = it == states_.end();
+        const SessionState prev = firstSight ? next : it->second;
+        // Handled: unread cleared (or already clear) while
+        // idle/stopped. Working->idle with unread=false is the
+        // completion transition itself, not handling, so it
+        // must not pre-arm the handled flag.
+        const bool idleLike = next.status == "idle" ||
+                              next.status == "stopped";
+        const bool prevIdleLike = prev.status == "idle" ||
+                                  prev.status == "stopped";
+        if (idleLike && !next.unread &&
+            (firstSight || prevIdleLike ||
+             prev.status == "needsYou" || prev.status == "error"))
+            markHandled(session);
+        // New output while idle after handling is a new
+        // episode; the same unread rise while unhandled is
+        // the flap that re-fired duplicates.
+        if (prevIdleLike && !prev.unread && next.status == "idle" &&
+            next.unread) {
+            auto ep = notifiedEpisode_.find(
+                session + '\x1f' +
+                std::to_string(int(Kind::Completed)));
+            if (ep != notifiedEpisode_.end() && ep->second.handled)
+                notifiedEpisode_.erase(ep);
+        }
+        // Busy ends an episode only if it was handled. An
+        // unhandled busy flap (status oscillation, lagging
+        // duplicate identity canonicalised to the same host,
+        // periodic agent work while unread) keeps the latch,
+        // so the next idle cannot re-notify or re-flash.
         if (next.status == "working" || next.status == "starting") {
-            for (auto it = notifiedEpisode_.begin();
-                 it != notifiedEpisode_.end();) {
-                if (it->second == host &&
-                    it->first.rfind(session + '\x1f', 0) == 0)
-                    it = notifiedEpisode_.erase(it);
+            for (auto ep = notifiedEpisode_.begin();
+                 ep != notifiedEpisode_.end();) {
+                if (ep->second.handled &&
+                    ep->first.rfind(session + '\x1f', 0) == 0)
+                    ep = notifiedEpisode_.erase(ep);
                 else
-                    ++it;
+                    ++ep;
             }
         }
-        auto it = states_.find(key);
-        if (it == states_.end()) {
+        if (firstSight) {
             states_.emplace(key, next);
+            if (suppress) markHandled(session);
             return Kind::None; // baseline on first sight
         }
-        Kind kind = classify(it->second, next);
+        Kind kind = classify(prev, next);
         it->second = next;
-        if (suppress || kind == Kind::None) return Kind::None;
-        // One toast per episode+kind across identities: the
-        // duplicate path classifying the same transition again
-        // (even after the cooldown) is not a new episode.
-        if (notifiedEpisode_.count(
-                session + '\x1f' + std::to_string(int(kind))))
+        if (suppress) {
+            markHandled(session);
             return Kind::None;
+        }
+        if (kind == Kind::None) return Kind::None;
+        if (notifiedEpisode_.count(
+                session + '\x1f' + std::to_string(int(kind)))) {
+            if (suppressedKind) *suppressedKind = kind;
+            return Kind::None;
+        }
         return kind;
+    }
+
+    // User viewed the session (markViewed path): episodes for
+    // it are handled, so a later busy cycle can notify again.
+    void markHandled(const std::string &session) {
+        bool any = false;
+        for (auto &ep : notifiedEpisode_) {
+            if (ep.first.rfind(session + '\x1f', 0) == 0) {
+                ep.second.handled = true;
+                any = true;
+            }
+        }
+        if (!any) {
+            // Viewing a completion that never notified (it was
+            // suppressed) still arms handled, so the next busy
+            // cycle clears it and can notify normally.
+            notifiedEpisode_[session + '\x1f' +
+                             std::to_string(int(Kind::Completed))] =
+                Episode{"", true};
+        }
+    }
+
+    // Notification category/global switch off: latch the
+    // episode as unhandled so enabling the switch later does
+    // not replay a stale completion on the next flap.
+    void noteUndelivered(const std::string &host,
+                         const std::string &session, Kind kind) {
+        if (kind == Kind::None) return;
+        notifiedEpisode_[session + '\x1f' +
+                         std::to_string(int(kind))] =
+            Episode{host, false};
     }
 
     // Called only after global and per-kind notification settings
@@ -133,12 +197,17 @@ public:
         // duplicate yet (nodes event still in flight).
         std::string key = session + '\x1f' +
                           std::to_string(int(kind));
+        // Already delivered/undelivered this episode: the
+        // cooldown expiring must not re-arm it while
+        // unhandled (observe normally gates this; keep
+        // allowNotification safe on its own too).
+        if (notifiedEpisode_.count(key)) return false;
         auto it = lastNotified_.find(key);
         if (it != lastNotified_.end() &&
             nowMs - it->second < kCooldownMs)
             return false;
         lastNotified_[key] = nowMs;
-        notifiedEpisode_[key] = host;
+        notifiedEpisode_[key] = Episode{host, false};
         // Prune stale cooldown entries so the map stays
         // bounded now that retainOnly no longer erases them.
         for (auto e = lastNotified_.begin();
@@ -163,9 +232,9 @@ public:
         // (reconnect, archive race) followed by reappearance
         // must not reset them and re-fire the same toast.
         // Stale cooldown entries are pruned in
-        // allowNotification; an episode ends on the next
-        // busy report from the delivering identity, and
-        // session ids are not reused.
+        // allowNotification; an episode ends only after
+        // handling plus a new busy cycle, and session ids
+        // are not reused.
         (void)host;
         for (auto it = states_.begin(); it != states_.end();) {
             if (it->first.rfind(prefix, 0) == 0 &&
@@ -181,9 +250,13 @@ private:
     // session US kind -> last delivered toast time (cooldown,
     // identity-independent).
     std::map<std::string, long long> lastNotified_;
-    // session US kind -> host identity that delivered it;
-    // cleared by a busy report from that same identity.
-    std::map<std::string, std::string> notifiedEpisode_;
+    struct Episode {
+        std::string host; // delivering identity (diagnostic)
+        bool handled = false;
+    };
+    // session US kind -> episode; busy clears it only when
+    // handled (viewed / unread cleared while idle).
+    std::map<std::string, Episode> notifiedEpisode_;
 };
 
 } // namespace notify_logic

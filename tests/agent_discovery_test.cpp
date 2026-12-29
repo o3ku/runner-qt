@@ -32,6 +32,14 @@ int main(int argc, char **argv) {
     CHECK(cat[1].runtime == "codex" && cat[1].command == "codex");
     CHECK(cat[3].runtime == "pi" && cat[3].command == "pi");
     CHECK(cat[9].runtime == "omp" && cat[9].command == "omp");
+    // Fork naming: agent display name, not source title.
+    CHECK(agent_discovery::labelForRuntime("pi") == "pi");
+    CHECK(agent_discovery::labelForRuntime("claude-code") ==
+          "Claude Code");
+    CHECK(agent_discovery::labelForRuntime("codex") == "Codex");
+    CHECK(agent_discovery::labelForRuntime("custom-x") ==
+          "custom-x");
+    CHECK(agent_discovery::labelForRuntime("").isEmpty());
     // No duplicate runtimes/commands.
     QSet<QString> seen;
     for (const auto &spec : cat) {

@@ -592,3 +592,8 @@ if(TARGET Qt6::QOffscreenIntegrationPlugin)
                                PRIVATE RQ_HAVE_OFFSCREEN_PLUGIN)
 endif()
 add_test(NAME emoji-fit COMMAND emoji-fit-test)
+
+# DPI-change refresh decision (200% remote return font restore).
+add_executable(dpi-logic-test tests/dpi_logic_test.cpp)
+target_include_directories(dpi-logic-test PRIVATE app)
+add_test(NAME dpi-logic COMMAND dpi-logic-test)

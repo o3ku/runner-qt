@@ -58,6 +58,16 @@ inline QVector<AgentSpec> catalog() {
     };
 }
 
+// Display name for a runtime key ("claude-code" ->
+// "Claude Code"); unknown runtimes keep their key. Used as
+// the forked session's name (boss 2026-12-29: fork must be
+// named for the agent, not "<source title> (copy)").
+inline QString labelForRuntime(const QString &runtime) {
+    for (const auto &spec : catalog())
+        if (spec.runtime == runtime) return spec.label;
+    return runtime;
+}
+
 inline QSet<QString> disabledAgents() {
     QSet<QString> out;
     for (const QString &r :

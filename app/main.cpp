@@ -237,6 +237,63 @@ void MainWindow::applyTheme() {
     update();
 }
 
+bool MainWindow::event(QEvent *event) {
+    if (event->type() == QEvent::DevicePixelRatioChange)
+        scheduleDpiRefresh();
+    return QMainWindow::event(event);
+}
+
+void MainWindow::scheduleDpiRefresh() {
+    if (dpiRefreshPending_) return;
+    dpiRefreshPending_ = true;
+    // Let the display switch settle (screen/logical DPI and
+    // window geometry arrive in a burst on remote return).
+    QTimer::singleShot(50, this, [this] {
+        dpiRefreshPending_ = false;
+        refreshAfterDpiChange();
+    });
+}
+
+void MainWindow::refreshAfterDpiChange() {
+    const qreal dpr = devicePixelRatioF();
+    if (!dpi_logic::changed(lastDpr_, dpr)) return;
+    const qreal oldDpr = lastDpr_;
+    lastDpr_ = dpr;
+    // UI font from settings (point size), not the possibly
+    // pixel-resolved font object from the old scale.
+    QSettings settings;
+    QApplication::setFont(makeUiFont(
+        settings.value("font/uiFamily", "Microsoft YaHei")
+            .toString(),
+        settings.value("font/uiSize", 10).toInt()));
+    if (toast_) {
+        toast_->setFont(QApplication::font());
+        if (toast_->isVisible()) {
+            toast_->adjustSize();
+            toast_->move((width() - toast_->width()) / 2,
+                         height() - toast_->height() - 16);
+        }
+    }
+    applyTheme(); // stylesheet + terminal settings/cell size
+    applyTerminalFont(termFont_); // re-resolve cell metrics
+    refreshTitleTabs();
+    if (picker_ && picker_->isVisible()) {
+        refreshPicker();
+        picker_->resize(picker_->width(), pickerHeight());
+    }
+    QScreen *scr = screen();
+    create_log::write(QStringLiteral(
+        "dpi-refresh old=%1 new=%2 logicalDpi=%3 uiPt=%4 "
+        "uiPx=%5 toastPx=%6")
+        .arg(oldDpr).arg(dpr)
+        .arg(scr ? scr->logicalDotsPerInch() : -1)
+        .arg(QApplication::font().pointSize())
+        .arg(QFontMetrics(QApplication::font()).height())
+        .arg(toast_ ? QFontMetrics(toast_->font()).height()
+                    : -1));
+    update();
+}
+
 QVector<agent_discovery::Detected> MainWindow::agentsForHost(const QString &host) {
     bool local = host == "local" || host == selfId_;
     return agent_discovery::offered(agent_discovery::discover(),
@@ -244,6 +301,10 @@ QVector<agent_discovery::Detected> MainWindow::agentsForHost(const QString &host
 }
 
 void MainWindow::showToast(const QString &text) {
+    // Re-resolve at the current DPR every time: a toast first
+    // shown under 200% remote scaling kept its enlarged font
+    // after returning to 100% (boss 2026-12-29).
+    toast_->setFont(QApplication::font());
     toast_->setText(text);
     toast_->adjustSize();
     toast_->move((width() - toast_->width()) / 2, height() - toast_->height() - 16);
@@ -799,6 +860,16 @@ void MainWindow::onEvent(const QJsonObject &ev) {
 
 void MainWindow::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
+    if (lastDpr_ <= 0) lastDpr_ = devicePixelRatioF();
+    if (!dpiScreenHooked_ && windowHandle()) {
+        dpiScreenHooked_ = true;
+        connect(windowHandle(), &QWindow::screenChanged, this,
+                [this](QScreen *) { scheduleDpiRefresh(); });
+        if (QScreen *scr = screen())
+            connect(scr, &QScreen::logicalDotsPerInchChanged,
+                    this,
+                    [this](qreal) { scheduleDpiRefresh(); });
+    }
     // Tabs restored before first show must paint with real
     // geometry; refresh + log the strip state (diagnostic for
     // the v0.11.x invisible-tabs report).
@@ -1157,13 +1228,26 @@ void MainWindow::collectNotification(const ChatInfo &chat,
     SessionPane *pane = paneForCanonical(chat.host, chat.session);
     bool viewing = pane && tabIndexOfPane(pane) == tabs_->currentIndex() &&
                    isVisible() && isActiveWindow() && !isMinimized();
+    notify_logic::Kind suppressedKind = notify_logic::Kind::None;
     notify_logic::Kind kind = notifyTracker_.observe(
         canonical.toStdString(), chat.session.toStdString(),
-        {chat.status.toStdString(), chat.unread}, viewing);
+        {chat.status.toStdString(), chat.unread}, viewing,
+        &suppressedKind);
+    if (suppressedKind != notify_logic::Kind::None)
+        create_log::write(QStringLiteral(
+            "notify suppressed-latch host=%1 session=%2 kind=%3 "
+            "status=%4 unread=%5")
+            .arg(canonical, chat.session.left(8))
+            .arg(int(suppressedKind)).arg(chat.status)
+            .arg(chat.unread ? 1 : 0));
     bool enabled = notificationsEnabled_ &&
         (kind == notify_logic::Kind::Completed ? notifyCompleted_ :
          kind == notify_logic::Kind::NeedsYou ? notifyNeedsYou_ :
          kind == notify_logic::Kind::Error ? notifyError_ : false);
+    if (kind != notify_logic::Kind::None && !enabled)
+        notifyTracker_.noteUndelivered(
+            canonical.toStdString(),
+            chat.session.toStdString(), kind);
     if (enabled && notifyTracker_.allowNotification(
             canonical.toStdString(), chat.session.toStdString(), kind,
             QDateTime::currentMSecsSinceEpoch())) {
@@ -1175,7 +1259,20 @@ void MainWindow::collectNotification(const ChatInfo &chat,
                           ? QString()
                           : " · @" + chat.handle) +
                      "）";
+        create_log::write(QStringLiteral(
+            "notify deliver host=%1 session=%2 kind=%3 "
+            "status=%4 unread=%5")
+            .arg(canonical, chat.session.left(8))
+            .arg(int(kind)).arg(chat.status)
+            .arg(chat.unread ? 1 : 0));
         out.append({kind, canonical, chat.session, title});
+    } else if (enabled && kind != notify_logic::Kind::None) {
+        create_log::write(QStringLiteral(
+            "notify suppressed-cooldown host=%1 session=%2 "
+            "kind=%3 status=%4 unread=%5")
+            .arg(canonical, chat.session.left(8))
+            .arg(int(kind)).arg(chat.status)
+            .arg(chat.unread ? 1 : 0));
     }
 }
 
@@ -1189,13 +1286,21 @@ QString MainWindow::notifyLabel(notify_logic::Kind kind) {
 
 void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
     QVector<PendingNotification> items;
+    QSet<QString> seen;
     for (const auto &item : all) {
         bool on = item.kind == notify_logic::Kind::Completed
                       ? notifyCompleted_
                   : item.kind == notify_logic::Kind::NeedsYou
                       ? notifyNeedsYou_
                       : notifyError_;
-        if (on) items.append(item);
+        // One toast/flash per session+kind per batch, even if
+        // overview + status both queued it.
+        QString key = item.session + QChar(0x1f) +
+                      QString::number(int(item.kind));
+        if (on && !seen.contains(key)) {
+            seen.insert(key);
+            items.append(item);
+        }
     }
     if (items.isEmpty() || !notificationsEnabled_) return;
     for (const auto &item : items) {
@@ -2995,6 +3100,7 @@ bool MainWindow::isPaneViewed(SessionPane *pane) {
 
 void MainWindow::markPaneViewed(SessionPane *pane, bool force) {
     if (!pane || !isPaneViewed(pane)) return;
+    notifyTracker_.markHandled(pane->session.toStdString());
     if (!force &&
         !unread_logic::shouldMarkViewed(pane->unread, true))
         return;
@@ -3709,11 +3815,19 @@ session_actions_logic::Actions MainWindow::actionsFor(const ChatInfo &chat) {
 
 void MainWindow::forkSession(const ChatInfo &chat) {
     if (!ensureConnected(chat.host)) return;
+    // Name the fork for the agent (pi / Codex / ...), not
+    // the daemon/agent default "<source title> (copy)"
+    // (boss 2026-12-29). Title travels both paths: local
+    // session_fork.title and remote fork.title.
+    QString agentName =
+        agent_discovery::labelForRuntime(chat.runtime);
+    if (agentName.isEmpty()) agentName = chat.title;
     sendCommand({{"cmd", "forkSession"}, {"host", chat.host},
                  {"session", chat.session},
+                 {"title", agentName},
                  {"cols", newSessionCols()},
                  {"rows", newSessionRows()}});
-    showToast("正在派生「" + chat.title + "」…");
+    showToast("正在派生「" + chat.title + "」为 " + agentName + "…");
 }
 
 void MainWindow::restartSession(const ChatInfo &chat) {

@@ -2543,6 +2543,19 @@ void TerminalWidget::focusOutEvent(QFocusEvent *event) {
 }
 
 bool TerminalWidget::event(QEvent *e) {
+    if (e->type() == QEvent::DevicePixelRatioChange) {
+        // Cell metrics are font-derived: recompute at the new
+        // scale or the terminal keeps 200% cell/font size
+        // after returning from a remote session.
+        updateCellSize();
+        if (term_)
+            ghostty_terminal_resize(
+                term_, uint16_t(cols_), uint16_t(rows_),
+                uint32_t(cellW_), uint32_t(cellH_));
+        syncGridToWidget(true);
+        invalidateFrameCache();
+        update();
+    }
     // Tab / Shift+Tab are terminal input (shell completion),
     // never Qt focus traversal. QWidget::event would consume
     // them for focusNextPrevChild before keyPressEvent runs

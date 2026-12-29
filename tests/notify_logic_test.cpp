@@ -90,16 +90,27 @@ int main() {
     CHECK(c.observe("h", "s", st("working")) == Kind::None);
     CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
     CHECK(c.allowNotification("h", "s", Kind::Completed, 6000));
-    for (long long t = 12000; t < 120000; t += 6000) {
+    // Unhandled flap: busy must not clear the episode latch,
+    // so no re-notify/re-flash even after the cooldown.
+    for (long long t = 12000; t < 300000; t += 6000) {
         CHECK(c.observe("h", "s", st("working")) == Kind::None);
-        CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
+        notify_logic::Kind suppressed = Kind::None;
+        CHECK(c.observe("h", "s", st("idle", true), false,
+                        &suppressed) == Kind::None);
+        CHECK(suppressed == Kind::Completed);
         CHECK(!c.allowNotification("h", "s", Kind::Completed, t + 3000));
     }
     CHECK(c.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
     CHECK(c.allowNotification("h", "s", Kind::NeedsYou, 30000));
+    // Still unhandled: busy -> idle stays latched.
+    CHECK(c.observe("h", "s", st("working")) == Kind::None);
+    CHECK(c.observe("h", "s", st("idle", true)) == Kind::None);
+    // Handled (unread clears while idle), then a new busy
+    // cycle completes and notifies again.
+    CHECK(c.observe("h", "s", st("idle")) == Kind::None);
     CHECK(c.observe("h", "s", st("working")) == Kind::None);
     CHECK(c.observe("h", "s", st("idle", true)) == Kind::Completed);
-    CHECK(c.allowNotification("h", "s", Kind::Completed, 132000));
+    CHECK(c.allowNotification("h", "s", Kind::Completed, 400000));
 
     // Same session under two identities (local vs hub-self
     // node name "HP", boss 2026-12-29): one completion toast.
@@ -123,7 +134,12 @@ int main() {
     // Session vanishing from one overview keeps the cooldown.
     dup.retainOnly("local", std::set<std::string>{});
     CHECK(!dup.allowNotification("HP", "s", Kind::Completed, 60000));
-    // Genuine new cycle on the delivering identity re-fires.
+    // Unhandled busy on the delivering identity also keeps
+    // the latch (canonicalisation makes HP/local one host).
+    CHECK(dup.observe("local", "s", st("working")) == Kind::None);
+    CHECK(dup.observe("local", "s", st("idle", true)) == Kind::None);
+    // Handled, then a genuine new cycle re-fires.
+    CHECK(dup.observe("local", "s", st("idle")) == Kind::None);
     CHECK(dup.observe("local", "s", st("working")) == Kind::None);
     CHECK(dup.observe("local", "s", st("idle", true)) ==
           Kind::Completed);
@@ -133,10 +149,28 @@ int main() {
     Tracker disabled;
     CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
     CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
-    // No allowNotification call while the category is disabled.
+    // Category disabled: latch undelivered so enabling later
+    // does not replay the stale episode on a flap.
+    disabled.noteUndelivered("h", "s", Kind::NeedsYou);
+    CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
+    CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::None);
+    // Handled + new cycle fires once enabled.
+    CHECK(disabled.observe("h", "s", st("idle")) == Kind::None);
     CHECK(disabled.observe("h", "s", st("working")) == Kind::None);
     CHECK(disabled.observe("h", "s", st("needsYou")) == Kind::NeedsYou);
     CHECK(disabled.allowNotification("h", "s", Kind::NeedsYou, 1000));
+
+    // Viewed completion, then new output while idle (unread
+    // rise) is a new episode without a busy cycle.
+    Tracker viewed;
+    CHECK(viewed.observe("h", "s", st("working")) == Kind::None);
+    CHECK(viewed.observe("h", "s", st("idle", true)) ==
+          Kind::Completed);
+    CHECK(viewed.allowNotification("h", "s", Kind::Completed, 1000));
+    viewed.markHandled("s");
+    CHECK(viewed.observe("h", "s", st("idle")) == Kind::None);
+    CHECK(viewed.observe("h", "s", st("idle", true)) ==
+          Kind::Completed);
 
     // Taskbar flash: all enabled notification types get native attention
     // when the window is not already in front of the user.
