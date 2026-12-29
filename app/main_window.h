@@ -982,6 +982,11 @@ private:
     // recent) for switcher ordering; in-memory only.
     QStringList recentSessions_;
     QString pendingOpenHost_, pendingOpenSession_;
+    // Archived open in flight: unarchive first, then auto-resume
+    // before opening, so K/palette/context/split never land on a
+    // stopped pane needing a second manual 恢复 (boss 2026-12-29).
+    QString pendingArchivedHost_, pendingArchivedSession_;
+    bool pendingOpenStarting_ = false; // auto-resumed, overview may lag
     QString pendingShellCommand_, pendingShellSession_, pendingShellHost_;
     qint64 pendingShellExpiry_ = 0;
     bool flashOn_ = true;

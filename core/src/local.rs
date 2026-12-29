@@ -1302,7 +1302,7 @@ impl Session {
                         emit_host_state("connected",
                             &format!("本地进程 · Runner {}", self.app_version));
                     }
-                    "startChat" | "startShell" | "fork" | "restart" => {
+                    "startChat" | "startShell" | "fork" | "restart" | "resume" => {
                         // SpawnedSession {id,...} (start_chat flattens
                         // it); normalize to companion {session}.
                         let session = value["id"].as_str()

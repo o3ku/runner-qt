@@ -604,6 +604,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             // only via attachPane) instead of relying on a
             // status tick that may race session readiness.
             QString session = result["session"].toString();
+            if (session.isEmpty() && host == pendingArchivedHost_)
+                session = pendingArchivedSession_;
+            const bool archivedRestore =
+                host == pendingArchivedHost_ &&
+                session == pendingArchivedSession_;
+            if (archivedRestore) {
+                pendingArchivedHost_.clear();
+                pendingArchivedSession_.clear();
+            }
             if (SessionPane *pane = paneFor(host, session)) {
                 if (pane->status == "stopped")
                     pane->status = "starting";
@@ -611,6 +620,28 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 pane->clearPlaceholder();
                 attachPane(pane);
                 refreshSessionUi();
+            } else if (archivedRestore && !session.isEmpty()) {
+                // Auto-resume after unarchive (boss 2026-12-29):
+                // open only now, as starting, never as a stopped
+                // pane asking for a second manual restore.
+                if (const ChatInfo *chat = findChat(host, session)) {
+                    ChatInfo copy = *chat;
+                    if (copy.status == "stopped")
+                        copy.status = "starting";
+                    if (pendingOpenSplit_ &&
+                        QDateTime::currentMSecsSinceEpoch() <
+                            pendingOpenSplitExpiry_)
+                        openInSplitTab(copy,
+                                       pendingOpenSplitOrientation_,
+                                       pendingOpenSplitTargetTabId_);
+                    else
+                        openChat(copy);
+                    pendingOpenSplit_ = false;
+                } else {
+                    pendingOpenHost_ = host;
+                    pendingOpenSession_ = session;
+                    pendingOpenStarting_ = true;
+                }
             }
         } else if (tag == "restart") {
             QString session = result["session"].toString();
@@ -657,10 +688,12 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         } else if (tag == "stop") {
             showToast("已停止会话");
         } else if (tag == "unarchive") {
-            showToast("已恢复归档会话，正在打开…");
-            // pendingOpen was set when the restore was asked;
-            // the next overview carries the session again.
-            // Carry this request's split intent with it (#4).
+            // Carry this request's split intent with it (#4),
+            // then auto-resume before opening (boss
+            // 2026-12-29): unarchiving alone lands on a stopped
+            // pane. pendingOpen is armed by the resume result
+            // (or its error fallback), not here, so an overview
+            // racing in between cannot open it stopped first.
             auto pending = pendingCreates_.take(
                 host.toStdString(), "unarchive",
                 QDateTime::currentMSecsSinceEpoch());
@@ -670,6 +703,17 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                     Qt::Orientation(pending->orientation);
                 pendingOpenSplitTargetTabId_ = pending->targetTabId;
                 pendingOpenSplitExpiry_ = pending->expiryMs;
+            }
+            if (host == pendingArchivedHost_ &&
+                !pendingArchivedSession_.isEmpty()) {
+                showToast("已取消归档，正在恢复会话…");
+                sendCommand({{"cmd", "resumeSession"},
+                             {"host", host},
+                             {"session", pendingArchivedSession_},
+                             {"cols", newSessionCols()},
+                             {"rows", newSessionRows()}});
+            } else {
+                showToast("已恢复归档会话，正在打开…");
             }
         }
     } else if (type == "error") {
@@ -682,6 +726,37 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             pendingOpenHost_.clear();
             pendingOpenSession_.clear();
             pendingOpenSplit_ = false;
+            if (tag == "unarchive" && host == pendingArchivedHost_) {
+                pendingArchivedHost_.clear();
+                pendingArchivedSession_.clear();
+            }
+        }
+        if (tag == "resume" && host == pendingArchivedHost_ &&
+            !pendingArchivedSession_.isEmpty()) {
+            // Auto-resume failed: still open the unarchived
+            // session (stopped) so manual restore stays one
+            // right-click away, and say so instead of letting
+            // the benign-resume suppression swallow it.
+            QString session = pendingArchivedSession_;
+            pendingArchivedHost_.clear();
+            pendingArchivedSession_.clear();
+            if (const ChatInfo *chat = findChat(host, session)) {
+                ChatInfo copy = *chat;
+                if (pendingOpenSplit_ &&
+                    QDateTime::currentMSecsSinceEpoch() <
+                        pendingOpenSplitExpiry_)
+                    openInSplitTab(copy, pendingOpenSplitOrientation_,
+                                   pendingOpenSplitTargetTabId_);
+                else
+                    openChat(copy);
+                pendingOpenSplit_ = false;
+            } else {
+                pendingOpenHost_ = host;
+                pendingOpenSession_ = session;
+            }
+            showError("自动恢复会话失败，可右键标签手动恢复：" +
+                      ev["message"].toString());
+            return;
         }
         // A failed create/restore consumes its own entry so
         // it cannot claim a later ordinary create (#4).
@@ -2110,14 +2185,18 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
             if (chat.session == pendingOpenSession_) {
                 pendingOpenHost_.clear();
                 pendingOpenSession_.clear();
+                ChatInfo copy = chat;
+                if (pendingOpenStarting_ && copy.status == "stopped")
+                    copy.status = "starting";
+                pendingOpenStarting_ = false;
                 if (pendingOpenSplit_ &&
                     QDateTime::currentMSecsSinceEpoch() <
                         pendingOpenSplitExpiry_)
-                    openInSplitTab(chat,
+                    openInSplitTab(copy,
                                    pendingOpenSplitOrientation_,
                                    pendingOpenSplitTargetTabId_);
                 else
-                    openChat(chat);
+                    openChat(copy);
                 pendingOpenSplit_ = false;
                 break;
             }
@@ -3539,8 +3618,11 @@ void MainWindow::stopSession(const ChatInfo &chat) {
 void MainWindow::restoreArchived(const ChatInfo &chat,
                                  int splitOrientation) {
     if (!ensureConnected(chat.host)) return;
-    pendingOpenHost_ = chat.host;
-    pendingOpenSession_ = chat.session;
+    // Opening an archived session (K panel, palette, context
+    // menu, split -- all funnel here) auto-restores it:
+    // unarchive, then resume, then open (boss 2026-12-29).
+    pendingArchivedHost_ = chat.host;
+    pendingArchivedSession_ = chat.session;
     pendingOpenSplit_ = false;
     queuePendingCreate(chat.host, "unarchive", splitOrientation);
     sendCommand({{"cmd", "unarchiveSession"}, {"host", chat.host},

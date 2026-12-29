@@ -43,6 +43,7 @@ struct Actions {
     bool rename = false;
     bool archive = false;  // delete （归档） direct tab chat
     bool restoreArchived = false;
+    bool autoResumeAfterRestore = false; // opening archived = unarchive + resume
     bool deleteArchived = false; // permanent, local only
     // Destructive confirmations: stop always (kills the running
     // process); restart only while something is in flight.
@@ -63,6 +64,7 @@ inline Actions availableActions(const SessionFacts &f) {
         // Only the local daemon can list + unarchive; companion
         // hosts never surface archived sessions at all.
         a.restoreArchived = f.localHost;
+        a.autoResumeAfterRestore = f.localHost;
         // Daemon session_delete only deletes archived direct
         // rows; companion/delegate remote has no delete action.
         a.deleteArchived = f.localHost;
