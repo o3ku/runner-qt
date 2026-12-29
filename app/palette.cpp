@@ -79,8 +79,11 @@ void MainWindow::toggleOverlay(const QString &kind) {
 
 void MainWindow::showOverlay(const QString &kind) {
     if (picker_) closePicker(false);
-    QWidget *returnFocus = overlay_ ? overlayReturnFocus_
-                                    : QApplication::focusWidget();
+    // QPointer local: closeOverlay() below can destroy the
+    // captured widget (it may be the closing frame's edit).
+    QPointer<QWidget> returnFocus =
+        overlay_ ? overlayReturnFocus_.data()
+                 : QApplication::focusWidget();
     if (overlay_) closeOverlay(false);
     overlayKind_ = kind;
     overlayRefreshTimer_.restart();
@@ -349,7 +352,9 @@ void MainWindow::closeOverlay(bool restoreFocus) {
     if (!overlay_) return;
     if (!picker_) setTerminalImeSuspended(false);
     QFrame *frame = overlay_;
-    QWidget *returnFocus = overlayReturnFocus_;
+    // QPointer local: frame->close() below may destroy the
+    // return-focus widget before the isVisible() check.
+    QPointer<QWidget> returnFocus = overlayReturnFocus_;
     // Clear first so the destroyed handler does not treat
     // this as a click-outside close.
     overlay_ = nullptr;

@@ -1034,7 +1034,14 @@ private:
     QLabel *overlayFooter_ = nullptr;
     QVector<PaletteItem> overlayItems_;
     QString overlayKind_; // palette|session|host|palette-* submenu
-    QWidget *overlayReturnFocus_ = nullptr;
+    // QPointer, not raw: the captured focus widget can die
+    // while the overlay is open -- e.g. showOverlay() right
+    // after closePicker()/closeOverlay() captures the closing
+    // frame's edit (WA_DeleteOnClose, deleted next loop turn),
+    // or its pane closes meanwhile. A raw pointer then
+    // dangled into closeOverlay()'s isVisible() check
+    // (crash 2026-12-29, read 0x350041).
+    QPointer<QWidget> overlayReturnFocus_;
     bool overlayComposing_ = false; // IME preedit in overlay input
     QElapsedTimer overlayRefreshTimer_;
     // + session picker popover (rebuilt per open, deleted on
