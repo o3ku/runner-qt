@@ -115,6 +115,22 @@ pub fn device_name() -> String {
 /// per keystroke). Synced from persisted state at core init and
 /// on setDelegateEnabled.
 static DELEGATE_ON: AtomicBool = AtomicBool::new(false);
+/// Hub rejected the companion credential (HTTP 401 /
+/// unauthenticated): stop directory/presence/relay retries
+/// instead of toasting every minute. The credential and
+/// pairings stay on disk; re-enrollment replaces the
+/// credential and clears this. Delegate mode never sets it
+/// (official runnerd owns auth there).
+static AUTH_INVALID: AtomicBool = AtomicBool::new(false);
+pub fn auth_invalid() -> bool { AUTH_INVALID.load(Ordering::SeqCst) }
+pub(crate) fn note_auth_invalid() {
+    if delegate_enabled() { return; }
+    if AUTH_INVALID.swap(true, Ordering::SeqCst) { return; }
+    core().lock().unwrap().presence_started = false;
+    emit(json!({"event":"enrollment","state":"expired",
+        "message":"Runner 登录凭据已失效或已被移除，节点目录与 hub 中继已暂停；本机与直连会话不受影响。请重新注册，或在设置→账户开启委托本机 Runner。"}));
+}
+fn clear_auth_invalid() { AUTH_INVALID.store(false, Ordering::SeqCst); }
 pub fn delegate_enabled() -> bool {
     DELEGATE_ON.load(Ordering::SeqCst)
 }
@@ -242,7 +258,7 @@ pub fn emit(event: Value) {
 }
 
 fn ensure_presence() {
-    if delegate_enabled() { return; } // delegate: runnerd owns presence
+    if delegate_enabled() || auth_invalid() { return; }
     let (credential, start) = {
         let mut guard = core().lock().unwrap();
         let start = !guard.presence_started && guard.state.credential.is_some();
@@ -285,6 +301,7 @@ fn refresh_nodes() {
         send_local(json!({"cmd":"refreshNodes","host":""}));
         return;
     }
+    if auth_invalid() { return; } // one prompt, no 60s toast loop
     let credential = with_state(|s| s.credential.clone());
     let Some(credential) = credential else {
         emit(json!({"event":"enrollment","state":"none"}));
@@ -307,7 +324,8 @@ fn refresh_nodes() {
                         "delegateEnabled":false,
                         "endpoints":endpoints,"username":username}));
         }
-        Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
+        Err(e) if e.is_unauthenticated() => note_auth_invalid(),
+        Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e.to_string()})),
     });
 }
 
@@ -323,7 +341,7 @@ fn enroll() {
         let start = match api::start_enrollment(&identity_public) {
             Ok(v) => v,
             Err(e) => {
-                emit(json!({"event":"enrollment","state":"failed","message":e}));
+                emit(json!({"event":"enrollment","state":"failed","message":e.to_string()}));
                 return;
             }
         };
@@ -373,6 +391,7 @@ fn enroll() {
                         emit(json!({"event":"enrollment","state":"failed","message":"激活超时，请重试"}));
                         return;
                     }
+                    clear_auth_invalid();
                     with_state(|s| {
                         s.host_id = Some(host_id.to_string());
                         s.credential = Some(credential.to_string());
@@ -382,6 +401,11 @@ fn enroll() {
                     });
                     emit(json!({"event":"enrollment","state":"done",
                                 "username":poll["account"]["username"]}));
+                    // Wake hosts paused on the old credential;
+                    // they re-read the new one from state.
+                    let txs: Vec<_> = core().lock().unwrap()
+                        .hosts.values().cloned().collect();
+                    for tx in txs { let _ = tx.send(conn::HostCmd::Wake); }
                     refresh_nodes();
                     return;
                 }
@@ -395,11 +419,11 @@ fn enroll() {
 fn ensure_host(host_id: &str, host_name: &str) -> Option<std::sync::mpsc::Sender<conn::HostCmd>> {
     let mut guard = core().lock().unwrap();
     if let Some(tx) = guard.hosts.get(host_id) { return Some(tx.clone()); }
-    let credential = guard.state.credential.clone()?;
+    guard.state.credential.as_ref()?;
     let (tx, rx) = std::sync::mpsc::channel();
     guard.hosts.insert(host_id.to_string(), tx.clone());
     let (id, name) = (host_id.to_string(), host_name.to_string());
-    std::thread::spawn(move || conn::host_thread(id, name, credential, rx));
+    std::thread::spawn(move || conn::host_thread(id, name, rx));
     Some(tx)
 }
 
@@ -500,7 +524,7 @@ pub extern "C" fn rq_init(
         // clients, so re-list at low frequency (60s, desktop scope).
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            if !delegate_enabled()
+            if !delegate_enabled() && !auth_invalid()
                 && with_state(|s| s.credential.is_some()) { refresh_nodes(); }
         });
     } else {
@@ -562,6 +586,9 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                     "restartRecommended":true}));
         if enabled {
             refresh_nodes(); // delegate nodes via local thread
+        } else if auth_invalid() {
+            AUTH_INVALID.store(false, Ordering::SeqCst);
+            note_auth_invalid();
         } else if with_state(|s| s.credential.is_some()) {
             ensure_presence();
             refresh_nodes();

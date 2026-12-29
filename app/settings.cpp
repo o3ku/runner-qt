@@ -875,6 +875,7 @@ void MainWindow::openSettings(int page) {
             ? ("委托本机 Runner" +
                (accountUser_.isEmpty() ? QString()
                                        : "：" + accountUser_))
+            : authExpired_ ? "登录凭据已失效（重新注册或开启委托）"
             : enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                   : "未注册", account));
     directPage->setParent(account);

@@ -820,6 +820,7 @@ class MainWindow : public QMainWindow {
 public:
     bool enrolledKnown_ = false;
     bool enrolled_ = false;
+    bool authExpired_ = false; // hub 401: re-register or delegate
 
     // Second launch (single_instance.h): foreground this window
     // instead of opening a duplicate. During the enrollment

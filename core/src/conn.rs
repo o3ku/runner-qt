@@ -41,6 +41,8 @@ pub enum HostCmd {
     RoutePolicyChanged(bool),
     /// Manual endpoint edited for this host; reconnect to re-race.
     EndpointsChanged,
+    /// Re-enrollment replaced the credential: retry now.
+    Wake,
     Shutdown,
 }
 
@@ -55,13 +57,38 @@ fn set_nonblocking(ws: &Ws, nb: bool) {
     }
 }
 
-fn open_relay(path_and_query: &str, credential: &str, protocol: &str) -> Result<Ws, String> {
+pub(crate) enum RelayError { AuthInvalid, Other(String) }
+impl std::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthInvalid => write!(f, "hub 登录凭据已失效"),
+            Self::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+fn relay_http_status(e: &tungstenite::Error) -> Option<u16> {
+    match e {
+        tungstenite::Error::Http(resp) => Some(resp.status().as_u16()),
+        _ => None,
+    }
+}
+
+fn open_relay(path_and_query: &str, credential: &str, protocol: &str)
+    -> Result<Ws, RelayError> {
     let url = format!("wss://{}{}", crate::api::WS_HOST, path_and_query);
-    let mut req = url.into_client_request().map_err(|e| e.to_string())?;
+    let mut req = url.into_client_request()
+        .map_err(|e| RelayError::Other(e.to_string()))?;
     let headers = req.headers_mut();
     headers.insert("Authorization", format!("Bearer {credential}").parse().unwrap());
     headers.insert("Sec-WebSocket-Protocol", protocol.parse().unwrap());
-    let (ws, _) = tungstenite::connect(req).map_err(|e| e.to_string())?;
+    let (ws, _) = tungstenite::connect(req).map_err(|e| {
+        if relay_http_status(&e) == Some(401) {
+            crate::note_auth_invalid();
+            RelayError::AuthInvalid
+        } else {
+            RelayError::Other(e.to_string())
+        }
+    })?;
     // Key frames are tiny; Nagle + delayed ACK would add up to
     // ~40 ms to typed input over the relay (direct already sets
     // this in open_direct).
@@ -152,7 +179,7 @@ fn host_event(host: &str, state: &str, message: &str,
                 "endpoint":endpoint.map(|e| e.display()).unwrap_or_default()}));
 }
 
-pub fn host_thread(host_id: String, host_name: String, credential: String, rx: Receiver<HostCmd>) {
+pub fn host_thread(host_id: String, host_name: String, rx: Receiver<HostCmd>) {
     let mut attempt: u32 = 0;
     let mut pending_pin: Option<String> = None;
     loop {
@@ -167,6 +194,10 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
         }
         host_event(&host_id, if pending_pin.is_some() { "pairing" } else { "connecting" },
                    "", None, None);
+        // Fresh credential each attempt: re-enrollment
+        // replaces it while this thread lives on.
+        let credential = with_state(|s| s.credential.clone())
+            .unwrap_or_default();
         match run_channel(&host_id, &host_name, &credential, pairing, pending_pin.take(), &rx) {
             ChannelOutcome::Shutdown => return,
             ChannelOutcome::Reconnect => {
@@ -176,6 +207,22 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
             }
             ChannelOutcome::NeedsPin(msg) => {
                 host_event(&host_id, "needsPin", &msg, None, None);
+                attempt = 0;
+            }
+            ChannelOutcome::AuthInvalid => {
+                host_event(&host_id, "authExpired",
+                    "hub 登录凭据已失效，请重新注册", None, None);
+                // No retry loop on a dead credential; direct
+                // routes already had their chance in the race.
+                // Re-enrollment wakes us with the new one.
+                loop {
+                    match rx.recv() {
+                        Ok(HostCmd::Shutdown) | Err(_) => return,
+                        Ok(HostCmd::Pair(pin)) => { pending_pin = Some(pin); break; }
+                        Ok(HostCmd::Wake) => break,
+                        Ok(_) => continue,
+                    }
+                }
                 attempt = 0;
             }
             ChannelOutcome::Paused => {
@@ -199,7 +246,7 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
                 match rx.recv_timeout(Duration::from_secs_f64(delay)) {
                     Ok(HostCmd::Shutdown) => return,
                     Ok(HostCmd::Pair(pin)) => pending_pin = Some(pin),
-                    Ok(_) => {} // user action: retry now
+                    Ok(_) => {} // user action / Wake: retry now
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -208,7 +255,7 @@ pub fn host_thread(host_id: String, host_name: String, credential: String, rx: R
     }
 }
 
-enum ChannelOutcome { Shutdown, Reconnect, NeedsPin(String), Paused, Dropped(String) }
+enum ChannelOutcome { Shutdown, Reconnect, NeedsPin(String), Paused, AuthInvalid, Dropped(String) }
 
 fn reject_message(reason: &str, pairing: bool) -> ChannelOutcome {
     match reason {
@@ -260,9 +307,14 @@ fn attempt(route_kind: RouteKind, endpoint: Option<Endpoint>,
     let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
 
     let mut ws = match route_kind {
-        RouteKind::Relay => open_relay(&format!("/relay/client?host={host_id}"),
-                                       credential, "runner-client.v1")
-            .map_err(fail)?,
+        RouteKind::Relay => match open_relay(
+                &format!("/relay/client?host={host_id}"),
+                credential, "runner-client.v1") {
+            Ok(ws) => ws,
+            Err(RelayError::AuthInvalid) => return Err(
+                AttemptError::Outcome(ChannelOutcome::AuthInvalid)),
+            Err(e) => return Err(fail(e.to_string())),
+        },
         _ => open_direct(endpoint.as_ref().expect("direct endpoint"), deadline)
             .map_err(fail)?,
     };
@@ -644,7 +696,7 @@ fn run_channel(host_id: &str, host_name: &str, credential: &str,
                     let _ = send_value(&mut records, msg, &tag,
                                        &mut next_id, &mut pending_tags);
                 }
-                Ok(HostCmd::Pair(_)) => {} // already connected
+                Ok(HostCmd::Pair(_)) | Ok(HostCmd::Wake) => {}
                 Ok(HostCmd::RoutePolicyChanged(enabled)) => {
                     let has_direct = with_state(|s| s.routes.get(host_id)
                         .is_some_and(|r| r.has_direct()));
@@ -826,6 +878,10 @@ pub fn presence_thread(credential: String, welcomed: std::sync::Arc<std::sync::a
     let mut attempt: u32 = 0;
     loop {
         let close_code = presence_once(&credential, &welcomed);
+        if close_code == Some(4401) {
+            crate::note_auth_invalid();
+            return;
+        }
         if close_code == Some(4001) || close_code == Some(4003) {
             emit(json!({"event":"error","host":"","tag":"presence",
                         "code":"halted","message":"凭据被占用或已被移除，presence 已停止"}));
@@ -838,7 +894,11 @@ pub fn presence_thread(credential: String, welcomed: std::sync::Arc<std::sync::a
 }
 
 fn presence_once(credential: &str, welcomed: &std::sync::atomic::AtomicBool) -> Option<u16> {
-    let mut ws = open_relay("/relay/host", credential, "runner-relay.v1").ok()?;
+    let mut ws = match open_relay("/relay/host", credential, "runner-relay.v1") {
+        Ok(ws) => ws,
+        Err(RelayError::AuthInvalid) => return Some(4401),
+        Err(_) => return None,
+    };
     let hello = json!({"type":"hello","host":crate::api::host_info(),"features":["channels"]});
     ws.send(Message::Text(hello.to_string().into())).ok()?;
     loop {
@@ -876,6 +936,16 @@ fn presence_once(credential: &str, welcomed: &std::sync::atomic::AtomicBool) -> 
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn relay_401_is_auth_invalid() {
+        let resp = tungstenite::http::Response::builder()
+            .status(401).body(None).unwrap();
+        assert_eq!(relay_http_status(
+            &tungstenite::Error::Http(resp)), Some(401));
+        assert_eq!(relay_http_status(
+            &tungstenite::Error::ConnectionClosed), None);
+    }
 
     #[test]
     fn large_paste_chunks_under_cap_and_reassembles() {

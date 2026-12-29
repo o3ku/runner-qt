@@ -277,10 +277,24 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         if (state == "none") {
             enrolledKnown_ = true; enrolled_ = false;
             if (!isVisible()) showEnrollmentDialog();
+        } else if (state == "expired") {
+            // Hub rejected the companion credential (401).
+            // Local/direct sessions keep working; prompt once
+            // to re-register (pairings are kept) or delegate.
+            enrolledKnown_ = true; enrolled_ = false;
+            authExpired_ = true;
+            if (!enrollDialog_) showEnrollmentDialog();
+            if (enrollStatus_)
+                enrollStatus_->setText(ev["message"].toString());
+            if (enrollButton_) {
+                enrollButton_->setText("重新注册");
+                enrollButton_->setEnabled(true);
+            }
         } else if (state == "waiting") {
             updateEnrollmentDialog(ev);
         } else if (state == "done") {
             enrolledKnown_ = true; enrolled_ = true;
+            authExpired_ = false;
             accountUser_ = ev["username"].toString();
             closeEnrollmentDialog();
             if (!isVisible()) show();
@@ -298,6 +312,8 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         }
     } else if (type == "nodes") {
         enrolledKnown_ = true; enrolled_ = true;
+        if (!ev["delegateEnabled"].toBool(false))
+            authExpired_ = false;
         directEnabled_ = ev["directEnabled"].toBool(true);
         localEnabled_ = ev["localEnabled"].toBool(true);
         delegateEnabled_ = ev["delegateEnabled"].toBool(false);
@@ -1991,15 +2007,20 @@ void MainWindow::showEnrollmentDialog() {
     auto *brand = new QLabel(body);
     brand->setPixmap(runnerIcon("brand-mark.svg").pixmap(28, 28));
     brandRow->addWidget(brand);
-    auto *heading = new QLabel("欢迎使用 RunnerQt", body);
+    auto *heading = new QLabel(
+        authExpired_ ? "登录凭据已失效" : "欢迎使用 RunnerQt", body);
     QFont hf = heading->font(); hf.setPointSize(14); hf.setBold(true);
     heading->setFont(hf);
     brandRow->addWidget(heading);
     brandRow->addStretch();
     layout->addLayout(brandRow);
-    auto *intro = new QLabel(
-        "本机尚未注册到你的 Runner 账户。注册后即可看到所有节点，"
-        "并通过 PIN 配对连接它们。", body);
+    auto *intro = new QLabel(authExpired_
+        ? "Runner hub 拒绝了本机的登录凭据（可能已被移除或过期）。"
+          "重新注册后恢复节点目录与中继连接，已有配对保留；"
+          "本机与直连会话不受影响。也可关闭本窗口，"
+          "在设置→账户开启委托本机 Runner。"
+        : "本机尚未注册到你的 Runner 账户。注册后即可看到所有节点，"
+          "并通过 PIN 配对连接它们。", body);
     intro->setWordWrap(true);
     layout->addWidget(intro);
     enrollStatus_ = new QLabel(
@@ -2008,7 +2029,8 @@ void MainWindow::showEnrollmentDialog() {
     enrollStatus_->setWordWrap(true);
     layout->addWidget(enrollStatus_);
     auto *row = new QHBoxLayout;
-    enrollButton_ = new QPushButton("开始注册", body);
+    enrollButton_ = new QPushButton(
+        authExpired_ ? "重新注册" : "开始注册", body);
     enrollButton_->setDefault(true);
     connect(enrollButton_, &QPushButton::clicked, this, [this] {
         if (enrollWaiting_) {
@@ -2025,8 +2047,12 @@ void MainWindow::showEnrollmentDialog() {
         enrollStatus_->setText("正在向 Runner 申请验证码…");
         sendCommand({{"cmd", "enroll"}});
     });
-    auto *quit = new QPushButton("退出", body);
-    connect(quit, &QPushButton::clicked, this, [] { QApplication::quit(); });
+    auto *quit = new QPushButton(
+        authExpired_ ? "稍后处理" : "退出", body);
+    connect(quit, &QPushButton::clicked, this, [this] {
+        if (authExpired_ && enrollDialog_) enrollDialog_->close();
+        else QApplication::quit();
+    });
     row->addWidget(enrollButton_);
     row->addStretch();
     row->addWidget(quit);
