@@ -901,10 +901,14 @@ QString MainWindow::defaultNewCwd(const QString &host,
                 findChat(host, key.mid(sep + 1)))
             candidates.push_back(chat->cwd.toStdString());
     }
-    for (const auto &chat : chatsByHost_.value(host))
-        candidates.push_back(chat.cwd.toStdString());
-    for (const auto &chat : archivedByHost_.value(host))
-        candidates.push_back(chat.cwd.toStdString());
+    if (auto it = chatsByHost_.constFind(host);
+        it != chatsByHost_.constEnd())
+        for (const auto &chat : it.value())
+            candidates.push_back(chat.cwd.toStdString());
+    if (auto it = archivedByHost_.constFind(host);
+        it != archivedByHost_.constEnd())
+        for (const auto &chat : it.value())
+            candidates.push_back(chat.cwd.toStdString());
     return QString::fromStdString(cwd_logic::defaultForNew(
         preset.toStdString(), focused.toStdString(),
         candidates));
@@ -936,12 +940,16 @@ void MainWindow::enterPickerCwdStep(const QString &host,
     // Completer from this node's directories only (paths are
     // on the target node, other nodes' dirs would mislead).
     QStringList dirs;
-    for (const auto &c : chatsByHost_.value(host))
-        if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
-            dirs << c.cwd;
-    for (const auto &c : archivedByHost_.value(host))
-        if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
-            dirs << c.cwd;
+    if (auto it = chatsByHost_.constFind(host);
+        it != chatsByHost_.constEnd())
+        for (const auto &c : it.value())
+            if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
+                dirs << c.cwd;
+    if (auto it = archivedByHost_.constFind(host);
+        it != archivedByHost_.constEnd())
+        for (const auto &c : it.value())
+            if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
+                dirs << c.cwd;
     if (!dirs.isEmpty()) {
         auto *completer = new QCompleter(dirs, pickerCwdEdit_);
         completer->setCaseSensitivity(Qt::CaseInsensitive);
