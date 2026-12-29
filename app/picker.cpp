@@ -1,5 +1,6 @@
 // MainWindow picker surface (split from main.cpp v0.23.31).
 #include "main_window.h"
+#include "cwd_logic.h"
 #include <algorithm>
 
 void MainWindow::showPicker(bool split, Qt::Orientation orientation,
@@ -35,34 +36,23 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
                           : "搜索会话…");
     pickerEdit_->setClearButtonEnabled(true);
     layout->addWidget(pickerEdit_);
-    pickerCwdEdit_ = nullptr;
-    if (mode == PickerNew) {
-        // runnerd StartChat/StartShell both carry cwd
-        // (companion, delegate remote_request and local
-        // session_start_* alike); empty = host default.
-        pickerCwdEdit_ = new QLineEdit(frame);
-        pickerCwdEdit_->setObjectName("pickerEdit");
-        pickerCwdEdit_->setAttribute(
-            Qt::WA_InputMethodEnabled, true);
-        pickerCwdEdit_->setPlaceholderText(
-            "工作目录（可选，目标节点上的路径，留空默认）");
-        pickerCwdEdit_->setClearButtonEnabled(true);
-        // Complete from directories existing sessions use.
-        QStringList dirs;
-        for (auto it = chatsByHost_.begin();
-             it != chatsByHost_.end(); ++it)
-            for (const auto &c : it.value())
-                if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
-                    dirs << c.cwd;
-        if (!dirs.isEmpty()) {
-            auto *completer =
-                new QCompleter(dirs, pickerCwdEdit_);
-            completer->setCaseSensitivity(
-                Qt::CaseInsensitive);
-            pickerCwdEdit_->setCompleter(completer);
-        }
-        layout->addWidget(pickerCwdEdit_);
-    }
+    // Step-2 cwd row, hidden until an agent/terminal is
+    // chosen (compact picker, boss 2026-12-29). Built always:
+    // the node-row + menu in the sessions picker lands here too.
+    pickerCwdStep_ = false;
+    pickerCwdLabel_ = new QLabel(frame);
+    pickerCwdLabel_->setObjectName("pickerFooter");
+    pickerCwdLabel_->hide();
+    layout->addWidget(pickerCwdLabel_);
+    pickerCwdEdit_ = new QLineEdit(frame);
+    pickerCwdEdit_->setObjectName("pickerEdit");
+    pickerCwdEdit_->setAttribute(
+        Qt::WA_InputMethodEnabled, true);
+    pickerCwdEdit_->setPlaceholderText(
+        "工作目录（目标节点上的路径，留空默认）");
+    pickerCwdEdit_->setClearButtonEnabled(true);
+    pickerCwdEdit_->hide();
+    layout->addWidget(pickerCwdEdit_);
     pickerModel_ = new QStandardItemModel(frame);
     pickerList_ = new QListView(frame);
     pickerList_->setObjectName("pickerList");
@@ -82,7 +72,7 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
     pickerFooter_->setObjectName("pickerFooter");
     pickerFooter_->setText(
         mode == PickerNew
-            ? "↑↓ 选择 · Tab 目录 · Enter 新建 · Esc 关闭"
+            ? "↑↓ 选择 · Enter 下一步（目录）· Esc 关闭"
         : split ? "↑↓ 选择 · Enter 移入分屏 · 节点行 + 新建并分屏 · Esc 关闭"
                 : "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
     layout->addWidget(pickerFooter_);
@@ -141,7 +131,9 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
         if (picker_ != frame) return;
         picker_ = nullptr;
         pickerEdit_ = nullptr;
+        pickerCwdLabel_ = nullptr;
         pickerCwdEdit_ = nullptr;
+        pickerCwdStep_ = false;
         pickerList_ = nullptr;
         pickerModel_ = nullptr;
         pickerFooter_ = nullptr;
@@ -155,7 +147,8 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
         });
     });
     refreshPicker();
-    int width = qBound(340, 430, qMax(340, this->width() - 24));
+    int width = mode == PickerNew ? 380 : 430;
+    width = qBound(340, width, qMax(340, this->width() - 24));
     frame->resize(width, pickerHeight());
     QPoint anchor = plusButton_
         ? plusButton_->mapTo(
@@ -184,7 +177,9 @@ void MainWindow::closePicker(bool restoreFocus) {
     QFrame *frame = picker_;
     picker_ = nullptr;
     pickerEdit_ = nullptr;
+    pickerCwdLabel_ = nullptr;
     pickerCwdEdit_ = nullptr;
+    pickerCwdStep_ = false;
     pickerList_ = nullptr;
     pickerModel_ = nullptr;
     pickerFooter_ = nullptr;
@@ -196,6 +191,7 @@ void MainWindow::closePicker(bool restoreFocus) {
 
 void MainWindow::refreshPicker() {
     if (!pickerModel_ || !pickerList_) return;
+    if (pickerCwdStep_) return; // overview ticks keep step 2
     if (pickerMode_ == PickerNew) {
         refreshNewPicker();
         return;
@@ -659,6 +655,23 @@ void MainWindow::refreshNewPicker() {
 bool MainWindow::handlePickerKey(QKeyEvent *key) {
     if (!picker_ || !pickerList_ || !pickerModel_) return false;
     if (pickerComposing_) return false; // IME owns keys
+    if (pickerCwdStep_) {
+        switch (key->key()) {
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            confirmPickerCwd();
+            return true;
+        case Qt::Key_Escape:
+            leavePickerCwdStep();
+            return true;
+        case Qt::Key_Tab:
+        case Qt::Key_Backtab:
+            if (pickerCwdEdit_) pickerCwdEdit_->selectAll();
+            return true;
+        default:
+            return false; // editing + completer keys
+        }
+    }
     int count = pickerModel_->rowCount();
     auto move = [this, count](int delta) {
         if (count <= 0) return;
@@ -673,13 +686,6 @@ bool MainWindow::handlePickerKey(QKeyEvent *key) {
     switch (key->key()) {
     case Qt::Key_Tab:
     case Qt::Key_Backtab:
-        if (pickerCwdEdit_) {
-            QLineEdit *next =
-                pickerCwdEdit_->hasFocus() ? pickerEdit_
-                                           : pickerCwdEdit_;
-            if (next) next->setFocus(Qt::TabFocusReason);
-            return true;
-        }
         return false;
     case Qt::Key_Escape: closePicker(true); return true;
     case Qt::Key_Return:
@@ -777,35 +783,14 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
     } else if (kind == "new") {
         QString type = idx.data(kPickerMissionRole).toString();
         QString payload = idx.data(kPickerSessionRole).toString();
-        QString cwd = pickerCwdEdit_
-                          ? pickerCwdEdit_->text().trimmed()
-                          : QString();
-        QTimer::singleShot(
-            0, this, [this, host, type, payload, cwd] {
-            closePicker(false);
-            if (type == "agent") {
-                QJsonObject extra;
-                if (!cwd.isEmpty()) extra["cwd"] = cwd;
-                createAgent(host, payload, extra);
-            } else if (type == "customAgent") {
-                for (const auto &a : loadCustomAgents())
-                    if (a.name == payload) {
-                        createCustomAgent(host, a, -1, cwd);
-                        break;
-                    }
-            } else if (type == "customTerminal") {
-                for (const auto &t : loadCustomTerminals())
-                    if (t.name == payload) {
-                        createTerminal(
-                            host,
-                            t.command +
-                                (t.args.isEmpty() ? "" : " " + t.args),
-                            -1, cwd);
-                        break;
-                    }
-            } else
-                createTerminal(host, payload, -1, cwd);
-        });
+        QString label = idx.data(Qt::DisplayRole).toString();
+        int split = pickerSplit_
+                        ? int(pickerSplitOrientation_) : -1;
+        QTimer::singleShot(0, this,
+            [this, host, type, payload, label, split] {
+                enterPickerCwdStep(host, type, payload, label,
+                                   split);
+            });
     } else if (kind == "section") {
         // Toggle this host's archived section; during search
         // rows are already visible, so toggling only records
@@ -823,8 +808,7 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
             QTimer::singleShot(0, this, [this, host, topRight] {
                 showNewPopup(host, topRight);
             });
-        } else if (host != selfId_ &&
-                   hostStates_.value(host) != "connected") {
+        } else if (hostStates_.value(host) != "connected") {
             QTimer::singleShot(0, this, [this, host] {
                 ensureConnected(host); // connect / PIN / prompt
             });
@@ -846,7 +830,8 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
     header->setEnabled(false);
     auto addItem = [this, &menu, host](
                        const QString &text, const char *icon,
-                       std::function<void(int)> fn) {
+                       const QString &type,
+                       const QString &payload) {
         // Record-only (execMenu runs it after exec returns):
         // singleShot(0) here was pumped by exec's nested loop
         // and destroyed the picker under its clicked() stack
@@ -854,19 +839,19 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
         addDeferredAction(
             menu,
             QIcon(tintedPixmap(icon, uitheme::amber())),
-            text, [this, host, text, fn] {
+            text, [this, host, text, type, payload] {
                 create_log::write(QStringLiteral(
                     "new popup chosen host=%1 item=%2")
                                       .arg(host, text));
-                // No flag armed here (#4): the split intent
-                // is passed to the create call and bound to
-                // the request only when it is submitted, so
-                // cancelling pairing leaves nothing behind.
+                // No flag armed here (#4): split intent is
+                // carried into the cwd step and bound to the
+                // request only at submit, so backing out
+                // leaves nothing behind.
                 int splitOrientation =
                     pickerSplit_
                         ? int(pickerSplitOrientation_) : -1;
-                closePicker(false);
-                fn(splitOrientation);
+                enterPickerCwdStep(host, type, payload, text,
+                                   splitOrientation);
             });
     };
     auto agents = agentsForHost(host);
@@ -875,32 +860,155 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
         none->setEnabled(false);
     }
     for (const auto &d : agents)
-        addItem(d.spec.label, "bot.svg",
-                [this, host, runtime = d.spec.runtime](int split) {
-                    createAgent(host, runtime, {}, split);
-                });
+        addItem(d.spec.label, "bot.svg", "agent", d.spec.runtime);
     for (const auto &a : loadCustomAgents())
         addItem(a.name + "（自定义）", "bot.svg",
-                [this, host, a](int split) {
-                    createCustomAgent(host, a, split);
-                });
+                "customAgent", a.name);
     menu.addSeparator();
-    addItem("主机默认 shell", "terminal.svg",
-            [this, host](int split) {
-                createTerminal(host, "", split);
-            });
-    addItem("cmd", "terminal.svg",
-            [this, host](int split) {
-                createTerminal(host, "cmd", split);
-            });
-    for (const auto &t : loadCustomTerminals()) {
-        QString command = t.command + (t.args.isEmpty() ? "" : " " + t.args);
+    addItem("主机默认 shell", "terminal.svg", "terminal", "");
+    addItem("cmd", "terminal.svg", "terminal", "cmd");
+    for (const auto &t : loadCustomTerminals())
         addItem(t.name + "（自定义）", "terminal.svg",
-                [this, host, command](int split) {
-                    createTerminal(host, command, split);
-                });
-    }
+                "customTerminal", t.name);
     QSize hint = menu.sizeHint();
     execMenu(menu, QPoint(qMax(0, rowGlobalTop.x() - hint.width()),
                           rowGlobalTop.y()));
+}
+
+
+QString MainWindow::defaultNewCwd(const QString &host,
+                                  const QString &type,
+                                  const QString &payload) {
+    QString preset;
+    if (type == "customAgent")
+        for (const auto &a : loadCustomAgents())
+            if (a.name == payload) preset = a.workingDir;
+    QString focused;
+    if (SessionPane *pane = focusedPane()) {
+        if (canonicalHostId(pane->host, pane->session) == host) {
+            focused = pane->term->reportedDirectory();
+            if (focused.isEmpty())
+                if (const ChatInfo *chat =
+                        findChat(pane->host, pane->session))
+                    focused = chat->cwd;
+        }
+    }
+    std::vector<std::string> candidates;
+    for (const QString &key : recentSessions_) {
+        int sep = key.indexOf('|');
+        if (sep < 0 || key.left(sep) != host) continue;
+        if (const ChatInfo *chat =
+                findChat(host, key.mid(sep + 1)))
+            candidates.push_back(chat->cwd.toStdString());
+    }
+    for (const auto &chat : chatsByHost_.value(host))
+        candidates.push_back(chat.cwd.toStdString());
+    for (const auto &chat : archivedByHost_.value(host))
+        candidates.push_back(chat.cwd.toStdString());
+    return QString::fromStdString(cwd_logic::defaultForNew(
+        preset.toStdString(), focused.toStdString(),
+        candidates));
+}
+
+void MainWindow::enterPickerCwdStep(const QString &host,
+                                    const QString &type,
+                                    const QString &payload,
+                                    const QString &label,
+                                    int splitOrientation) {
+    if (!picker_ || !pickerCwdEdit_ || !pickerCwdLabel_) {
+        // No picker surface (palette entry): open the compact
+        // new picker first, then land on step 2.
+        showNewPicker();
+        if (!picker_ || !pickerCwdEdit_) return;
+    }
+    pickerCwdStep_ = true;
+    pickerNewHost_ = host;
+    pickerNewType_ = type;
+    pickerNewPayload_ = payload;
+    pickerNewLabel_ = label;
+    pickerNewSplit_ = splitOrientation;
+    pickerEdit_->hide();
+    pickerList_->hide();
+    pickerCwdLabel_->setText(
+        QStringLiteral("在 %1 新建 %2 · 工作目录")
+            .arg(hostDisplayName(host), label));
+    pickerCwdLabel_->show();
+    // Completer from this node's directories only (paths are
+    // on the target node, other nodes' dirs would mislead).
+    QStringList dirs;
+    for (const auto &c : chatsByHost_.value(host))
+        if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
+            dirs << c.cwd;
+    for (const auto &c : archivedByHost_.value(host))
+        if (!c.cwd.isEmpty() && !dirs.contains(c.cwd))
+            dirs << c.cwd;
+    if (!dirs.isEmpty()) {
+        auto *completer = new QCompleter(dirs, pickerCwdEdit_);
+        completer->setCaseSensitivity(Qt::CaseInsensitive);
+        pickerCwdEdit_->setCompleter(completer);
+    } else {
+        pickerCwdEdit_->setCompleter(nullptr);
+    }
+    pickerCwdEdit_->setText(defaultNewCwd(host, type, payload));
+    pickerCwdEdit_->show();
+    if (pickerFooter_)
+        pickerFooter_->setText(
+            "Enter 新建 · Esc 返回选择 · 留空 = 节点默认目录");
+    picker_->resize(picker_->width(), pickerHeight());
+    pickerCwdEdit_->setFocus(Qt::OtherFocusReason);
+    pickerCwdEdit_->selectAll();
+    QGuiApplication::inputMethod()->update(
+        Qt::ImCursorRectangle);
+}
+
+void MainWindow::leavePickerCwdStep() {
+    if (!picker_ || !pickerCwdStep_) return;
+    pickerCwdStep_ = false;
+    if (pickerCwdLabel_) pickerCwdLabel_->hide();
+    if (pickerCwdEdit_) pickerCwdEdit_->hide();
+    if (pickerEdit_) pickerEdit_->show();
+    if (pickerList_) pickerList_->show();
+    if (pickerFooter_)
+        pickerFooter_->setText(
+            pickerMode_ == PickerNew
+                ? "↑↓ 选择 · Enter 下一步（目录）· Esc 关闭"
+            : pickerSplit_
+                ? "↑↓ 选择 · Enter 移入分屏 · 节点行 + 新建并分屏 · Esc 关闭"
+                : "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
+    refreshPicker();
+    if (pickerEdit_) pickerEdit_->setFocus(Qt::OtherFocusReason);
+}
+
+void MainWindow::confirmPickerCwd() {
+    if (!pickerCwdStep_) return;
+    QString host = pickerNewHost_, type = pickerNewType_,
+            payload = pickerNewPayload_;
+    int split = pickerNewSplit_;
+    QString cwd = pickerCwdEdit_
+                      ? pickerCwdEdit_->text().trimmed()
+                      : QString();
+    closePicker(false);
+    if (type == "agent") {
+        QJsonObject extra;
+        if (!cwd.isEmpty()) extra["cwd"] = cwd;
+        createAgent(host, payload, extra, split);
+    } else if (type == "customAgent") {
+        for (const auto &a : loadCustomAgents())
+            if (a.name == payload) {
+                createCustomAgent(host, a, split, cwd);
+                break;
+            }
+    } else if (type == "customTerminal") {
+        for (const auto &t : loadCustomTerminals())
+            if (t.name == payload) {
+                createTerminal(
+                    host,
+                    t.command +
+                        (t.args.isEmpty() ? "" : " " + t.args),
+                    split, cwd);
+                break;
+            }
+    } else {
+        createTerminal(host, payload, split, cwd);
+    }
 }

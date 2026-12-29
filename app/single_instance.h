@@ -1,13 +1,13 @@
 // Single-instance wake (v0.20.0): a second launch must focus the
 // existing window instead of opening a duplicate (which would
-// also double-enroll / fight over the same sessions). Transport
+// also fight over the same sessions). Transport
 // is QLocalServer/QLocalSocket -- a named pipe on Windows, a unix
 // socket elsewhere -- so no new Qt module is pulled in (Network
 // is already linked for the updater).
 //
 // Protocol is one line, "wake\n"; the primary emits
 // wakeRequested() and the caller foregrounds its window (the
-// enrollment-gate policy lives in main.cpp, not here).
+// window policy lives in main.cpp, not here).
 //
 // Windows note: named pipes allow multiple server instances,
 // so QLocalServer::listen alone does NOT enforce uniqueness

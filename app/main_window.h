@@ -5,8 +5,9 @@
 // split of the former 7.5k-line main.cpp; zero behaviour change).
 // Runner Qt client, minimal layout: titlebar chat tabs over a
 // full-window terminal; sessions are picked from the + popover.
-// Rust core speaks the companion protocol; UI only exchanges JSON
-// with it. Frameless chrome via FramelessWin.h.
+// Rust core speaks to the local runnerd pipe (delegate-only);
+// UI only exchanges JSON with it. Frameless chrome via
+// FramelessWin.h.
 #include <QAction>
 #include <QApplication>
 #include <QtPlugin>
@@ -819,16 +820,8 @@ private:
 
 class MainWindow : public QMainWindow {
 public:
-    bool enrolledKnown_ = false;
-    bool enrolled_ = false;
-    bool authExpired_ = false; // hub 401: re-register or delegate
-
     // Second launch (single_instance.h): foreground this window
-    // instead of opening a duplicate. During the enrollment
-    // gate, never show the main window early -- the enrollment
-    // event decides what appears (showing now would suppress
-    // the enrollment dialog); the dialog itself, when up, is
-    // what gets focused.
+    // instead of opening a duplicate.
     void wakeExisting();
 
     void handleLaunchPayload(const QString &payload);
@@ -844,8 +837,8 @@ public:
     // (pi) answering OSC 11/996 from the daemon model flip with
     // us. Persisted in daemon DB: affects the official app and
     // remote viewers of this machine too; remote hosts cannot
-    // be written (companion has no palette setter). Sent on
-    // startup as well as flips; core queues it while the pipe
+    // be written from here. Sent on startup as well as flips;
+    // core queues it while the pipe
     // is down and replays the latest on connect.
     void syncDaemonPalette(bool dark);
     int daemonPaletteDark_ = -1; // -1 unsent, 0 light, 1 dark
@@ -854,8 +847,8 @@ public:
 
     // Agents offered for new sessions on `host`: enabled ones,
     // filtered to locally-detected when the host is this machine
-    // (remote hosts keep all enabled -- the companion protocol has
-    // no installed-runtime list; see agent_discovery.h).
+    // (remote hosts keep all enabled -- no installed-runtime
+    // list is exposed; see agent_discovery.h).
     QVector<agent_discovery::Detected> agentsForHost(const QString &host);
 
     void showToast(const QString &text);
@@ -941,25 +934,16 @@ private:
     TitleBarButton *maxButton_ = nullptr;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
-    frameless::Dialog *enrollDialog_ = nullptr;
-    QLabel *enrollStatus_ = nullptr;
-    // One button drives the whole enrollment flow; its label and
-    // enabled state follow the phase (start -> fetching code ->
-    // waiting for browser approval -> retry after failure).
-    QPushButton *enrollButton_ = nullptr;
-    QString enrollUrl_;
-    bool enrollWaiting_ = false; // code issued, approval pending
     QJsonArray hosts_;
     QString selfId_, accountUser_;
+    // Delegate directory state from remote_status (official
+    // Runner owns sign-in; a 401 there surfaces here once).
+    QString remoteState_, remoteError_, remoteErrorShown_;
     QMap<QString, QString> hostStates_, hostMessages_, hostNames_;
-    // Current route per host ("lan"/"tailscale"/"relay"/"") and
-    // its direct endpoint, from hostState events; learned/manual
-    // endpoints + toggle from nodes/endpoints events (core state).
+    // Current route per host ("lan"/"tailscale"/"relay"/""),
+    // from hostState events / delegate activeRoute.
     QMap<QString, QString> hostRoutes_, hostRouteEndpoints_;
-    QJsonObject endpoints_;
-    bool directEnabled_ = true;
-    bool localEnabled_ = true; // local runnerd node (core state)
-    bool delegateEnabled_ = false; // scheme A: delegate to local runnerd
+    bool localEnabled_ = true; // 本机 node (core state)
     QTableWidget *directTable_ = nullptr; // Settings 账户 page, while open
     QStringList directTableHosts_;
     // Rebuilds account node rows from orderedHosts() (same node
@@ -1066,7 +1050,16 @@ private:
     // close; model rows are node headers + sessions).
     QFrame *picker_ = nullptr;
     QLineEdit *pickerEdit_ = nullptr;
-    QLineEdit *pickerCwdEdit_ = nullptr; // PickerNew only
+    // New-session step 2 (boss 2026-12-29): cwd row stays
+    // hidden until an agent/terminal is chosen, then appears
+    // auto-filled with the default directory; Enter creates,
+    // Esc returns to the list. Keeps the picker compact.
+    QLabel *pickerCwdLabel_ = nullptr;
+    QLineEdit *pickerCwdEdit_ = nullptr;
+    bool pickerCwdStep_ = false;
+    QString pickerNewHost_, pickerNewType_, pickerNewPayload_,
+        pickerNewLabel_;
+    int pickerNewSplit_ = -1; // >=0: split orientation
     QListView *pickerList_ = nullptr;
     QStandardItemModel *pickerModel_ = nullptr;
     QLabel *pickerFooter_ = nullptr;
@@ -1100,7 +1093,7 @@ private:
 
     // ---- Windows notifications (WinRT toast, no tray icon) ----
     // Fed only by overview/status events already received; zero
-    // extra hub requests. WinRT toasts (Action Center, click opens
+    // extra requests. WinRT toasts (Action Center, click opens
     // the session); no tray icon (boss ruling), WinRT failure
     // falls back to an in-app toast. Closing quits as before.
     void initNotifications();
@@ -1297,11 +1290,6 @@ private:
 
     void applyUpdate(const QString &newExe);
 
-    // ---- enrollment gate (before main window) ----
-    void showEnrollmentDialog();
-    void updateEnrollmentDialog(const QJsonObject &ev);
-    void closeEnrollmentDialog();
-
     // ---- titlebar: logo / chat tabs (horizontal scroll) / +
     // fixed immediately left of settings / settings / Windows-
     // metric caption buttons. Empty strip drags the window. ----
@@ -1312,8 +1300,8 @@ private:
     void restoreLayout();
     void saveLayout();
 
-    // Refresh the Settings 账户 node table (current route +
-    // endpoints) from core events while the dialog is open.
+    // Refresh the Settings 账户 node table (status + route)
+    // from core events while the dialog is open.
     // Signals blocked: programmatic fills must not look like
     // manual edits.
     void refreshDirectTable();
@@ -1403,6 +1391,19 @@ private:
                     PickerMode mode = PickerSessions);
     void showNewPicker() { showPicker(false, Qt::Horizontal, PickerNew); }
     void refreshNewPicker();
+    // Step 2 of new-session: cwd for the chosen agent/terminal,
+    // auto-filled default (preset > focused session on that
+    // node > recent/host session cwd > empty = host default).
+    void enterPickerCwdStep(const QString &host,
+                            const QString &type,
+                            const QString &payload,
+                            const QString &label,
+                            int splitOrientation);
+    void leavePickerCwdStep();
+    void confirmPickerCwd();
+    QString defaultNewCwd(const QString &host,
+                          const QString &type,
+                          const QString &payload);
     void closePicker(bool restoreFocus);
     int pickerHeight();
     void refreshPicker();
@@ -1481,17 +1482,17 @@ private:
     // fire, so Alt+F in the find bar still edits text;
     // a modal dialog (Settings, PIN, ...) disables them all.
     // The full list is documented in Settings -> 关于.
-    // includeHidden keeps hub-self / same-machine hub rows for
-    // the account page (pairing management); picker/palette
-    // hide them while the local node replaces them.
+    // includeHidden keeps the delegate self row for the
+    // account page; picker/palette hide it while the local
+    // node replaces it.
     QVector<QJsonObject> orderedHosts(bool includeHidden = false);
     bool hostIsSelf(const QJsonObject &host) const;
-    // Same physical daemon as the local node: hub self, or a
-    // hub host whose overview shares session ids with the
+    // Same physical daemon as the local node: delegate self, or
+    // a host whose overview shares session ids with the
     // local overview (session ids are globally unique, so one
     // overlap proves the same runnerd behind both paths).
     bool hostIsLocalDuplicate(const QJsonObject &host) const;
-    // Id-keyed form: is this host id the hub path to the same
+    // Id-keyed form: is this host id another path to the same
     // daemon as "local" (self, or carrying a session the local
     // overview also carries)? canonicalHostId maps such ids to
     // "local" so notifications/tabs keep one identity （本机）.
@@ -1501,7 +1502,7 @@ private:
     QString canonicalHostId(const QString &id,
                             const QString &session) const;
     // Pane for a session under either identity (local tab vs
-    // hub-self tab of the same session must not duplicate).
+    // self-node tab of the same session must not duplicate).
     SessionPane *paneForCanonical(const QString &host,
                                   const QString &session);
     // Sessions of one node in picker order: overall status

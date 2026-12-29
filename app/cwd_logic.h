@@ -9,6 +9,7 @@
 //     always present for agent sessions, but does not follow cd.
 // Pure std::string so it is unit-testable without Qt.
 #include <string>
+#include <vector>
 
 namespace cwd_logic {
 
@@ -65,6 +66,22 @@ inline std::string choose(const std::string &reportedPwd,
                           const std::string &overviewCwd) {
     std::string decoded = decodeReportedPwd(reportedPwd);
     return decoded.empty() ? overviewCwd : decoded;
+}
+
+// Default cwd offered after picking an agent/terminal in the
+// new-session picker (boss 2026-12-29): custom-agent preset
+// first, then the focused session's directory on that node,
+// then recent/host session directories in order. Empty =
+// host default (the field stays blank, placeholder says so).
+inline std::string defaultForNew(
+        const std::string &preset,
+        const std::string &focused,
+        const std::vector<std::string> &candidates) {
+    if (!preset.empty()) return preset;
+    if (!focused.empty()) return focused;
+    for (const std::string &c : candidates)
+        if (!c.empty()) return c;
+    return std::string();
 }
 
 } // namespace cwd_logic

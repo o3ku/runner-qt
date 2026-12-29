@@ -1,48 +1,31 @@
-//! Persisted identity/enrollment/pairings. One JSON file in the
-//! per-user config dir (0600 on Unix). Never in the repo.
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
+//! Persisted RunnerQt settings. One JSON file in the per-user
+//! config dir (0600 on Unix). Never in the repo.
+//!
+//! Delegate-only: RunnerQt has no hub identity of its own, so
+//! the only persisted core setting is whether the 本机 node is
+//! shown/served. Legacy companion fields (identity, credential,
+//! pairings, routes, direct/delegate toggles) are recognised on
+//! load only so they can be stripped by migration; they are
+//! never read or used.
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::PathBuf;
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Pairing {
-    pub client_private_key: String, // base64
-    pub host_public_key: String,    // base64
-    pub host_name: String,
-}
 
 fn default_true() -> bool { true }
 
+const LEGACY_COMPANION_KEYS: &[&str] = &[
+    "identity_private_key", "host_id", "credential",
+    "account_username", "account_display_name", "pairings",
+    "direct_enabled", "delegate_enabled", "routes",
+];
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct State {
-    /// X25519 identity private key (base64), generated on first run.
-    pub identity_private_key: String,
-    pub host_id: Option<String>,
-    pub credential: Option<String>,
-    pub account_username: Option<String>,
-    pub account_display_name: Option<String>,
-    #[serde(default)]
-    pub pairings: HashMap<String, Pairing>,
-    /// Prefer LAN/Tailscale direct routes, relay as fallback
-    /// (Settings -> 连接, default on like desktop).
-    #[serde(default = "default_true")]
-    pub direct_enabled: bool,
-    /// Connect to the local runnerd process as the 本机 node
-    /// (Settings -> 连接, default on, connect-only).
+    /// Show/serve the local runnerd process as the 本机 node
+    /// (Settings -> 账户, default on, connect-only). Turning it
+    /// off does not stop delegate remote access: both ride the
+    /// same local pipe, remote nodes are the official Runner's.
     #[serde(default = "default_true")]
     pub local_enabled: bool,
-    /// Delegate mode (scheme A): remote nodes come from the
-    /// local runnerd's own remote_* client instead of our own
-    /// hub enrollment/presence/companion channels. Default off;
-    /// toggling takes full effect after restart (presence/host
-    /// threads already running cannot be stopped).
-    #[serde(default)]
-    pub delegate_enabled: bool,
-    /// Learned/manual direct endpoints + last-good route per node,
-    /// keyed by relay host id (same key as `pairings`).
-    #[serde(default)]
-    pub routes: HashMap<String, crate::route::NodeRoutes>,
     /// Set when the on-disk file existed but could not be read
     /// or parsed (#1): the original file must never be
     /// overwritten by a later save, so persistence is blocked
@@ -56,16 +39,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            identity_private_key: String::new(),
-            host_id: None,
-            credential: None,
-            account_username: None,
-            account_display_name: None,
-            pairings: HashMap::new(),
-            direct_enabled: true,
             local_enabled: true,
-            delegate_enabled: false,
-            routes: HashMap::new(),
             save_blocked: false,
             load_error: None,
         }
@@ -87,15 +61,31 @@ impl State {
         Self::load_from(&state_path())
     }
 
-    /// Only a genuinely missing file initializes fresh state.
-    /// A read or parse failure keeps the original file byte
-    /// for byte (it may still hold a recoverable identity /
-    /// pairings), blocks later saves from overwriting it, and
-    /// records the error for rq_init to surface (#1).
+    /// A missing file yields defaults (nothing is written
+    /// until a setting changes). A read or parse failure keeps
+    /// the original file byte for byte, blocks later saves
+    /// from overwriting it, and records the error for rq_init
+    /// to surface (#1).
     pub fn load_from(path: &std::path::Path) -> Self {
+        let mut legacy_companion = false;
         let mut state = match std::fs::read(path) {
             Ok(data) => match serde_json::from_slice::<State>(&data) {
-                Ok(state) => state,
+                Ok(state) => {
+                    // Detect (never use) legacy companion
+                    // identity/credential/pairings so migration
+                    // below strips them from disk. The old hub
+                    // device itself is account management and
+                    // stays for the official Runner to remove.
+                    if let Ok(value) =
+                        serde_json::from_slice::<serde_json::Value>(&data)
+                    {
+                        if let Some(obj) = value.as_object() {
+                            legacy_companion = LEGACY_COMPANION_KEYS
+                                .iter().any(|k| obj.contains_key(*k));
+                        }
+                    }
+                    state
+                }
                 Err(e) => {
                     let mut state = State::default();
                     state.save_blocked = true;
@@ -117,13 +107,9 @@ impl State {
                 state
             }
         };
-        if state.identity_private_key.is_empty() {
-            state.identity_private_key =
-                B64.encode(crate::random_bytes(32));
-            if !state.save_blocked {
-                if let Err(e) = state.save_to(path) {
-                    state.load_error = Some(e);
-                }
+        if legacy_companion && !state.save_blocked {
+            if let Err(e) = state.save_to(path) {
+                state.load_error = Some(e);
             }
         }
         state
@@ -141,7 +127,7 @@ impl State {
     /// Atomic replace: write a temp file in the same
     /// directory, flush it, then rename over the target, so
     /// an interrupted write never truncates the only copy of
-    /// the identity/pairings. Failures are reported, and the
+    /// the settings. Failures are reported, and the
     /// original file is left untouched.
     pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         if self.save_blocked {
@@ -186,12 +172,6 @@ impl State {
                     path.display())
         })
     }
-    pub fn identity_private(&self) -> Vec<u8> {
-        B64.decode(&self.identity_private_key).unwrap_or_default()
-    }
-    pub fn identity_public(&self) -> Vec<u8> {
-        crate::x25519_public(&self.identity_private())
-    }
 }
 
 #[cfg(test)]
@@ -207,15 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_initializes_and_persists() {
+    fn missing_file_defaults_local_on() {
         let dir = temp_dir("missing");
         let path = dir.join("state.json");
         let state = State::load_from(&path);
-        assert!(!state.identity_private_key.is_empty());
+        assert!(state.local_enabled);
         assert!(state.load_error.is_none());
         let again = State::load_from(&path);
-        assert_eq!(again.identity_private_key,
-                   state.identity_private_key);
+        assert!(again.local_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -229,9 +208,9 @@ mod tests {
         assert!(state.save_blocked);
         assert!(state.load_error.is_some());
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        // A later save (pairing learned, settings toggled...)
+        // A later save (settings toggled...)
         // must not overwrite the recoverable original.
-        state.credential = Some("cred".into());
+        state.local_enabled = false;
         assert!(state.save_to(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
@@ -256,10 +235,10 @@ mod tests {
         let dir = temp_dir("atomic");
         let path = dir.join("state.json");
         let mut state = State::load_from(&path);
-        state.account_username = Some("boss".into());
+        state.local_enabled = false;
         state.save_to(&path).unwrap();
         let again = State::load_from(&path);
-        assert_eq!(again.account_username.as_deref(), Some("boss"));
+        assert!(!again.local_enabled);
         let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy()
@@ -270,15 +249,32 @@ mod tests {
     }
 
     #[test]
-    fn delegate_defaults_off_and_roundtrips() {
-        let old: State = serde_json::from_str(
-            r#"{"identity_private_key":"abc"}"#).unwrap();
-        assert!(!old.delegate_enabled);
-        let mut on = State::default();
-        on.delegate_enabled = true;
-        let back: State = serde_json::from_slice(
-            &serde_json::to_vec(&on).unwrap()).unwrap();
-        assert!(back.delegate_enabled);
+    fn legacy_companion_state_is_stripped_on_load() {
+        let dir = temp_dir("legacy");
+        let path = dir.join("state.json");
+        std::fs::write(&path, br#"{
+            "identity_private_key":"secret-id",
+            "host_id":"7","credential":"secret-cred",
+            "account_username":"boss",
+            "pairings":{"h":{"client_private_key":"k",
+                             "host_public_key":"p",
+                             "host_name":"srv"}},
+            "direct_enabled":true,"local_enabled":false,
+            "delegate_enabled":false,
+            "routes":{"h":{}}
+        }"#).unwrap();
+        let state = State::load_from(&path);
+        // Local preference survives; companion identity does not.
+        assert!(!state.local_enabled);
+        assert!(state.load_error.is_none());
+        let text = std::fs::read_to_string(&path).unwrap();
+        for gone in ["identity_private_key", "credential",
+                     "pairings", "delegate_enabled",
+                     "direct_enabled", "routes", "secret"] {
+            assert!(!text.contains(gone), "{gone} survived: {text}");
+        }
+        assert!(text.contains("\"local_enabled\": false"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

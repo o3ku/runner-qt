@@ -650,31 +650,35 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
                 "new agent create 新建 " + hostName, std::move(run));
         };
         for (const auto &d : agentsForHost(hostId))
-            addAgent(d.spec.label, [this, hostId, runtime = d.spec.runtime] {
-                createAgent(hostId, runtime, {});
-            });
+            addAgent(d.spec.label,
+                     [this, hostId, label = d.spec.label,
+                      runtime = d.spec.runtime] {
+                         enterPickerCwdStep(hostId, "agent",
+                                            runtime, label, -1);
+                     });
         for (const CustomAgent &agent : loadCustomAgents())
             addAgent(agent.name + "（自定义）",
                      [this, hostId, agent] {
-                         createCustomAgent(hostId, agent);
+                         enterPickerCwdStep(
+                             hostId, "customAgent", agent.name,
+                             agent.name + "（自定义）", -1);
                      });
         auto addTerminal = [&](const QString &label,
-                               const QString &command) {
+                               const QString &type,
+                               const QString &payload) {
             add(QString("在 %1 新建 %2 终端").arg(hostName, label),
                 "操作 · 新建终端", "", amberTerm,
                 "new terminal shell create 新建 " + hostName,
-                [this, hostId, command] {
-                    createTerminal(hostId, command);
+                [this, hostId, label, type, payload] {
+                    enterPickerCwdStep(hostId, type, payload,
+                                       label, -1);
                 });
         };
-        addTerminal("主机默认 shell", "");
-        addTerminal("cmd", "cmd");
+        addTerminal("主机默认 shell", "terminal", "");
+        addTerminal("cmd", "terminal", "cmd");
         for (const CustomTerminal &term : loadCustomTerminals())
             addTerminal(term.name + "（自定义）",
-                        term.command +
-                            (term.args.isEmpty()
-                                 ? QString()
-                                 : " " + term.args));
+                        "customTerminal", term.name);
     }
     if (!closedTabs_.empty())
         add("恢复最近关闭的标签", "操作 · 连按逐个恢复，含分屏",

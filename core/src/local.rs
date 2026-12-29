@@ -8,17 +8,18 @@
 //! exit is disconnect only. If the daemon is not running we report
 //! a clear disconnected state and retry; we never spawn it.
 //!
-//! Daemon state is synthesized into the same event shapes the Qt
-//! side already consumes from companion hosts (overview / status /
-//! snapshot / output / resized / closed / result / error), so the
-//! local node is a first-class node with no UI fork.
+//! Daemon state is synthesized into the event shapes the Qt
+//! side consumes (overview / status / snapshot / output /
+//! resized / closed / result / error), so the local node is a
+//! first-class node with no UI fork.
 //!
-//! Delegate mode (scheme A): remote nodes are also served over
-//! this pipe via the local runnerd's own remote client, using
-//! ONLY the allowlisted remote_* ops below (status/computers/
-//! overview/follow/request/pair-with-PIN). No enroll/logout/
-//! reset/revoke/pair-open/set-pin/forget/route management: that
-//! stays in the official Runner. Remote attach/input/resize use
+//! Delegate-only (boss 2026-12-29): remote nodes are served
+//! over this same pipe via the local runnerd's own remote
+//! client, using ONLY the allowlisted remote_* ops below
+//! (status/computers/overview/follow/request/pair-with-PIN).
+//! RunnerQt has no hub identity of its own; no enroll/logout/
+//! reset/revoke/pair-open/set-pin/forget/route management:
+//! that stays in the official Runner. Remote attach/input/resize use
 //! the daemon's remote terminal address (remote:<computer>:
 //! <session>) with a RemoteTerminal config on ATTACH, exactly
 //! like the official app; take_control rides the attach config,
@@ -63,7 +64,7 @@ const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const TERMINAL_CHUNK: usize = 64 * 1024;
 
-/// The only remote_* daemon ops delegate mode may call.
+/// The only remote_* daemon ops delegate access may call.
 /// Everything else (enroll/logout/reset/revoke/pair-open/
 /// pair-link/set-pin/forget/set-computer-*/take-control/...)
 /// is account/trust/route management and stays in the
@@ -78,18 +79,18 @@ pub const DELEGATE_ALLOWED_REMOTE_OPS: &[&str] = &[
 ];
 
 /// Guard used by Session::request: non-remote ops pass (local
-/// node), remote_* only when allowlisted.
+/// node), remote_* only when allowlisted. This is the single
+/// choke point every daemon request goes through.
 pub fn delegate_request_allowed(name: &str) -> bool {
     !name.starts_with("remote_")
         || DELEGATE_ALLOWED_REMOTE_OPS.contains(&name)
 }
 
-/// Daemon terminal address for a delegate session.
 /// Normalize a daemon TerminalController ({kind:desktop|browser|
-/// none, name?}) to the companion shape Qt/iOS consume
+/// none, name?}) to the shape Qt consumes
 /// ({kind:you|desktop|browser|none, name?}): on the local pipe
 /// "desktop" is us (the local desktop control group; delegate
-/// remote maps companion You->Desktop and host-desktop/other
+/// remote maps You->Desktop and host-desktop/other
 /// devices->Browser{name}), so desktop means we hold the size.
 pub fn normalize_controller(v: &Value) -> Value {
     match v["kind"].as_str().unwrap_or("") {
@@ -101,8 +102,8 @@ pub fn normalize_controller(v: &Value) -> Value {
     }
 }
 
-/// Local attach parity with companion (`control:"take"`) and
-/// delegate (`take_control:true`): opening/switching back to a
+/// Local attach parity with delegate remote attach
+/// (`take_control:true`): opening/switching back to a
 /// local session must reclaim the desktop control group.
 /// A plain local RESIZE does not: upstream ResizeControl::Desktop
 /// only applies when the controller already is Desktop, and
@@ -150,7 +151,7 @@ fn split_key(key: &str) -> (&str, &str) {
 }
 
 /// ATTACH payload: numbered frame body after the id --
-/// session_payload(address) plus, for delegate hosts, the
+/// session_payload(address) plus, for remote hosts, the
 /// RemoteTerminal JSON config (snake_case fields, upstream
 /// remote::RemoteTerminal; take_control=true replaces any
 /// remote_take_control/claim call).
@@ -171,15 +172,13 @@ pub fn attach_payload(host: &str, session: &str,
     Ok(payload)
 }
 
-/// Nodes event for delegate mode, shaped like the companion
-/// nodes event Qt already consumes. `status` is RemoteStatus
+/// Nodes event from the delegate directory. `status` is RemoteStatus
 /// (snake_case: account.username, fingerprint, host_id,
 /// state.kind, last_error); `computers` is Vec<Computer>
 /// (camelCase, id=fingerprint, self/paired/online/activeRoute).
 /// The self computer stays in hosts with self=true so Qt hides
 /// it as a remote node (本机 is the local pseudo-host).
 pub fn delegate_nodes_event(status: &Value, computers: &Value,
-                            direct_enabled: bool,
                             local_enabled: bool) -> Value {
     let hosts = computers.as_array().cloned().unwrap_or_default();
     let paired: Vec<Value> = hosts.iter()
@@ -193,9 +192,7 @@ pub fn delegate_nodes_event(status: &Value, computers: &Value,
         .or_else(|| status["host_id"].as_str())
         .unwrap_or("");
     json!({"event":"nodes","hosts":hosts,"selfId":self_id,
-           "paired":paired,"directEnabled":direct_enabled,
-           "localEnabled":local_enabled,"delegateEnabled":true,
-           "endpoints":{},
+           "paired":paired,"localEnabled":local_enabled,
            "username":status["account"]["username"],
            "remoteState":status["state"]["kind"],
            "remoteError":status["last_error"]})
@@ -208,7 +205,6 @@ pub enum LocalCmd {
     /// written as daemon INPUT frames, no JSON/base64 between.
     Input(String, String, Vec<u8>),
     SetEnabled(bool),
-    SetDelegate(bool),
     /// One daemon frame from the reader thread, tagged with the
     /// connection generation so frames from a dead connection
     /// never leak into the next one. Sharing the command channel
@@ -294,7 +290,7 @@ impl<'a> Binary<'a> {
 
 // ---- overview synthesis (pure, unit-tested) ----
 
-/// Map daemon AgentStatus JSON to the companion status vocabulary
+/// Map daemon AgentStatus JSON to the Qt status vocabulary
 /// (needsYou / working / starting / idle / stopped / error).
 pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool) {
     let Some(agent) = agent else {
@@ -333,7 +329,7 @@ fn entry_title(entry: &Value, fallback: &str) -> String {
         .to_string()
 }
 
-/// Local MissionPhase is snake_case; companion wire is camelCase.
+/// Local MissionPhase is snake_case; Qt wire is camelCase.
 fn map_phase(phase: &str) -> &str {
     match phase {
         "needs_you" => "needsYou",
@@ -341,7 +337,7 @@ fn map_phase(phase: &str) -> &str {
     }
 }
 
-/// Build a companion-shaped overview from daemon list responses.
+/// Build a Qt-shaped overview from daemon list responses.
 /// `projects`: project_list result; `entries`:
 /// session_list_recent_direct result; `statuses`:
 /// session_status_snapshot result (map session -> AgentStatus);
@@ -472,7 +468,7 @@ pub fn synthesize_overview(
             "cwd": mission["cwd"],
         }));
     }
-    // Archived direct sessions (restore entry point; companion
+    // Archived direct sessions (restore entry point; remote
     // hosts never send this).
     let mut archived_rows = Vec::new();
     if let Some(list) = archived.as_array() {
@@ -816,7 +812,9 @@ struct Session {
     /// request id -> (tag, host, sent-at); host is LOCAL_HOST
     /// for local ops, the computer id for delegate ops.
     pending: HashMap<u64, (String, String, Instant)>,
-    delegate: bool,
+    /// 本机 node served/shown. Delegate remote access is
+    /// always on and does not depend on this.
+    local_enabled: bool,
     /// Delegate computers we remote_follow (connected hosts).
     followed: HashSet<String>,
     delegate_status: Option<Value>,
@@ -843,12 +841,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(writer: Arc<Mutex<Stream>>, delegate: bool) -> Self {
+    fn new(writer: Arc<Mutex<Stream>>, local_enabled: bool) -> Self {
         Self {
             writer,
             next_id: 0,
             pending: HashMap::new(),
-            delegate,
+            local_enabled,
             followed: HashSet::new(),
             delegate_status: None,
             delegate_computers: None,
@@ -885,13 +883,10 @@ impl Session {
 
     fn request_host(&mut self, name: &str, args: Value, tag: &str,
                     host: &str) -> io::Result<()> {
-        // Delegate allowlist guard: remote_* only when delegate
-        // is on AND the op is allowlisted. This is the single
-        // choke point every daemon request goes through.
+        // Delegate allowlist guard (single choke point).
         if name.starts_with("remote_")
-            && !(self.delegate && delegate_request_allowed(name)) {
-            diag(&format!("blocked remote op {name} (delegate={})",
-                          self.delegate));
+            && !delegate_request_allowed(name) {
+            diag(&format!("blocked remote op {name}"));
             return Err(io::Error::new(io::ErrorKind::PermissionDenied,
                                       "remote op not allowlisted"));
         }
@@ -915,7 +910,6 @@ impl Session {
     /// Fetch remote_status + remote_computers; the nodes event
     /// emits when both replies land (either may error first).
     fn request_delegate_nodes(&mut self) {
-        if !self.delegate { return; }
         self.delegate_nodes_wait = 0b11;
         let _ = self.request_host("remote_status", json!({}),
                                   "delegate:status", "");
@@ -925,22 +919,9 @@ impl Session {
 
     /// Computers only (remote/status event already gave status).
     fn request_delegate_computers(&mut self) {
-        if !self.delegate { return; }
         self.delegate_nodes_wait |= 0b10;
         let _ = self.request_host("remote_computers", json!({}),
                                   "delegate:computers", "");
-    }
-
-    // Drop in-flight directory replies across a delegate mode switch.
-    // Pairing replies are kept: a PIN pairing that is still in flight
-    // must still report its result.
-    fn reset_delegate_directory(&mut self) {
-        self.pending.retain(|_, (tag, _, _)|
-            !(tag.starts_with("delegate:")
-                && tag != "delegate:pair"));
-        self.delegate_nodes_wait = 0;
-        self.delegate_status = None;
-        self.delegate_computers = None;
     }
 
     fn delegate_nodes_part_done(&mut self, bit: u8) {
@@ -949,11 +930,9 @@ impl Session {
             if let Some(computers) = &self.delegate_computers {
                 let status = self.delegate_status.clone()
                     .unwrap_or_else(|| json!({}));
-                let (direct, local) = crate::with_state(|st| {
-                    (st.direct_enabled, st.local_enabled)
-                });
+                let local = crate::with_state(|st| st.local_enabled);
                 crate::emit(delegate_nodes_event(
-                    &status, computers, direct, local));
+                    &status, computers, local));
             }
         }
     }
@@ -998,6 +977,10 @@ impl Session {
     // tags carry the round so a slow reply from a superseded
     // round can never corrupt the current one.
     fn request_overview(&mut self) {
+        // 本机 toggled off: no local overview, hence no local
+        // notifications either. Delegate remote overviews are
+        // separate (remote_overview / remote/overview pushes).
+        if !self.local_enabled { return; }
         if !self.overview_gate.request() {
             return; // coalesced into one pending round (#7)
         }
@@ -1302,7 +1285,7 @@ impl Session {
                         "follow" | "unfollow" => {}
                         "overview" => {
                             // RemoteOverview is transparent:
-                            // value IS the companion Overview.
+                            // value IS the Overview.
                             let route = self.delegate_route(&host);
                             emit_host_state_host(&host, "connected",
                                 "委托连接（本地 Runner）", &route);
@@ -1338,12 +1321,14 @@ impl Session {
                 match tag.as_str() {
                     "appVersion" => {
                         self.app_version = value.as_str().unwrap_or("").to_string();
-                        emit_host_state("connected",
-                            &format!("本地进程 · Runner {}", self.app_version));
+                        if self.local_enabled {
+                            emit_host_state("connected",
+                                &format!("本地进程 · Runner {}", self.app_version));
+                        }
                     }
                     "startChat" | "startShell" | "fork" | "restart" | "resume" => {
                         // SpawnedSession {id,...} (start_chat flattens
-                        // it); normalize to companion {session}.
+                        // it); normalize to {session}.
                         let session = value["id"].as_str()
                             .or_else(|| value["session"].as_str())
                             .unwrap_or("");
@@ -1441,7 +1426,7 @@ impl Session {
                                 "session":session,
                                 "message":message}));
                         }
-                        "remote/overview" if self.delegate => {
+                        "remote/overview" => {
                             if let Some(computer) =
                                 payload["computer"].as_str() {
                                 if self.followed.contains(computer) {
@@ -1452,12 +1437,12 @@ impl Session {
                                 }
                             }
                         }
-                        "remote/status" if self.delegate => {
+                        "remote/status" => {
                             self.delegate_status =
                                 Some(payload.clone());
                             self.request_delegate_computers();
                         }
-                        "remote/connection" if self.delegate => {
+                        "remote/connection" => {
                             if let Some(computer) =
                                 payload["computer"].as_str() {
                                 if self.followed.contains(computer) {
@@ -1483,7 +1468,7 @@ impl Session {
                                 }
                             }
                         }
-                        "remote/session-status" if self.delegate => {
+                        "remote/session-status" => {
                             if let Some(computer) =
                                 payload["computer"].as_str() {
                                 if self.followed.contains(computer) {
@@ -1783,7 +1768,7 @@ impl Session {
                 // remote_forget is trust management: not in the
                 // allowlist, by design.
                 emit_error_host(host, "unpair",
-                    "委托模式下请在官方 Runner 中管理配对");
+                    "请在官方 Runner 中管理配对");
             }
             // Take over size: re-attach carries take_control=true
             // in the RemoteTerminal config (remote_take_control
@@ -1803,17 +1788,16 @@ impl Session {
                     "远程节点协议不支持恢复归档会话");
             }
             "deleteArchivedSession" => {
-                // remote_request companion actions have no
+                // remote_request actions have no
                 // delete-session; never fake it via archive.
                 emit_error_host(host, "deleteArchived",
                     "远程节点协议不支持删除已归档会话");
             }
             _ => {
                 // createChat/createShell/deleteChat/resume/
-                // fork/restart/stop/markViewed: companion
-                // ClientMessage via remote_request, same shape
-                // and result tag as the companion path.
-                match crate::companion_message(cmd) {
+                // fork/restart/stop/markViewed: ClientMessage
+                // via remote_request.
+                match crate::remote_message(cmd) {
                     Some((msg, tag)) => {
                         let _ = self.request_host(
                             "remote_request",
@@ -1838,12 +1822,14 @@ impl Session {
         }
         let host = cmd["host"].as_str().unwrap_or(LOCAL_HOST);
         if host != LOCAL_HOST {
-            if self.delegate {
-                self.handle_delegate_cmd(cmd);
-            } else {
-                emit_error_host(host, "command",
-                    "委托模式未开启，远程节点不可用");
-            }
+            self.handle_delegate_cmd(cmd);
+            return;
+        }
+        if !self.local_enabled
+            && !matches!(cmd["cmd"].as_str().unwrap_or(""),
+                         "closeSession" | "setLocalPalette") {
+            emit_error_host(LOCAL_HOST, "command",
+                "本机节点已关闭（设置 → 账户）");
             return;
         }
         match cmd["cmd"].as_str().unwrap_or("") {
@@ -1934,7 +1920,7 @@ impl Session {
                 }), "restart");
             }
             "stopSession" => {
-                // Same op the companion host runs for Stop.
+                // Daemon stop op for the local session.
                 let _ = self.request("session_stop",
                     json!({"session_id": session}), "stop");
             }
@@ -1981,7 +1967,6 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                  cmd_tx: &std::sync::mpsc::Sender<LocalCmd>,
                  generation: u64,
                  enabled: &mut bool,
-                 delegate: &mut bool,
                  pending_attaches: &mut Vec<Value>,
                  pending_palette: &mut Option<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
@@ -2050,14 +2035,16 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     let pid = welcome["pid"].as_u64().unwrap_or(0);
     crate::emit(json!({"event":"welcome","host":LOCAL_HOST,"route":"local",
                        "endpoint":endpoint(),"pid":pid}));
-    emit_host_state("connected", "本地进程");
-
-    let mut session = Session::new(writer, *delegate);
-    let _ = session.request("app_version", json!({}), "appVersion");
-    session.request_overview();
-    if *delegate {
-        session.request_delegate_nodes();
+    if *enabled {
+        emit_host_state("connected", "本地进程");
+    } else {
+        emit_host_state("disconnected", "本机节点已关闭");
     }
+
+    let mut session = Session::new(writer, *enabled);
+    let _ = session.request("app_version", json!({}), "appVersion");
+    session.request_overview(); // gated on local_enabled
+    session.request_delegate_nodes();
     // Replay attaches queued while disconnected (restored tabs
     // open before the pipe connects; dropping them left panes
     // blank forever because Qt had marked them attached), then
@@ -2073,10 +2060,8 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     }
     let mut coalescer = crate::InputCoalescer::new();
     for cmd in queued {
-        if handle_local_cmd(&mut session, cmd, enabled, delegate,
-                            &mut coalescer) {
-            return Ok(());
-        }
+        handle_local_cmd(&mut session, cmd, enabled,
+                         &mut coalescer);
     }
     if let Some((s, d)) = coalescer.flush() {
         session.send_input(&s, &d);
@@ -2113,10 +2098,8 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                 }
                 LocalCmd::Frame(_, _) => {} // stale generation
                 cmd => {
-                    if handle_local_cmd(&mut session, cmd, enabled, delegate,
-                                        &mut coalescer) {
-                        return Ok(());
-                    }
+                    handle_local_cmd(&mut session, cmd, enabled,
+                                     &mut coalescer);
                 }
             }
             next = cmd_rx.try_recv().ok();
@@ -2131,84 +2114,65 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     }
 }
 
-/// One UI command on the connected session. Returns true when
-/// the connection should close (local node disabled). Input
-/// coalesces with adjacent queued inputs; every other command
-/// flushes pending input first (ordering preserved).
+/// One UI command on the connected session. Input coalesces
+/// with adjacent queued inputs; every other command flushes
+/// pending input first (ordering preserved). Toggling the
+/// 本机 node never closes the pipe: delegate remote access
+/// rides it regardless.
 fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
-                    enabled: &mut bool, delegate: &mut bool,
-                    coalescer: &mut crate::InputCoalescer) -> bool {
+                    enabled: &mut bool,
+                    coalescer: &mut crate::InputCoalescer) {
     match cmd {
         LocalCmd::Input(host, sess, data) => {
+            // 本机 off: drop local input instead of erroring
+            // per keystroke; remote input is unaffected.
+            if host == LOCAL_HOST && !session.local_enabled {
+                return;
+            }
             let key = attach_key(&host, &sess);
             if let Some((fs, fd)) = coalescer.push(key, data) {
                 session.send_input(&fs, &fd);
             }
-            false
         }
         LocalCmd::Cmd(cmd) => {
             if let Some((s, d)) = coalescer.flush() {
                 session.send_input(&s, &d);
             }
             session.handle_cmd(&cmd);
-            false
         }
         LocalCmd::SetEnabled(on) => {
             if let Some((s, d)) = coalescer.flush() {
                 session.send_input(&s, &d);
             }
             *enabled = on;
-            if !on {
-                emit_host_state("disconnected", "本地连接已关闭");
-                // Delegate still needs the pipe.
-                return !*delegate;
-            }
-            false
-        }
-        LocalCmd::SetDelegate(on) => {
-            if let Some((s, d)) = coalescer.flush() {
-                session.send_input(&s, &d);
-            }
-            // Drop replies from the previous mode before changing routes.
-            session.reset_delegate_directory();
-            *delegate = on;
+            session.local_enabled = on;
             if on {
-                session.delegate = true;
-                session.request_delegate_nodes();
-                false
+                emit_host_state("connected", "本地进程");
+                session.request_overview();
             } else {
-                // Unfollow + detach delegate panes while the
-                // allowlist guard still permits remote_follow.
-                let followed: Vec<String> =
-                    session.followed.drain().collect();
-                for host in followed {
-                    let _ = session.request_host(
-                        "remote_follow",
-                        json!({"computer": host, "follow": false}),
-                        "delegate:unfollow", &host);
+                // Detach local panes so output stops; the
+                // overview gate stops local notifications.
+                let local: Vec<String> = session.attaches.values()
+                    .filter(|a| a.host == LOCAL_HOST)
+                    .map(|a| a.session.clone()).collect();
+                for sess in local {
+                    session.detach(LOCAL_HOST, &sess);
                 }
-                let remote: Vec<(String, String)> = session
-                    .attaches.values()
-                    .filter(|a| a.host != LOCAL_HOST)
-                    .map(|a| (a.host.clone(), a.session.clone()))
-                    .collect();
-                for (host, sess) in remote {
-                    session.detach(&host, &sess);
-                }
-                session.delegate = false;
-                !*enabled
+                emit_host_state("disconnected", "本机节点已关闭");
             }
         }
-        LocalCmd::Frame(_, _) => false, // handled by caller
+        LocalCmd::Frame(_, _) => {} // handled by caller
     }
 }
 
-/// Local thread: connect-only with retry. Generation change
-/// (official update takeover / daemon restart) surfaces as a
-/// disconnect; we reconnect and Qt re-attaches open panes.
+/// Local thread: connect-only with retry. The pipe always
+/// runs (delegate remote access needs it even when the 本机
+/// node is toggled off). Generation change (official update
+/// takeover / daemon restart) surfaces as a disconnect; we
+/// reconnect and Qt re-attaches open panes.
 pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                     cmd_tx: std::sync::mpsc::Sender<LocalCmd>,
-                    mut enabled: bool, mut delegate: bool) {
+                    mut enabled: bool) {
     let mut announced_down = false;
     let mut generation: u64 = 0;
     // openSession commands received while disconnected, replayed
@@ -2218,50 +2182,18 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
     // usually beats the pipe); replayed on connect.
     let mut pending_palette: Option<Value> = None;
     loop {
-        // The pipe serves the local node and/or delegate mode.
-        if !enabled && !delegate {
-            match cmd_rx.recv() {
-                Ok(LocalCmd::SetEnabled(on)) => {
-                    enabled = on;
-                    announced_down = false;
-                }
-                Ok(LocalCmd::SetDelegate(on)) => {
-                    delegate = on;
-                    announced_down = false;
-                }
-                Ok(LocalCmd::Cmd(cmd))
-                    if cmd["cmd"].as_str() == Some("setLocalPalette") => {
-                    pending_palette = Some(cmd);
-                }
-                Ok(LocalCmd::Cmd(cmd)) => {
-                    emit_error_host(
-                        cmd["host"].as_str().unwrap_or(""), "",
-                        "本地连接已关闭（设置 → 连接）");
-                }
-                Ok(LocalCmd::Input(host, _, _)) => {
-                    emit_error_host(&host, "",
-                        "本地连接已关闭（设置 → 连接）");
-                }
-                Ok(LocalCmd::Frame(_, _)) => {} // stale reader
-                Err(_) => return,
-            }
-            continue;
-        }
         match connect_stream() {
             Ok(stream) => {
                 announced_down = false;
                 generation += 1;
                 match run_connected(stream, &cmd_rx, &cmd_tx,
                                     generation, &mut enabled,
-                                    &mut delegate,
                                     &mut pending_attaches,
                                     &mut pending_palette) {
                     Ok(()) => {}
                     Err(_) => {
-                        if enabled || delegate {
-                            emit_host_state("disconnected",
-                                "本地 Runner 已断开，正在重连…");
-                        }
+                        emit_host_state("disconnected",
+                            "本地 Runner 已断开，正在重连…");
                     }
                 }
             }
@@ -2280,11 +2212,6 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                 deadline.saturating_duration_since(Instant::now())) {
                 Ok(LocalCmd::SetEnabled(on)) => {
                     enabled = on;
-                    announced_down = false;
-                    break;
-                }
-                Ok(LocalCmd::SetDelegate(on)) => {
-                    delegate = on;
                     announced_down = false;
                     break;
                 }
@@ -2337,7 +2264,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn controller_normalizes_to_companion_shape() {
+    fn controller_normalizes_to_qt_shape() {
         assert_eq!(normalize_controller(&json!({"kind":"desktop"})),
                    json!({"kind":"you"}));
         assert_eq!(normalize_controller(
@@ -2356,7 +2283,7 @@ mod tests {
     #[test]
     fn local_snapshot_auto_take_back_only_when_not_desktop() {
         // Browser/none local snapshot: reclaim on attach
-        // (companion/delegate parity), else input is rejected
+        // (delegate parity), else input is rejected
         // "terminal is controlled elsewhere" during load.
         assert!(local_snapshot_needs_take_back(
             LOCAL_HOST, &json!({"kind":"browser","name":"iPhone"})));
@@ -2480,8 +2407,7 @@ mod tests {
                    "remote_retry", "remote_trust"] {
             assert!(!delegate_request_allowed(op), "{op}");
         }
-        // Local-node ops are not remote_* and pass the guard
-        // (delegate flag separately gates remote_* in request).
+        // Local-node ops are not remote_* and pass the guard.
         assert!(delegate_request_allowed("session_list_recent_direct"));
         assert!(delegate_request_allowed("terminal_palette"));
     }
@@ -2501,10 +2427,12 @@ mod tests {
              "self":false,"paired":true,"activeRoute":"lan"},
             {"id":"eeee ffff","name":"old","online":false,
              "self":false,"paired":false}]);
-        let ev = delegate_nodes_event(&status, &computers,
-                                      true, true);
+        let ev = delegate_nodes_event(&status, &computers, true);
         assert_eq!(ev["event"], "nodes");
-        assert_eq!(ev["delegateEnabled"], true);
+        assert_eq!(ev["localEnabled"], true);
+        assert!(ev.get("delegateEnabled").is_none());
+        assert!(ev.get("directEnabled").is_none());
+        assert!(ev.get("endpoints").is_none());
         assert_eq!(ev["selfId"], "aaaa bbbb");
         assert_eq!(ev["username"], "boss");
         assert_eq!(ev["paired"],
@@ -2513,7 +2441,7 @@ mod tests {
         assert_eq!(ev["hosts"][0]["self"], true);
         // Malformed inputs degrade, never panic.
         let bare = delegate_nodes_event(&Value::Null,
-                                        &Value::Null, true, false);
+                                        &Value::Null, false);
         assert_eq!(bare["hosts"].as_array().unwrap().len(), 0);
         assert_eq!(bare["selfId"], "");
     }
@@ -2642,28 +2570,29 @@ mod tests {
         assert!(retry["request"].get("remote_follow").is_some());
     }
 
+    /// 本机 off: local commands/overview are gated, delegate
+    /// remote commands still reach the wire.
     #[cfg(unix)]
     #[test]
-    fn delegate_mode_switch_drops_old_directory_replies() {
+    fn local_disabled_gates_local_not_delegate() {
         use std::os::unix::net::UnixStream;
         let (mut peer, mine) = UnixStream::pair().unwrap();
-        let mut session = Session::new(Arc::new(Mutex::new(mine)), true);
-        session.delegate_nodes_wait = 0b11;
-        session.delegate_status = Some(json!({"old":true}));
-        session.delegate_computers = Some(json!([]));
-        session.pending.insert(7, ("delegate:computers".into(),
-                                   String::new(), Instant::now()));
-        session.reset_delegate_directory();
-        assert!(session.pending.is_empty());
-        assert_eq!(session.delegate_nodes_wait, 0);
-        assert!(session.delegate_status.is_none());
-        assert!(session.delegate_computers.is_none());
-        session.handle_frame(Frame::json(RESPONSE, &json!({
-            "id": 7,
-            "response": {"remote_computers": {"Ok": [{"id":"stale"}]}}
-        }))).unwrap();
-        assert!(session.delegate_computers.is_none());
-        drop(peer);
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut session = Session::new(
+            Arc::new(Mutex::new(mine)), false);
+        session.request_overview();
+        session.handle_cmd(&json!({"cmd":"createChat",
+            "host":"local","cols":80,"rows":24}));
+        assert!(Frame::read(&mut peer).is_err(),
+                "local off must not send local requests");
+        session.handle_cmd(&json!({"cmd":"connect",
+            "host":"cccc dddd","name":"srv"}));
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let frame = Frame::read(&mut peer).unwrap();
+        assert!(frame.decode_json().unwrap()["request"]
+            .get("remote_follow").is_some());
     }
 
     #[test]
@@ -2870,14 +2799,24 @@ mod tests {
                         let id = call["id"].as_u64().unwrap();
                         let (name, _) = call["request"].as_object()
                             .unwrap().iter().next().unwrap();
-                        assert!(!name.starts_with("remote_"),
-                                "must never call remote_* ops");
+                        assert!(delegate_request_allowed(name),
+                                "remote_* outside allowlist: {name}");
                         if name == "terminal_take_back" {
                             take_back = Some(
                                 call["request"][name].clone());
                         }
                         let value = match name.as_str() {
                             "app_version" => json!("0.22.0"),
+                            "remote_status" => json!({
+                                "state":{"kind":"connected"},
+                                "account":{"username":"boss"},
+                                "fingerprint":"self-fp",
+                                "host_id":"7","last_error":null}),
+                            "remote_computers" => json!([{
+                                "id":"self-fp","name":"desk",
+                                "online":true,"self":true,
+                                "paired":true,
+                                "activeRoute":"relay"}]),
                             "project_list" => json!([{
                                 "id":"p1","name":"proj","cwd":"/tmp"}]),
                             "session_list_recent_direct" => json!([{

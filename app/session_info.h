@@ -95,7 +95,7 @@ struct ChatInfo {
     QString missionId, missionTitle, handle;
     bool lead = false;
     // Archived direct session (local daemon listing only;
-    // companion protocol has no archived list/unarchive).
+    // remote protocol has no archived list/unarchive).
     bool archived = false;
     bool forkable = true; // host-reported when known (local)
     bool unread = false;

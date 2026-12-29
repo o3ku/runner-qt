@@ -183,7 +183,7 @@ Working (pending device verification on Windows):
   size, so the settled grid and host viewport are exact);
   attach/snapshot/font/show flush immediately. Single
   instance: a second launch wakes the existing window over a
-  QLocalServer pipe and exits (enrollment gate respected; the
+  QLocalServer pipe and exits (the
   update-restart launch waits to take over instead of waking
   the old process; Windows primary ownership is a named mutex
   because named pipes allow multiple servers). Measured (CI):
@@ -225,7 +225,7 @@ Working (pending device verification on Windows):
   UTF-8 cached per pane), adjacent queued inputs for one
   session coalesce into one wire frame in the core (no timer,
   ordering vs resize/attach preserved, 256 KiB cap). Remote:
-  companion wire JSON built directly (base64 once, one
+  remote wire JSON built directly (base64 once, one
   allocation), relay socket now TCP_NODELAY (Nagle added up to
   ~40 ms to key frames), channel poll adaptive 1 ms active /
   10 ms idle (was flat 15 ms). Local: daemon frames and UI
@@ -351,7 +351,7 @@ Working (pending device verification on Windows):
   enable toggles (disabled agents leave every picker). The picker
   new-session menu and command palette list enabled agents,
   filtered to detected ones for the local/self node; remote nodes
-  keep all enabled (companion protocol has no installed-runtime
+  keep all enabled (remote protocol has no installed-runtime
   list). Custom agents/terminals unchanged.
 - File paths + perf (v0.14.0): Ctrl+click a path in terminal
   output (Windows drive/UNC/Unix/~/relative, `:line:col` suffix
@@ -382,7 +382,7 @@ Working (pending device verification on Windows):
   in the + picker (mission header with phase, ask rows opening
   the asker's session), command palette, tab tooltips and the
   existing needsYou status/notification chain (an ask forces its
-  asker to needsYou; zero extra hub requests — companion overview
+  asker to needsYou; zero extra requests — remote overview
   already carries missions; local node synthesizes them via
   mission_list + mission_status on the pipe, capped at 50).
   Terminal colours follow Overview.terminalPalette per host/pane
@@ -391,45 +391,35 @@ Working (pending device verification on Windows):
   never repaint); hosts without one (older hosts, local daemon —
   it has no palette getter) keep Rosé Pine Dawn. Picker/tab
   context menus gain Fork / Restart / Stop (confirm when
-  destructive) via companion fork/restart/stop or local
+  destructive) via remote fork/restart/stop or local
   session_fork/session_restart/session_stop; restart retargets
   the open tab. Archived-session restore is local-only
   (session_list_archived + session_unarchive, picker 已归档
-  section): the companion protocol has no archived listing or
+  section): the remote protocol has no archived listing or
   unarchive action, so remote nodes don't offer it. Shells never
   offer fork/restart; mission members don't offer archive
   (that is crew editing).
-- Local runnerd connect-only (v0.12.0): the 本机 node connects to
-  the already-running official Runner daemon over its named pipe
-  as client "runner-qt" (never "app", never SHUTDOWN/takeover,
-  never remote_* ops, never spawns it). Local sessions list /
-  attach (GhosttyBinary snapshot restore) / input / resize /
-  create chat+shell / archive / rename / resume / status +
-  notifications, synthesized into the same overview shapes as
-  companion hosts. Official Runner not running -> 本机 shows
+- Delegate-only (companion mode removed 2026-12-29): RunnerQt
+  holds no account credential, enrollment, presence or pairing
+  keys of its own, so it never appears as a second device.
+  The 本机 node and all remote nodes ride the already-running
+  official Runner daemon over its named pipe as client
+  "runner-qt" (never "app", never SHUTDOWN/takeover, never
+  spawns it). Remote access uses only the allowlisted
+  use-level ops (`remote_status`, `remote_computers`,
+  `remote_overview`, `remote_follow`, `remote_request`,
+  `remote_pair`); account/trust/route management stays in the
+  official Runner. Local sessions list / attach
+  (GhosttyBinary snapshot restore) / input / resize / create
+  chat+shell / archive / rename / resume / status +
+  notifications. Official Runner not running -> 本机 shows
   未运行 and auto-connects when it appears; daemon restart /
-  update takeover reconnects and re-attaches open tabs. Toggle
-  in Settings -> 连接 (default on). Remote nodes unchanged
-  (companion path below).
-- Hub enrollment as a "computer" client (browser approval + user code),
-  presence connection, node directory
-- Per-node companion channel: CPace PIN pairing, Noise IK reconnect,
-  records framing/credit, 15s ping with half-open detection,
-  reconnect backoff (cap 60s), paused-host handling
-- Direct connection (LAN / Tailscale) bypassing the hub relay,
-  desktop route order LAN -> Tailscale -> Relay: endpoints learned
-  from the Welcome `lan`/`tailscale` fields (or entered manually in
-  Settings -> 连接）, direct dials race with a 500ms head start
-  before the relay joins (relay starts at once when it won last
-  time), LAN 2s / Tailscale 3s attempt timeouts, direct failures
-  fall back to relay and never unpair. Same Noise IK + companion
-  v1, no re-pairing; PIN pairing stays on the relay. Node rows show
-  直连/中继 with a route tooltip. Prerequisite: enable Local
-  network / Tailscale in the host Runner Settings -> Remote access
-  (default off) and allow the Windows firewall prompt; the host
-  does not listen on loopback, so a same-machine node dials its
-  LAN/Tailscale IP. Toggle in Settings -> 连接 (default on,
-  instant save, live channels re-race)
+  update takeover reconnects and re-attaches open tabs.
+  本机 toggle in Settings -> 账户 (default on; off stops the
+  local overview/notifications, delegate remote keeps working
+  over the same pipe). The delegate self computer is the same
+  node as 本机: while 本机 is on it is never followed as a
+  remote, so sessions/notifications keep one identity.
 - Titlebar tabs + session picker: tabs (status dot, chat name,
   node name, close ×) scroll horizontally in the titlebar with
   the + button fixed left of Settings; + opens a picker popover
@@ -438,7 +428,7 @@ Working (pending device verification on Windows):
   status-sorted with iOS status colors, already-open marked,
   node-row + creates pi/Codex/Claude Code/custom agent preset or
   PowerShell/cmd/custom terminal). No Files/Changes panel
-  (companion protocol has no file-list/diff request; upstream
+  (remote protocol has no file-list/diff request; upstream
   desktop shows "files aren't available here" for remote nodes
   too, yicheng47/runner#1778)
 - Center terminal: **libghostty-vt 1.0.2** (static, Zig-built in CI
@@ -556,31 +546,33 @@ Stubbed / missing:
 - This machine itself （本机） shows no chats: the client never
   serves as a host, same as the iOS client
 
-Hub communication follows the desktop/iOS scope: enrollment,
-presence, node list on demand, one channel per connected node,
-15s ping. No extra polling. Direct routes add no hub requests;
-the relay race leg is the same channel open the desktop client
-makes, and it is cancelled when a direct route wins first.
+Hub communication is the official Runner's: RunnerQt makes
+no hub requests of its own. Delegate directory/overview/
+follow/request/pair calls go through the local runnerd pipe
+within the desktop client's scope; no extra polling.
 
 ## State file
 
-Identity, enrollment credential and pairings live in
+Only the 本机 on/off preference lives in
 `%APPDATA%\RunnerQt\state.json` (Windows) /
 `~/.config/RunnerQt/state.json` (Linux), mode 0600 on Unix.
-Override with `RUNNER_QT_STATE`. Delete it to start over
-(re-enroll + re-pair).
+Override with `RUNNER_QT_STATE`. A legacy companion state
+file is migrated on load: identity/credential/pairings are
+stripped from disk (the old RunnerQt device itself must be
+removed in the official Runner/account; qt cannot unregister
+it under the delegate allowlist).
 
 ## Pairing flow
 
-1. Toolbar 注册本机 → browser opens the approval page, confirm the
-   user code; the app activates presence and lists your nodes.
+1. Sign in and manage nodes in the official Runner; keep it
+   running. RunnerQt lists its delegate directory.
 2. In the + picker, click an unpaired online node → enter the
-   6-digit PIN from that host's Runner Settings → Remote access.
-   Pairing is saved after the first welcome; later connects are
-   automatic.
+   6-digit PIN from that host's Runner Settings → Remote access
+   (delegate `remote_pair`). Unpairing is official-Runner only.
 3. Click a chat in the picker to attach; node-row + creates one
-   on that node; right-click a chat (picker or tab) to
-   rename/archive/resume.
+   on that node (choose agent/terminal, then confirm the
+   auto-filled working directory); right-click a chat (picker
+   or tab) to rename/archive/resume.
 
 ## Build (Windows)
 
@@ -602,7 +594,7 @@ CI artifact: `runner-qt-windows.zip` (single static exe).
 Light theme after upstream Runner Light. Shortcuts:
 `Ctrl+Shift+P` command palette, `Ctrl+Shift+H` host switcher,
 `Alt+1`..`Alt+9` / `Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
-settings (UI/terminal font, notifications, direct routes,
+settings (UI/terminal font, notifications, account/nodes,
 custom agent presets/terminals, persisted); `Ctrl+Tab` /
 `Ctrl+Shift+Tab` cycle session tabs, `Alt+F` closes the tab,
 `Ctrl+Shift+Z` restores the most recently closed tab (repeat to walk
@@ -681,8 +673,8 @@ tarball).
   PowerShell / cmd + custom terminals) flying out to the left.
 - Empty state: centered "+ 打开会话" with shortcut hints.
   Split, command palette, host switcher and notifications are
-  shortcut-only (no visible UI). No statusbar; enrollment
-  dialog gates startup when unenrolled.
+  shortcut-only (no visible UI). No statusbar, no enrollment
+  gate: the window opens directly (delegate-only).
 - Custom agents/terminals are defined in Settings （无边框，
   Runner-style nav): agents carry name/runtime/command/args/working
   dir/model (command/args go through a host role, since StartChat

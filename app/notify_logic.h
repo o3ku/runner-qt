@@ -3,7 +3,7 @@
 // Pure session-state transition detection for Windows notifications,
 // kept free of Qt so it can be unit-tested (tests/notify_logic_test.cpp)
 // The UI feeds it every state it already receives
-// via overview/status events; no extra hub requests are made.
+// via overview/status events; no extra requests are made.
 //
 // Rules:
 // - First sight of a session only sets the baseline (no replay of
@@ -87,7 +87,7 @@ public:
         // A busy report from the host identity that delivered
         // the last notification ends that episode, so the next
         // completion is a new one. A busy report under another
-        // identity (the same machine via hub-self "HP" vs
+        // identity (the same machine via self-node "HP" vs
         // "local", lagging behind) must not end it: that is
         // exactly the flap that re-fired the same completion
         // minutes later (boss 2026-12-29).
@@ -128,7 +128,7 @@ public:
         // Cooldown is keyed by session+kind only, not host:
         // session ids are globally unique, and the same
         // session reported under two identities (local vs
-        // hub-self node name) must share one cooldown even
+        // self-node name) must share one cooldown even
         // when canonicalisation has not recognised the
         // duplicate yet (nodes event still in flight).
         std::string key = session + '\x1f' +

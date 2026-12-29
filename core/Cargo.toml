@@ -11,12 +11,6 @@ crate-type = ["staticlib", "rlib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-sha2 = "0.10"
-rand = "0.8"
-curve25519-dalek = { version = "4", features = ["rand_core"] }
-snow = "0.9"
-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-ureq = { version = "2", features = ["tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console"] }

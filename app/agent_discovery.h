@@ -7,7 +7,7 @@
 // ~/.bun/bin, ~/.cargo/bin, Scoop/Chocolatey shims, ~/.<agent>/bin).
 //
 // Scope honesty: discovery describes the local machine. It is exact
-// for the local node / self host; for a remote node the companion
+// for the local node / self host; for a remote node the delegate
 // protocol carries no installed-runtime list, so the picker keeps
 // every enabled agent for remote nodes (the host rejects what it
 // does not have) and only filters by the user's disabled set.

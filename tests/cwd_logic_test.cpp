@@ -15,5 +15,9 @@ int main() {
     assert(choose("file:///tmp/x", "/overview") == "/tmp/x");
     assert(choose("", "/overview") == "/overview");
     assert(choose("", "").empty());
+    assert(defaultForNew("/preset", "/focused", {"/a"}) == "/preset");
+    assert(defaultForNew("", "/focused", {"/a"}) == "/focused");
+    assert(defaultForNew("", "", {"", "/a", "/b"}) == "/a");
+    assert(defaultForNew("", "", {}).empty());
     std::cout << "cwd_logic ok\n";
 }

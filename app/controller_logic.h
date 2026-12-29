@@ -18,7 +18,7 @@ inline bool showBanner(const std::string &kind) {
 
 // Nobody holds the size: a visible pane takes it over
 // automatically (all paths: local terminal_take_back,
-// companion takeControl, delegate re-attach take_control --
+// delegate re-attach take_control --
 // the core routes the one takeControl command). Cooldown
 // stops a resized{none} echo loop if the take is refused;
 // a later none event after the cooldown retries.

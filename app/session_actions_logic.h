@@ -4,7 +4,7 @@
 // rename / archive / restore-archived) and host terminal-palette
 // parsing, kept free of Qt so it can be unit-tested
 // (tests/session_actions_logic_test.cpp). The widget side lives in
-// app/main.cpp; the wire side in core/src/lib.rs (companion) and
+// app/main.cpp; the wire side in core/src/lib.rs (remote) and
 // core/src/local.rs (local runnerd).
 //
 // Protocol facts behind the rules:
@@ -30,7 +30,7 @@ struct SessionFacts {
     bool hasTab = false;  // direct tab session (archive/rename target)
     bool localHost = false;
     // Host-reported forkability when known (local entry `forkable`);
-    // companion sessions don't carry it, so default to offering
+    // remote sessions don't carry it, so default to offering
     // fork and let the host error surface if it cannot.
     bool forkable = true;
 };
@@ -61,12 +61,12 @@ inline bool isLive(const SessionFacts &f) {
 inline Actions availableActions(const SessionFacts &f) {
     Actions a;
     if (f.archived) {
-        // Only the local daemon can list + unarchive; companion
+        // Only the local daemon can list + unarchive; remote
         // hosts never surface archived sessions at all.
         a.restoreArchived = f.localHost;
         a.autoResumeAfterRestore = f.localHost;
         // Daemon session_delete only deletes archived direct
-        // rows; companion/delegate remote has no delete action.
+        // rows; delegate remote has no delete action.
         a.deleteArchived = f.localHost;
         return a;
     }

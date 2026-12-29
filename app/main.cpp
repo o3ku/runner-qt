@@ -15,15 +15,7 @@ static std::atomic<qint64> g_droppedGuiEvents{0};
 extern "C" void WINAPI SwitchToThisWindow(HWND hwnd, BOOL altTab);
 #endif
 
-void MainWindow::wakeExisting() {
-    if (enrollDialog_) {
-        focusWindow();
-    } else if (enrolledKnown_ && enrolled_) {
-        focusWindow();
-    }
-    // else: first instance still starting; it will show the
-    // right surface on its own.
-}
+void MainWindow::wakeExisting() { focusWindow(); }
 
 void MainWindow::handleLaunchPayload(const QString &payload) {
     handleLaunchPayloadImpl(payload);
@@ -170,7 +162,7 @@ MainWindow::MainWindow() {
     // (ensureNet): the updater is its only consumer, and its
     // first check is already delayed 8s, so the network/TLS
     // stack stays off the startup path.
-    // Auto-update check: delayed so startup/enrollment settles
+    // Auto-update check: delayed so startup settles
     // first; throttled to once a day inside maybeAutoCheckUpdate.
     QTimer::singleShot(8000, this, [this] { maybeAutoCheckUpdate(); });
     // Memory watchdog (60G incident): sample RSS + GUI event
@@ -272,71 +264,27 @@ void MainWindow::showError(const QString &text) {
 void MainWindow::onEvent(const QJsonObject &ev) {
     QString type = ev["event"].toString();
     QString host = ev["host"].toString();
-    if (type == "enrollment") {
-        QString state = ev["state"].toString();
-        if (state == "none") {
-            enrolledKnown_ = true; enrolled_ = false;
-            if (!isVisible()) showEnrollmentDialog();
-        } else if (state == "expired") {
-            // Hub rejected the companion credential (401).
-            // Local/direct sessions keep working; prompt once
-            // to re-register (pairings are kept) or delegate.
-            enrolledKnown_ = true; enrolled_ = false;
-            authExpired_ = true;
-            if (!enrollDialog_) showEnrollmentDialog();
-            if (enrollStatus_)
-                enrollStatus_->setText(ev["message"].toString());
-            if (enrollButton_) {
-                enrollButton_->setText("重新注册");
-                enrollButton_->setEnabled(true);
-            }
-        } else if (state == "waiting") {
-            updateEnrollmentDialog(ev);
-        } else if (state == "done") {
-            enrolledKnown_ = true; enrolled_ = true;
-            authExpired_ = false;
-            accountUser_ = ev["username"].toString();
-            closeEnrollmentDialog();
-            if (!isVisible()) show();
-            showToast("注册完成：" + accountUser_);
-        } else if (state == "failed") {
-            if (enrollDialog_) {
-                enrollWaiting_ = false;
-                enrollUrl_.clear();
-                enrollStatus_->setText("注册失败：" + ev["message"].toString());
-                enrollButton_->setText("重新注册");
-                enrollButton_->setEnabled(true);
-            } else {
-                framelessMessage(this, "注册失败", ev["message"].toString(), {"确定"});
-            }
-        }
-    } else if (type == "nodes") {
-        enrolledKnown_ = true; enrolled_ = true;
-        if (!ev["delegateEnabled"].toBool(false))
-            authExpired_ = false;
-        directEnabled_ = ev["directEnabled"].toBool(true);
+    if (type == "settings") {
         localEnabled_ = ev["localEnabled"].toBool(true);
-        delegateEnabled_ = ev["delegateEnabled"].toBool(false);
-        endpoints_ = ev["endpoints"].toObject();
-        if (!ev["username"].toString().isEmpty())
-            accountUser_ = ev["username"].toString();
-        if (!isVisible() && !enrollDialog_) show();
-        onNodes(ev);
-    } else if (type == "endpoints") {
-        directEnabled_ = ev["directEnabled"].toBool(true);
-        localEnabled_ = ev["localEnabled"].toBool(true);
-        delegateEnabled_ = ev["delegateEnabled"].toBool(false);
-        endpoints_ = ev["endpoints"].toObject();
         refreshDirectTable();
         refreshSessionUi();
-    } else if (type == "delegate") {
-        delegateEnabled_ = ev["enabled"].toBool(false);
-        showToast(delegateEnabled_
-            ? "已开启委托本机 Runner（原型），请重启 RunnerQt 生效"
-            : "已关闭委托模式，请重启 RunnerQt 生效");
-    } else if (type == "presence") {
-        if (ev["connected"].toBool())
-            sendCommand({{"cmd", "refreshNodes"}});
+    } else if (type == "nodes") {
+        localEnabled_ = ev["localEnabled"].toBool(true);
+        if (!ev["username"].toString().isEmpty())
+            accountUser_ = ev["username"].toString();
+        remoteState_ = ev["remoteState"].toString();
+        remoteError_ = ev["remoteError"].toString();
+        // Delegate 401/auth errors belong to the official
+        // Runner sign-in (qt has no credential of its own):
+        // say so once per distinct error, local unaffected.
+        if (!remoteError_.isEmpty() &&
+            remoteError_ != remoteErrorShown_ && isVisible()) {
+            remoteErrorShown_ = remoteError_;
+            showError("远程节点不可用：" + remoteError_ +
+                      "（请在官方 Runner 中检查登录；本机不受影响）");
+        }
+        if (remoteError_.isEmpty()) remoteErrorShown_.clear();
+        onNodes(ev);
     } else if (type == "hostState") {
         hostStates_[host] = ev["state"].toString();
         hostMessages_[host] = ev["message"].toString();
@@ -1014,7 +962,7 @@ void MainWindow::openNotifiedSession(const QString &host, const QString &session
     // looks dead (boss 2026-12-26).
     focusWindow();
     if (!host.isEmpty() && !session.isEmpty()) {
-        // A local session may be reported under the hub-self
+        // A local session may be reported under the self-node
         // id (machine name) as well as "local" （本机）; the
         // toast must land on the local identity so it focuses
         // the existing 本机 tab instead of opening a second
@@ -1180,8 +1128,7 @@ void MainWindow::bringToFront(QWidget *w) {
 }
 
 void MainWindow::focusWindow() {
-    bringToFront(enrollDialog_ ? static_cast<QWidget *>(enrollDialog_)
-                               : static_cast<QWidget *>(this));
+    bringToFront(this);
 }
 
 void MainWindow::collectNotification(const ChatInfo &chat,
@@ -1191,7 +1138,7 @@ void MainWindow::collectNotification(const ChatInfo &chat,
     // notifies, including for the open session.
     // Visible = its pane is in the active tab (either split
     // half counts) of the active window.
-    // Same session under hub-self and "local": one identity.
+    // Same session under self-node and "local": one identity.
     // The duplicate report is dropped when the local path
     // already knows the session (its report notifies as
     // 本机）; otherwise it is canonicalised to "local" so the
@@ -1997,110 +1944,6 @@ void MainWindow::applyUpdate(const QString &newExe) {
 #endif
 }
 
-void MainWindow::showEnrollmentDialog() {
-    if (enrollDialog_) return;
-    enrollDialog_ = new frameless::Dialog(nullptr, "注册 RunnerQt");
-    enrollDialog_->setMinimumWidth(420);
-    auto *body = new QWidget(enrollDialog_);
-    auto *layout = new QVBoxLayout(body);
-    layout->setContentsMargins(20, 18, 20, 18);
-    layout->setSpacing(12);
-    auto *brandRow = new QHBoxLayout;
-    auto *brand = new QLabel(body);
-    brand->setPixmap(runnerIcon("brand-mark.svg").pixmap(28, 28));
-    brandRow->addWidget(brand);
-    auto *heading = new QLabel(
-        authExpired_ ? "登录凭据已失效" : "欢迎使用 RunnerQt", body);
-    QFont hf = heading->font(); hf.setPointSize(14); hf.setBold(true);
-    heading->setFont(hf);
-    brandRow->addWidget(heading);
-    brandRow->addStretch();
-    layout->addLayout(brandRow);
-    auto *intro = new QLabel(authExpired_
-        ? "Runner hub 拒绝了本机的登录凭据（可能已被移除或过期）。"
-          "重新注册后恢复节点目录与中继连接，已有配对保留；"
-          "本机与直连会话不受影响。也可关闭本窗口，"
-          "在设置→账户开启委托本机 Runner。"
-        : "本机尚未注册到你的 Runner 账户。注册后即可看到所有节点，"
-          "并通过 PIN 配对连接它们。", body);
-    intro->setWordWrap(true);
-    layout->addWidget(intro);
-    enrollStatus_ = new QLabel(
-        "点击「开始注册」，将自动打开浏览器批准页，"
-        "确认后本窗口会自动进入主界面。", body);
-    enrollStatus_->setWordWrap(true);
-    layout->addWidget(enrollStatus_);
-    auto *row = new QHBoxLayout;
-    enrollButton_ = new QPushButton(
-        authExpired_ ? "重新注册" : "开始注册", body);
-    enrollButton_->setDefault(true);
-    connect(enrollButton_, &QPushButton::clicked, this, [this] {
-        if (enrollWaiting_) {
-            // Approval pending: the same button reopens the
-            // approval page (browser closed / didn't come up).
-            if (!enrollUrl_.isEmpty() &&
-                !QDesktopServices::openUrl(QUrl(enrollUrl_)))
-                enrollStatus_->setText(
-                    "无法打开浏览器，请手动打开批准页：\n" + enrollUrl_);
-            return;
-        }
-        enrollButton_->setEnabled(false);
-        enrollButton_->setText("正在获取验证码…");
-        enrollStatus_->setText("正在向 Runner 申请验证码…");
-        sendCommand({{"cmd", "enroll"}});
-    });
-    auto *quit = new QPushButton(
-        authExpired_ ? "稍后处理" : "退出", body);
-    connect(quit, &QPushButton::clicked, this, [this] {
-        if (authExpired_ && enrollDialog_) enrollDialog_->close();
-        else QApplication::quit();
-    });
-    row->addWidget(enrollButton_);
-    row->addStretch();
-    row->addWidget(quit);
-    layout->addLayout(row);
-    enrollDialog_->contentLayout()->addWidget(body);
-    connect(enrollDialog_, &QDialog::finished, this, [this](int) {
-        if (!enrolled_ && !isVisible()) QApplication::quit();
-    });
-    enrollDialog_->show();
-}
-
-void MainWindow::updateEnrollmentDialog(const QJsonObject &ev) {
-    if (!enrollDialog_) showEnrollmentDialog();
-    enrollUrl_ = ev["url"].toString();
-    if (enrollUrl_.isEmpty()) {
-        enrollWaiting_ = false;
-        enrollStatus_->setText("注册失败：批准链接缺失");
-        enrollButton_->setText("重新注册");
-        enrollButton_->setEnabled(true);
-        return;
-    }
-    enrollWaiting_ = true;
-    // Single-button flow: open the approval page right away;
-    // the button then reopens it if needed.
-    bool opened = !enrollUrl_.isEmpty() &&
-                  QDesktopServices::openUrl(QUrl(enrollUrl_));
-    enrollStatus_->setText(
-        QString("验证码：%1\n%2在浏览器确认批准后，本窗口会自动进入主界面。")
-            .arg(ev["userCode"].toString(),
-                 opened ? "已打开浏览器批准页，"
-                        : "无法自动打开浏览器，点击按钮重试，"));
-    enrollButton_->setText(opened ? "重新打开浏览器批准"
-                                  : "打开浏览器批准");
-    enrollButton_->setEnabled(!enrollUrl_.isEmpty());
-}
-
-void MainWindow::closeEnrollmentDialog() {
-    enrollWaiting_ = false;
-    enrollUrl_.clear();
-    if (enrollDialog_) {
-        enrollDialog_->close();
-        enrollDialog_->deleteLater();
-        enrollDialog_ = nullptr;
-    }
-}
-
 void MainWindow::onNodes(const QJsonObject &ev) {
     hosts_ = ev["hosts"].toArray();
     selfId_ = ev["selfId"].toString();
@@ -2112,10 +1955,30 @@ void MainWindow::onNodes(const QJsonObject &ev) {
         QString id = host["id"].toString();
         hostNames_[id] = host["name"].toString();
         hostOnline_[id] = host["online"].toBool();
+        if (!host["route"].toString().isEmpty() &&
+            hostStates_.value(id) != "connected")
+            hostRoutes_[id] = host["route"].toString();
         bool isSelf = host["self"].toBool() || id == selfId_;
-        if (host["online"].toBool() && !isSelf && paired.contains(id))
+        // Self is the 本机 node while local is enabled: never
+        // follow it as a remote (second overview/notification
+        // source). With 本机 off it may connect as remote.
+        if (host["online"].toBool() && paired.contains(id) &&
+            (!isSelf || !localEnabled_))
             sendCommand({{"cmd", "connect"}, {"host", id},
                          {"name", host["name"].toString()}});
+    }
+    // Legacy tabs saved under the self-node id retarget to
+    // 本机 (unless that session already has a local pane, in
+    // which case the duplicate stays unattached and prunes).
+    if (localEnabled_ && !selfId_.isEmpty()) {
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->host == selfId_ &&
+                    !paneFor("local", pane->session)) {
+                    pane->host = "local";
+                    pane->attached = false;
+                    pane->snapshotSeen = false;
+                }
     }
     if (rebuildDirectTable_) rebuildDirectTable_();
     refreshSessionUi();
@@ -2281,7 +2144,7 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
         missionsByHost_.value(host), missions);
     missionsByHost_[host] = missions;
     for (ChatInfo &chat : chats) applyAskOverride(chat);
-    // Archived direct sessions (local daemon only; companion
+    // Archived direct sessions (local daemon only; remote
     // overviews never carry this). Kept apart from chats so
     // pane pruning still treats archiving as "gone".
     QVector<ChatInfo> archived;
@@ -2468,6 +2331,16 @@ void MainWindow::execMenu(QMenu &menu, const QPoint &pos) {
 }
 
 int MainWindow::pickerHeight() {
+    if (pickerCwdStep_) {
+        int h = 2;
+        if (pickerCwdLabel_)
+            h += pickerCwdLabel_->sizeHint().height();
+        if (pickerCwdEdit_)
+            h += pickerCwdEdit_->sizeHint().height();
+        if (pickerFooter_)
+            h += pickerFooter_->sizeHint().height();
+        return h;
+    }
     int rows = 0;
     if (pickerModel_)
         for (int r = 0; r < pickerModel_->rowCount(); ++r) {
@@ -2480,7 +2353,6 @@ int MainWindow::pickerHeight() {
                                         : 30;
         }
     int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
-    if (pickerCwdEdit_) edit += pickerCwdEdit_->sizeHint().height();
     int footer =
         pickerFooter_ ? pickerFooter_->sizeHint().height() : 24;
     int maxH = qMax(200, height() - 70);
@@ -2489,11 +2361,18 @@ int MainWindow::pickerHeight() {
 
 bool MainWindow::ensureConnected(const QString &host) {
     if (hostStates_.value(host) == "connected") return true;
+    if (localEnabled_ && hostIdIsSelf(host)) {
+        // Self node == 本机 while local is on.
+        if (hostStates_.value("local") == "connected")
+            return true;
+        showToast("本地 Runner 未运行，请打开官方 Runner 后重试");
+        return false;
+    }
     if (host == "local") {
         showToast("本地 Runner 未运行，请打开官方 Runner 后重试");
         return false;
     }
-    if (host == selfId_ || hostOnline_.value(host)) {
+    if (hostOnline_.value(host)) {
         pendingPinHost_ = host;
         sendCommand({{"cmd", "connect"}, {"host", host},
                      {"name", hostNames_.value(host)}});
@@ -2547,8 +2426,9 @@ void MainWindow::createCustomAgent(const QString &host,
     create_log::write(QStringLiteral(
         "createCustomAgent host=%1 name=%2").arg(host, agent.name));
     QJsonObject extra;
-    QString cwd = cwdOverride.isEmpty() ? agent.workingDir : cwdOverride;
-    if (!cwd.isEmpty()) extra["cwd"] = cwd;
+    // cwdOverride is explicit (cwd step auto-fills the preset;
+    // clearing it means host default, not preset again).
+    if (!cwdOverride.isEmpty()) extra["cwd"] = cwdOverride;
     if (!agent.model.isEmpty()) extra["model"] = agent.model;
     createAgent(host, agent.runtime, extra, splitOrientation);
 }
@@ -2650,10 +2530,9 @@ QVector<QJsonObject> MainWindow::orderedHosts(bool includeHidden) {
     QVector<QJsonObject> ordered;
     for (const auto &v : hosts_) {
         QJsonObject host = v.toObject();
-        // The local runnerd node replaces the hub self node
-        // and the same machine's hub path while local connect
-        // is on: one machine, one group （本机直连）. The
-        // account page keeps the rows for pairing management.
+        // The 本机 node replaces the delegate self node while
+        // local is on: one machine, one group. The account
+        // page keeps the self row visible.
         if (!includeHidden && localEnabled_ &&
             hostIsLocalDuplicate(host))
             continue;
@@ -2684,16 +2563,10 @@ QVector<QJsonObject> MainWindow::orderedHosts(bool includeHidden) {
 bool MainWindow::hostIsSelf(const QJsonObject &host) const {
     if (host["self"].toBool()) return true;
     if (selfId_.isEmpty()) return false;
-    // Hub host ids come in several shapes (numeric relay id,
-    // fingerprint, relay aliases); our enrollment host_id may
-    // match any of them, not only "id".
-    if (host["id"].toString() == selfId_ ||
-        host["fingerprint"].toString() == selfId_)
-        return true;
-    for (const QJsonValue &alias :
-         host["relayHostAliases"].toArray())
-        if (alias.toString() == selfId_) return true;
-    return false;
+    // Delegate directory: id is the computer fingerprint and
+    // selfId_ is remote_status.fingerprint.
+    return host["id"].toString() == selfId_ ||
+           host["fingerprint"].toString() == selfId_;
 }
 
 bool MainWindow::hostIsLocalDuplicate(
@@ -2722,9 +2595,6 @@ bool MainWindow::hostIdIsSelf(const QString &id) const {
         if (host["id"].toString() == id ||
             host["fingerprint"].toString() == id)
             return true;
-        for (const QJsonValue &alias :
-             host["relayHostAliases"].toArray())
-            if (alias.toString() == id) return true;
     }
     return false;
 }
@@ -2735,7 +2605,7 @@ bool MainWindow::hostIdIsLocalDuplicate(
     if (!session.isEmpty()) {
         // Archived counts too: during an archive race the
         // session may only be in the local archived list
-        // while the hub path still reports it live.
+        // while another path still reports it live.
         for (const ChatInfo &chat : chatsByHost_.value("local"))
             if (chat.session == session) {
                 sessionKnownLocally = true;
@@ -3045,12 +2915,11 @@ int MainWindow::overlayHeight() {
     return edit + rows * 44 + footer + 2;
 }
 
-void MainWindow::selectNode(const QString &host) {
+void MainWindow::selectNode(const QString &hostIn) {
+    // Self computer == 本机 while local is on.
+    QString host = localEnabled_ && hostIdIsSelf(hostIn)
+                       ? QStringLiteral("local") : hostIn;
     QString name = hostNames_.value(host);
-    if (host == selfId_) {
-        showToast("本机不作为主机，无会话列表");
-        return;
-    }
     if (!hostOnline_.value(host)) {
         showToast(host == "local"
                       ? "本地 Runner 未运行，请打开官方 Runner"
@@ -3578,7 +3447,9 @@ void MainWindow::focusPane(SessionPane *pane, bool grabFocus) {
     saveLayout();
 }
 
-void MainWindow::openChat(const ChatInfo &chat) {
+void MainWindow::openChat(const ChatInfo &chatIn) {
+    ChatInfo chat = chatIn;
+    chat.host = canonicalHostId(chat.host, chat.session);
     create_log::write(QStringLiteral(
         "openChat host=%1 session=%2 status=%3")
                           .arg(chat.host, chat.session.left(8),
@@ -3618,7 +3489,9 @@ void MainWindow::openChat(const ChatInfo &chat) {
         showToast("会话已停止，右键标签可恢复");
 }
 
-void MainWindow::openInSplit(const ChatInfo &chat, Qt::Orientation orientation) {
+void MainWindow::openInSplit(const ChatInfo &chatIn, Qt::Orientation orientation) {
+    ChatInfo chat = chatIn;
+    chat.host = canonicalHostId(chat.host, chat.session);
     TabPage *tab = activeTab();
     if (!tab) { openChat(chat); return; }
     if (SessionPane *pane =
@@ -4152,7 +4025,7 @@ int main(int argc, char *argv[]) {
                             .arg(startupTimer.elapsed()));
     // Single instance (v0.20.0): a second launch wakes the
     // existing window and exits before building anything (no
-    // duplicate enrollment / session fight). The update-restart
+    // duplicate session fight). The update-restart
     // launch (--rq-restarted, applyUpdate) instead waits for the
     // old process to release the pipe, then takes over; if it
     // never does, proceed unguarded rather than lose the update.
@@ -4181,7 +4054,7 @@ int main(int argc, char *argv[]) {
             // A primary owns the mutex but its wake pipe did
             // not answer (still starting, or transport hiccup):
             // retry the wake, then exit either way -- a second
-            // window/enrollment is worse than a missed focus.
+            // window is worse than a missed focus.
             singleInstance.tryWakeExisting(2000, true, launchPayload);
             return 0;
         }
@@ -4247,12 +4120,10 @@ int main(int argc, char *argv[]) {
         &QStyleHints::colorSchemeChanged, &window,
         [&window](Qt::ColorScheme) { window.applyTheme(); });
 #endif
-    // Enrollment gate: core emits enrollment/none or nodes; main
-    // window shows only once enrolled (dialog first otherwise).
+    // Delegate-only: no enrollment gate. Local + remote both
+    // ride the official runnerd pipe; if it is down the window
+    // still shows with the 未运行 prompt.
+    window.show();
     rq_init(eventCallback, &window);
-    QTimer::singleShot(1500, &window, [&window] {
-        if (!window.enrolledKnown_ && !window.isVisible())
-            window.show(); // never trap user on a silent core
-    });
     return app.exec();
 }

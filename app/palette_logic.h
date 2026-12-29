@@ -144,9 +144,9 @@ inline int nodeRank(bool isLocal, bool isSelf, bool online,
 
 // One physical machine can appear under two host ids: the
 // local runnerd pseudo-host ("local", shown as 本机) and the
-// same daemon reached through the hub (self / delegate
+// same daemon as the delegate self
 // directory entry, shown under the machine name). While local
-// connect is on, the hub path is a duplicate identity: its
+// connect is on, the self entry is a duplicate identity: its
 // sessions are the local sessions, so notifications, tab
 // dedup and the node label must canonicalise to "local"
 // instead of opening a second tab under the machine name

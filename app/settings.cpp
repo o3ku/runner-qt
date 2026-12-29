@@ -35,8 +35,9 @@ void MainWindow::refreshDirectTable() {
             continue;
         }
         if (host == selfId_) {
-            setCol(1, "本机");
-            setCol(2, "—");
+            setCol(1, localEnabled_ ? "本机（同一节点）"
+                                    : "本机（远程）");
+            setCol(2, localEnabled_ ? "本地进程" : "委托");
             continue;
         }
         bool online = hostOnline_.value(host);
@@ -49,30 +50,6 @@ void MainWindow::refreshDirectTable() {
                  : route == "lan" ? "局域网直连"
                  : route == "tailscale" ? "Tailscale 直连"
                  : route == "relay" ? "中继" : "未连接");
-        QJsonObject routes = endpoints_[host].toObject();
-        const char *fields[2] = {"lan", "tailscale"};
-        for (int c = 0; c < 2; ++c) {
-            auto *item = directTable_->item(r, 3 + c);
-            if (!item) continue;
-            if (!paired) {
-                item->setText("—");
-                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-                item->setForeground(uitheme::muted());
-                item->setToolTip("配对后可设置直连地址");
-                continue;
-            }
-            item->setFlags(item->flags() | Qt::ItemIsEditable);
-            QJsonObject ep = routes[fields[c]].toObject();
-            item->setText(ep["display"].toString());
-            bool manual = ep["manual"].toBool();
-            item->setForeground(manual || ep.isEmpty()
-                                    ? uitheme::fg()
-                                    : uitheme::muted());
-            item->setToolTip(ep.isEmpty()
-                ? "未学习到；可手动填写 IP 或 MagicDNS 主机名"
-                : manual ? "手动设置；清空恢复自动学习"
-                         : "自动学习（Welcome）；编辑后变为手动设置");
-        }
     }
 }
 
@@ -498,11 +475,9 @@ void MainWindow::openSettings(int page) {
     nLayout->addLayout(testRow);
     nLayout->addStretch();
     pages->insertWidget(settings_logic::kNotifyPage, notifyPage);
-    // 账户页的节点/远程访问部分（与已配对节点合并为一张
-    // 表：本机行置顶，已配对节点一行含线路与手动地址；
-    // toggles + manual endpoints instant-save into core
-    // state, live channels re-race on change). Embedded into
-    // the account page below, not a settings page itself.
+    // 账户页节点部分：本机开关 + 委托节点表（状态/线路）。
+    // Remote access is delegated to the local official
+    // runnerd; qt holds no account credential of its own.
     auto *directPage = new QWidget(pages);
     auto *dLayout = new QVBoxLayout(directPage);
     dLayout->setContentsMargins(0, 0, 0, 0);
@@ -516,30 +491,9 @@ void MainWindow::openSettings(int page) {
         refreshSessionUi();
     });
     dLayout->addWidget(localCheck);
-    auto *directCheck = new QCheckBox(
-        "优先直连（局域网 / Tailscale），失败自动回退 hub 中继",
-        directPage);
-    directCheck->setChecked(directEnabled_);
-    connect(directCheck, &QCheckBox::toggled, this, [this](bool on) {
-        directEnabled_ = on;
-        sendCommand({{"cmd", "setDirectEnabled"}, {"enabled", on}});
-    });
-    dLayout->addWidget(directCheck);
-    directCheck->setEnabled(!delegateEnabled_);
-    auto *delegateCheck = new QCheckBox(
-        "委托本机 Runner 连接远程节点（原型：与官方同一身份，"
-        "需重启生效；旧 RunnerQt 设备暂不注销）", directPage);
-    delegateCheck->setChecked(delegateEnabled_);
-    connect(delegateCheck, &QCheckBox::toggled, this,
-            [this](bool on) {
-        delegateEnabled_ = on;
-        sendCommand({{"cmd", "setDelegateEnabled"},
-                     {"enabled", on}});
-    });
-    dLayout->addWidget(delegateCheck);
-    auto *directTable = new QTableWidget(0, 5, directPage);
+    auto *directTable = new QTableWidget(0, 3, directPage);
     directTable->setHorizontalHeaderLabels(
-        {"节点", "状态", "当前线路", "局域网地址", "Tailscale 地址"});
+        {"节点", "状态", "当前线路"});
     directTable->horizontalHeader()->setSectionResizeMode(
         QHeaderView::Stretch);
     directTable->verticalHeader()->hide();
@@ -550,17 +504,6 @@ void MainWindow::openSettings(int page) {
     // (orderedHosts: 本机 -> 在线已配对 -> 在线未配对 ->
     // 离线), rebuilt live on nodes events while open.
     auto rebuildRows = [this, directTable] {
-        // Nodes tick (60 s) must not wipe a manual-address
-        // edit in progress: defer until editing ends.
-        QWidget *focus = QApplication::focusWidget();
-        bool editing = focus && focus != directTable &&
-                       directTable->isAncestorOf(focus);
-        if (editing) {
-            QTimer::singleShot(2000, this, [this] {
-                if (rebuildDirectTable_) rebuildDirectTable_();
-            });
-            return;
-        }
         QString selected = directTableHosts_.value(
             directTable->currentRow());
         QSignalBlocker blocker(directTable);
@@ -576,15 +519,10 @@ void MainWindow::openSettings(int page) {
             nameItem->setFlags(nameItem->flags() &
                                ~Qt::ItemIsEditable);
             directTable->setItem(r, 0, nameItem);
-            for (int c = 1; c < 5; ++c) {
-                auto *item = new QTableWidgetItem(
-                    (id == "local" || id == selfId_) && c >= 3
-                        ? "—" : "");
-                if (c < 3 || id == "local" || id == selfId_)
-                    item->setFlags(item->flags() &
-                                   ~Qt::ItemIsEditable);
-                if (c >= 3)
-                    item->setForeground(uitheme::muted());
+            for (int c = 1; c < 3; ++c) {
+                auto *item = new QTableWidgetItem("");
+                item->setFlags(item->flags() &
+                               ~Qt::ItemIsEditable);
                 directTable->setItem(r, c, item);
             }
             if (id == selected) directTable->setCurrentCell(r, 0);
@@ -593,30 +531,16 @@ void MainWindow::openSettings(int page) {
     };
     rebuildDirectTable_ = rebuildRows;
     rebuildRows();
-    connect(directTable, &QTableWidget::itemChanged, this,
-            [this](QTableWidgetItem *item) {
-        if (!directTable_ || item->column() < 3) return;
-        QString host = directTableHosts_.value(item->row());
-        if (host.isEmpty() || host == "local" ||
-            !pairedIds_.contains(host))
-            return;
-        sendCommand({{"cmd", "setManualEndpoint"}, {"host", host},
-                     {"route", item->column() == 3 ? "lan" : "tailscale"},
-                     {"address", item->text().trimmed()}});
-    });
     dLayout->addWidget(directTable, 1);
     auto *unpairRow = new QHBoxLayout;
     auto *pairBtn = new QPushButton("配对选中节点", directPage);
     pairBtn->setEnabled(false);
-    auto *unpair = new QPushButton("解除选中节点配对", directPage);
-    unpair->setEnabled(false);
-    auto updatePairButtons = [this, directTable, pairBtn, unpair] {
+    auto updatePairButtons = [this, directTable, pairBtn] {
         int r = directTable->currentRow();
         QString host = directTableHosts_.value(r);
         bool remote = r >= 0 && host != "local" && host != selfId_;
         pairBtn->setEnabled(remote && !pairedIds_.contains(host) &&
                             hostOnline_.value(host));
-        unpair->setEnabled(remote && !delegateEnabled_ && pairedIds_.contains(host));
     };
     connect(directTable, &QTableWidget::itemSelectionChanged,
             directPage, updatePairButtons);
@@ -626,29 +550,12 @@ void MainWindow::openSettings(int page) {
                     directTable->currentRow());
                 if (!host.isEmpty()) promptPin(host, QString());
             });
-    connect(unpair, &QPushButton::clicked, this,
-            [this, directTable, updatePairButtons] {
-                int r = directTable->currentRow();
-                QString host = directTableHosts_.value(r);
-                if (r < 0 || host.isEmpty() || host == "local")
-                    return;
-                QString name = directTable->item(r, 0)
-                                   ? directTable->item(r, 0)->text()
-                                   : host;
-                if (framelessMessage(directTable, "解除配对",
-                        "解除与「" + name + "」的配对？之后连接需要重新输入 PIN。",
-                        {"解除配对", "取消"}) != 0)
-                    return;
-                sendCommand({{"cmd", "unpair"}, {"host", host}});
-                pairedIds_.remove(host);
-                // Node stays listed (now 未配对), in sync
-                // with the picker; only its status changes.
-                if (rebuildDirectTable_) rebuildDirectTable_();
-                updatePairButtons();
-                showToast("已解除配对：" + name);
-            });
     unpairRow->addWidget(pairBtn);
-    unpairRow->addWidget(unpair);
+    auto *pairNote = new QLabel(
+        "解除配对 / 账号与线路管理请在官方 Runner 中进行",
+        directPage);
+    pairNote->setForegroundRole(QPalette::Mid);
+    unpairRow->addWidget(pairNote);
     unpairRow->addStretch();
     dLayout->addLayout(unpairRow);
 
@@ -858,10 +765,7 @@ void MainWindow::openSettings(int page) {
                     saveCustomTables();
                 });
     }
-    // 账户与远程访问：单节。注册状态 + 本地/直连开关 +
-    // 节点表（本机置顶，已配对节点含线路与手动地址，
-    // 选中行可解除配对）——不再分「已配对节点」与
-    // 「Remote access」两节重复列节点。
+    // 账户与远程访问：委托状态 + 本机开关 + 节点表。
     auto *account = new QWidget(pages);
     auto *accLayout = new QVBoxLayout(account);
     accLayout->setContentsMargins(20, 16, 20, 16);
@@ -870,14 +774,17 @@ void MainWindow::openSettings(int page) {
     accFont.setBold(true);
     accTitle->setFont(accFont);
     accLayout->addWidget(accTitle);
-    accLayout->addWidget(new QLabel(
-        delegateEnabled_
-            ? ("委托本机 Runner" +
-               (accountUser_.isEmpty() ? QString()
-                                       : "：" + accountUser_))
-            : authExpired_ ? "登录凭据已失效（重新注册或开启委托）"
-            : enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
-                  : "未注册", account));
+    QString accountLine = "委托本机官方 Runner";
+    if (!accountUser_.isEmpty())
+        accountLine += "：" + accountUser_;
+    if (!remoteError_.isEmpty())
+        accountLine += " · 远程不可用：" + remoteError_ +
+                       "（请在官方 Runner 中检查登录）";
+    else if (!remoteState_.isEmpty())
+        accountLine += " · " + remoteState_;
+    auto *accountLabel = new QLabel(accountLine, account);
+    accountLabel->setWordWrap(true);
+    accLayout->addWidget(accountLabel);
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);
     pages->insertWidget(settings_logic::kAccountPage, account);
@@ -889,7 +796,7 @@ void MainWindow::openSettings(int page) {
     aboutLogo->setPixmap(runnerIcon("app-icon.png").pixmap(48, 48));
     aboutLayout->addWidget(aboutLogo);
     aboutLayout->addWidget(new QLabel(
-        QString("RunnerQt v%1\ncore %1 · abi %2\nQt 客户端，协议经 hub 中继连接各节点 Runner。")
+        QString("RunnerQt v%1\ncore %1 · abi %2\nQt 客户端，本机与远程均经本地官方 Runner 连接。")
             .arg(rq_core_version()).arg(rq_abi_version()), about));
     // 更新：自动检查开关（即时保存）+ 手动检查。检查到新版本
     // 立即下载，进度条内嵌本页（boss 2026-12-28：无下载按钮、
