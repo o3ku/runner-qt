@@ -281,10 +281,7 @@ void MainWindow::refreshPicker() {
                 QString key = pane->host + "|" + pane->session;
                 if (seen.contains(key)) continue;
                 seen.insert(key);
-                QString nodeName = pane->host == "local"
-                                       ? QStringLiteral("本机")
-                                       : hostNames_.value(pane->host,
-                                                          pane->host);
+                QString nodeName = hostDisplayName(pane->host);
                 ChatInfo chat;
                 if (const ChatInfo *found =
                         findChat(pane->host, pane->session))

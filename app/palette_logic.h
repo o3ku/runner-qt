@@ -142,6 +142,38 @@ inline int nodeRank(bool isLocal, bool isSelf, bool online,
     return paired ? 1 : 2;
 }
 
+// One physical machine can appear under two host ids: the
+// local runnerd pseudo-host ("local", shown as 本机) and the
+// same daemon reached through the hub (self / delegate
+// directory entry, shown under the machine name). While local
+// connect is on, the hub path is a duplicate identity: its
+// sessions are the local sessions, so notifications, tab
+// dedup and the node label must canonicalise to "local"
+// instead of opening a second tab under the machine name
+// (boss 2026-12-29, Windows notification click).
+inline bool isLocalDuplicateHost(bool localEnabled, bool hostIsLocal,
+                                 bool hostIsSelf,
+                                 bool sessionKnownLocally,
+                                 bool hostSharesLocalSessions) {
+    return localEnabled && !hostIsLocal &&
+           (hostIsSelf || sessionKnownLocally ||
+            hostSharesLocalSessions);
+}
+
+inline std::string canonicalHostId(const std::string &host,
+                                   bool localDuplicate) {
+    return localDuplicate ? std::string("local") : host;
+}
+
+// A duplicate-path report is dropped only when the local path
+// already knows the session (its own report drives the
+// notification); otherwise it is kept, canonicalised, so a
+// stopped local daemon does not swallow the notification.
+inline bool skipDuplicateNotification(bool localDuplicate,
+                                      bool localPathKnowsSession) {
+    return localDuplicate && localPathKnowsSession;
+}
+
 // Ctrl+1..9 jumps to the tab with that 1-based index (Ctrl+9 is
 // the ninth tab, not the last). -1 when there is no such tab.
 inline int jumpTabIndex(int digit, int tabCount) {

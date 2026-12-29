@@ -74,6 +74,20 @@ int main() {
     CHECK(pickSessionIndex({{"working", false}, {"starting", false}}) == 0);
     CHECK(pickSessionIndex({{"idle", false}, {"idle", false}}) == 0);
 
+    // Local duplicate identity: hub-self / same-session hub path
+    // canonicalises to "local" only while local connect is on.
+    CHECK(isLocalDuplicateHost(true, false, true, false, false));
+    CHECK(isLocalDuplicateHost(true, false, false, true, false));
+    CHECK(isLocalDuplicateHost(true, false, false, false, true));
+    CHECK(!isLocalDuplicateHost(true, true, true, true, true));
+    CHECK(!isLocalDuplicateHost(false, false, true, true, true));
+    CHECK(!isLocalDuplicateHost(true, false, false, false, false));
+    CHECK(canonicalHostId("hub-self-id", true) == "local");
+    CHECK(canonicalHostId("remote-id", false) == "remote-id");
+    CHECK(skipDuplicateNotification(true, true));
+    CHECK(!skipDuplicateNotification(true, false));
+    CHECK(!skipDuplicateNotification(false, true));
+
     if (failures == 0) std::printf("palette_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

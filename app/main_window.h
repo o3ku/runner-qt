@@ -1489,6 +1489,19 @@ private:
     // local overview (session ids are globally unique, so one
     // overlap proves the same runnerd behind both paths).
     bool hostIsLocalDuplicate(const QJsonObject &host) const;
+    // Id-keyed form: is this host id the hub path to the same
+    // daemon as "local" (self, or carrying a session the local
+    // overview also carries)? canonicalHostId maps such ids to
+    // "local" so notifications/tabs keep one identity （本机）.
+    bool hostIdIsSelf(const QString &id) const;
+    bool hostIdIsLocalDuplicate(const QString &id,
+                                const QString &session) const;
+    QString canonicalHostId(const QString &id,
+                            const QString &session) const;
+    // Pane for a session under either identity (local tab vs
+    // hub-self tab of the same session must not duplicate).
+    SessionPane *paneForCanonical(const QString &host,
+                                  const QString &session);
     // Sessions of one node in picker order: overall status
     // priority (needsYou/unread, working/starting, idle, error,
     // stopped last), agents before terminals and title only as

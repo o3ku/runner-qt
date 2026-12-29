@@ -996,7 +996,14 @@ void MainWindow::openNotifiedSession(const QString &host, const QString &session
     // looks dead (boss 2026-12-26).
     focusWindow();
     if (!host.isEmpty() && !session.isEmpty()) {
-        const ChatInfo *found = findChat(host, session);
+        // A local session may be reported under the hub-self
+        // id (machine name) as well as "local" （本机）; the
+        // toast must land on the local identity so it focuses
+        // the existing 本机 tab instead of opening a second
+        // tab under the node name (boss 2026-12-29).
+        const QString canonical = canonicalHostId(host, session);
+        const ChatInfo *found = findChat(canonical, session);
+        if (!found) found = findChat(host, session);
         if (!found) {
             // Host key may differ from the toast's (local vs
             // delegate identity); session ids are unique enough
@@ -1009,11 +1016,14 @@ void MainWindow::openNotifiedSession(const QString &host, const QString &session
         if (found) {
             ChatInfo chat = *found;
             openChat(chat);
+        } else if (SessionPane *pane =
+                       paneForCanonical(host, session)) {
+            focusPane(pane, true);
         } else {
             // Cold start from an Action Center click: the
             // overview has not arrived yet; pendingOpen
             // opens it when it does.
-            pendingOpenHost_ = host;
+            pendingOpenHost_ = canonical;
             pendingOpenSession_ = session;
         }
     }
@@ -1163,20 +1173,35 @@ void MainWindow::collectNotification(const ChatInfo &chat,
     // notifies, including for the open session.
     // Visible = its pane is in the active tab (either split
     // half counts) of the active window.
-    SessionPane *pane = paneFor(chat.host, chat.session);
+    // Same session under hub-self and "local": one identity.
+    // The duplicate report is dropped when the local path
+    // already knows the session (its report notifies as
+    // 本机）; otherwise it is canonicalised to "local" so the
+    // toast body/click never use the machine node name.
+    const bool duplicate =
+        hostIdIsLocalDuplicate(chat.host, chat.session);
+    const QString canonical =
+        canonicalHostId(chat.host, chat.session);
+    const bool localKnows =
+        findChat("local", chat.session) != nullptr ||
+        paneFor("local", chat.session) != nullptr;
+    if (palette_logic::skipDuplicateNotification(duplicate,
+                                                 localKnows))
+        return;
+    SessionPane *pane = paneForCanonical(chat.host, chat.session);
     bool viewing = pane && tabIndexOfPane(pane) == tabs_->currentIndex() &&
                    isVisible() && isActiveWindow() && !isMinimized();
     notify_logic::Kind kind = notifyTracker_.observe(
-        chat.host.toStdString(), chat.session.toStdString(),
+        canonical.toStdString(), chat.session.toStdString(),
         {chat.status.toStdString(), chat.unread}, viewing);
     bool enabled = notificationsEnabled_ &&
         (kind == notify_logic::Kind::Completed ? notifyCompleted_ :
          kind == notify_logic::Kind::NeedsYou ? notifyNeedsYou_ :
          kind == notify_logic::Kind::Error ? notifyError_ : false);
     if (enabled && notifyTracker_.allowNotification(
-            chat.host.toStdString(), chat.session.toStdString(), kind,
+            canonical.toStdString(), chat.session.toStdString(), kind,
             QDateTime::currentMSecsSinceEpoch())) {
-        QString title = displayTitle(chat.host, chat.session,
+        QString title = displayTitle(canonical, chat.session,
                                      chat.title);
         if (chat.isMissionMember())
             title += "（Mission：" + chat.missionTitle +
@@ -1184,7 +1209,7 @@ void MainWindow::collectNotification(const ChatInfo &chat,
                           ? QString()
                           : " · @" + chat.handle) +
                      "）";
-        out.append({kind, chat.host, chat.session, title});
+        out.append({kind, canonical, chat.session, title});
     }
 }
 
@@ -1220,7 +1245,7 @@ void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
         QString title, body;
         if (items.size() == 1) {
             const auto &item = items.first();
-            QString hostName = hostNames_.value(item.host);
+            QString hostName = hostDisplayName(item.host);
             title = notifyLabel(item.kind) + "：" + item.title;
             body = hostName.isEmpty() ? "点击打开会话"
                                       : hostName + " · 点击打开会话";
@@ -1228,7 +1253,7 @@ void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
             title = QString("Runner：%1 个会话有更新").arg(items.size());
             QStringList lines;
             for (int i = 0; i < items.size() && i < 5; ++i) {
-                QString hostName = hostNames_.value(items[i].host);
+                QString hostName = hostDisplayName(items[i].host);
                 lines.append("· " + notifyLabel(items[i].kind) + "：" +
                              items[i].title +
                              (hostName.isEmpty() ? "" : "（" + hostName + "）"));
@@ -2280,7 +2305,10 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
     if (diff.any() || missionsChanged || archivedChanged ||
         paletteChanged)
         refreshSessionUi();
-    if (host == pendingOpenHost_) {
+    if (host == pendingOpenHost_ ||
+        (pendingOpenHost_ == "local" &&
+         hostStates_.value("local") == "disconnected" &&
+         hostIdIsLocalDuplicate(host, pendingOpenSession_))) {
         for (const auto &chat : chats) {
             if (chat.session == pendingOpenSession_) {
                 pendingOpenHost_.clear();
@@ -2359,6 +2387,10 @@ void MainWindow::refreshSessionUi() {
 }
 
 QString MainWindow::hostDisplayName(const QString &host) const {
+    // Hub path to this machine displays as 本机， never the
+    // node/machine name, matching the local identity.
+    if (hostIdIsLocalDuplicate(host, QString()))
+        return QStringLiteral("本机");
     QString name = hostNames_.value(host);
     if (!name.isEmpty()) return name;
     if (host == "local") return QStringLiteral("本机");
@@ -2650,6 +2682,65 @@ bool MainWindow::hostIsLocalDuplicate(
     for (const ChatInfo &chat : chatsByHost_.value(id))
         if (localSessions.contains(chat.session)) return true;
     return false;
+}
+
+bool MainWindow::hostIdIsSelf(const QString &id) const {
+    if (id.isEmpty() || id == "local") return false;
+    if (!selfId_.isEmpty() && id == selfId_) return true;
+    for (const auto &value : hosts_) {
+        QJsonObject host = value.toObject();
+        if (!hostIsSelf(host)) continue;
+        if (host["id"].toString() == id ||
+            host["fingerprint"].toString() == id)
+            return true;
+        for (const QJsonValue &alias :
+             host["relayHostAliases"].toArray())
+            if (alias.toString() == id) return true;
+    }
+    return false;
+}
+
+bool MainWindow::hostIdIsLocalDuplicate(
+        const QString &id, const QString &session) const {
+    bool sessionKnownLocally = false;
+    if (!session.isEmpty())
+        for (const ChatInfo &chat : chatsByHost_.value("local"))
+            if (chat.session == session) {
+                sessionKnownLocally = true;
+                break;
+            }
+    bool shares = false;
+    for (const auto &value : hosts_) {
+        QJsonObject host = value.toObject();
+        if (host["id"].toString() == id) {
+            shares = hostIsLocalDuplicate(host);
+            break;
+        }
+    }
+    return palette_logic::isLocalDuplicateHost(
+        localEnabled_, id == "local", hostIdIsSelf(id),
+        sessionKnownLocally, shares);
+}
+
+QString MainWindow::canonicalHostId(const QString &id,
+                                    const QString &session) const {
+    return QString::fromStdString(palette_logic::canonicalHostId(
+        id.toStdString(),
+        hostIdIsLocalDuplicate(id, session)));
+}
+
+SessionPane *MainWindow::paneForCanonical(const QString &host,
+                                          const QString &session) {
+    if (SessionPane *pane = paneFor(host, session)) return pane;
+    if (hostIdIsLocalDuplicate(host, session))
+        return paneFor("local", session);
+    if (host == "local")
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes)
+                if (pane->session == session &&
+                    hostIdIsLocalDuplicate(pane->host, session))
+                    return pane;
+    return nullptr;
 }
 
 QVector<ChatInfo> MainWindow::sessionsOf(const QString &host) {
@@ -3426,7 +3517,8 @@ void MainWindow::openChat(const ChatInfo &chat) {
         "openChat host=%1 session=%2 status=%3")
                           .arg(chat.host, chat.session.left(8),
                                chat.status));
-    if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+    if (SessionPane *pane =
+            paneForCanonical(chat.host, chat.session)) {
         pane->attachErrorRetries = 0; // manual reopen: fresh budget
         pane->attachRetryAfterMs = 0;
         pane->agentTitle = chat.title;
@@ -3463,7 +3555,8 @@ void MainWindow::openChat(const ChatInfo &chat) {
 void MainWindow::openInSplit(const ChatInfo &chat, Qt::Orientation orientation) {
     TabPage *tab = activeTab();
     if (!tab) { openChat(chat); return; }
-    if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+    if (SessionPane *pane =
+            paneForCanonical(chat.host, chat.session)) {
         if (tabIndexOfPane(pane) == tabs_->currentIndex()) {
             focusPane(pane, true);
             return;
